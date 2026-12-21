@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
+from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.storage.signal_log import JsonlSignalLogger
 from trader.adapters.storage.sqlite import SqliteStorageRepository
 from trader.adapters.ui.dashboard_window import DashboardWindow
@@ -39,9 +41,13 @@ from trader.ports.capture import CaptureRegion
 
 class _HistoryBridge(QObject):
     history_loaded = Signal(str, str, list)
+    catalog_loaded = Signal(list)
 
     def push(self, symbol: str, timeframe: str, candles: list[Candle]) -> None:
         self.history_loaded.emit(symbol, timeframe, candles)
+
+    def push_catalog(self, assets: list[object]) -> None:
+        self.catalog_loaded.emit(assets)
 
 
 def run_desktop_ui(
@@ -157,13 +163,42 @@ def run_desktop_ui(
 
     journal_widget = JournalWidget(journal_service, vm, capture_cb=perform_capture)
     watchlist = tuple(dict.fromkeys((*settings.markets.watchlist, *settings.feeds.forex.watchlist)))
+    saved_favs = repo.load_favorites()
+    if not saved_favs:
+        saved_favs = [
+            *((s.upper(), "crypto") for s in settings.markets.watchlist),
+            *((s.upper(), "forex") for s in settings.feeds.forex.watchlist),
+        ]
     dashboard = DashboardWindow(
         vm,
         watchlist,
         active_tfs,
         journal_widget=journal_widget,
+        favorites=saved_favs,
     )
     dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
+    history_bridge.catalog_loaded.connect(dashboard.set_catalog, Qt.ConnectionType.QueuedConnection)
+
+    def toggle_favorite(market_str: str, sym: str) -> None:
+        current = repo.load_favorites() or list(saved_favs)
+        sym_u = sym.upper()
+        if any(s == sym_u for s, _ in current):
+            updated = [(s, m) for s, m in current if s != sym_u]
+            vm.status_message.emit(f"{sym_u} quitado de favoritos.")
+        else:
+            updated = [(sym_u, market_str.lower()), *current]
+            vm.status_message.emit(f"★ {sym_u} guardado en favoritos.")
+        repo.save_favorites(updated)
+        dashboard.set_favorites(updated)
+
+    dashboard.request_toggle_favorite.connect(toggle_favorite)
+
+    if enable_feed:
+        def _load_catalog_bg() -> None:
+            assets = fetch_full_catalog_sync(settings.feeds.binance.rest_base_url)
+            history_bridge.push_catalog(assets)
+
+        threading.Thread(target=_load_catalog_bg, name="trader-catalog", daemon=True).start()
 
     def refresh_paper_ui(event: object) -> None:
         if isinstance(event, (TradeRecorded, TradeClosed)):

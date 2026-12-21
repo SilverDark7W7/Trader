@@ -200,3 +200,34 @@ def test_chart_auto_focuses_and_limits_viewbox_on_symbol_switch() -> None:
     assert 1.08 <= y_eur[0] < 1.09
     assert 1.08 < y_eur[1] <= 1.09
     chart.close()
+
+
+def test_cognitive_guidance_phrase_and_dashboard_search() -> None:
+    from trader.adapters.ui.dashboard_window import build_guidance_phrase
+
+    msg_vol = build_guidance_phrase(
+        trend_ok=True,
+        rsi_ok=True,
+        price_ok=True,
+        vol_ok=False,
+        stage=SignalStage.PREPARING,
+        side=Side.BUY,
+    )
+    assert "Falta solo: volumen alto" in msg_vol
+
+    msg_conf = build_guidance_phrase(
+        trend_ok=True,
+        rsi_ok=True,
+        price_ok=True,
+        vol_ok=True,
+        stage=SignalStage.CONFIRMED,
+        side=Side.SELL,
+    )
+    assert "confirmada" in msg_conf
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "1m")
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m"])
+    dash._top_search.setText("oro")
+    assert any(a.symbol == "XAUUSD" for a in dash._displayed_assets)
+    dash.close()

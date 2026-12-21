@@ -33,10 +33,18 @@ YAHOO_INTERVALS: dict[str, tuple[str, str, int]] = {
 }
 
 
+_YAHOO_SPECIAL_TICKERS: dict[str, str] = {
+    "XAUUSD": "GC=F",
+    "XAGUSD": "SI=F",
+}
+
+
 def to_yahoo_forex_ticker(symbol: str) -> str:
-    """Convierte 'EURUSD' o 'EUR/USD' -> 'EURUSD=X'."""
+    """Convierte 'EURUSD' -> 'EURUSD=X' y metales ('XAUUSD' -> 'GC=F')."""
     clean = compact_symbol(symbol)
-    return clean if clean.endswith("=X") else f"{clean}=X"
+    if clean in _YAHOO_SPECIAL_TICKERS:
+        return _YAHOO_SPECIAL_TICKERS[clean]
+    return clean if clean.endswith(("=X", "=F")) else f"{clean}=X"
 
 
 def _yahoo_http_get_sync(url: str, params: dict[str, Any] | None = None) -> Any:

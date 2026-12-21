@@ -62,3 +62,11 @@ class StorageRepository(CandleCache, Protocol):
     def get_daily_review(self, day: date) -> DailyReview | None:
         """Obtiene la evaluación de una fecha si existe."""
         ...
+
+    def save_favorites(self, items: Sequence[tuple[str, str]]) -> None:
+        """Persiste la lista ordenada de pares favoritos (symbol, market)."""
+        ...
+
+    def load_favorites(self) -> list[tuple[str, str]]:
+        """Carga los pares favoritos guardados (symbol, market)."""
+        ...

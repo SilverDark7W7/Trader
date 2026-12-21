@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS daily_reviews (
     reflection TEXT NOT NULL DEFAULT '',
     improvement_action TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS favorites (
+    symbol TEXT PRIMARY KEY,
+    market TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
 """
 
 
@@ -254,3 +260,19 @@ class SqliteStorageRepository(SqliteCandleCache):
             reflection=str(row[8] or ""),
             improvement_action=str(row[9] or ""),
         )
+
+    def save_favorites(self, items: Sequence[tuple[str, str]]) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM favorites")
+            rows = [(sym.upper(), mkt.lower(), idx) for idx, (sym, mkt) in enumerate(items)]
+            if rows:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO favorites (symbol, market, position) VALUES (?, ?, ?)",
+                    rows,
+                )
+
+    def load_favorites(self) -> list[tuple[str, str]]:
+        rows = self._conn.execute(
+            "SELECT symbol, market FROM favorites ORDER BY position ASC"
+        ).fetchall()
+        return [(str(r[0]), str(r[1])) for r in rows]

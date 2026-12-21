@@ -100,13 +100,29 @@ class JournalWidget(QWidget):
         self._tilt_banner.hide()
         root.addWidget(self._tilt_banner)
 
-        # 4 tarjetas KPI
+        # 4 tarjetas KPI con tooltips educativos
         kpi_row = QHBoxLayout()
         kpi_row.setSpacing(8)
-        self._kpi_wr = self._make_kpi_card("Win Rate", "0.0%")
-        self._kpi_pnl = self._make_kpi_card("PnL Diario", "$0.00 (0.00R)")
-        self._kpi_ops = self._make_kpi_card("Operaciones", "0")
-        self._kpi_plan = self._make_kpi_card("Plan Respetado", "100%")
+        self._kpi_wr = self._make_kpi_card(
+            "Win Rate",
+            "0.0%",
+            "Porcentaje de operaciones cerradas en ganancia hoy.",
+        )
+        self._kpi_pnl = self._make_kpi_card(
+            "PnL Diario",
+            "$0.00 (0.00R)",
+            "Resultado neto en dinero y en múltiplos de riesgo (R = lo que arriesgaste en tu Stop Loss).",
+        )
+        self._kpi_ops = self._make_kpi_card(
+            "Operaciones",
+            "0",
+            "Total de operaciones registradas en la sesión de hoy.",
+        )
+        self._kpi_plan = self._make_kpi_card(
+            "Plan Respetado",
+            "100%",
+            "Porcentaje de operaciones sin errores de disciplina y con nota >= 4 estrellas.",
+        )
         for card, _ in (self._kpi_wr, self._kpi_pnl, self._kpi_ops, self._kpi_plan):
             kpi_row.addWidget(card, 1)
         root.addLayout(kpi_row)
@@ -124,9 +140,11 @@ class JournalWidget(QWidget):
         self.refresh()
 
     @staticmethod
-    def _make_kpi_card(title: str, value: str) -> tuple[QFrame, QLabel]:
+    def _make_kpi_card(title: str, value: str, tooltip: str = "") -> tuple[QFrame, QLabel]:
         card = QFrame()
         card.setObjectName("Card")
+        if tooltip:
+            card.setToolTip(tooltip)
         lay = QVBoxLayout(card)
         lay.setContentsMargins(10, 8, 10, 8)
         t = QLabel(title)
@@ -159,12 +177,12 @@ class JournalWidget(QWidget):
         btn_prefill.clicked.connect(self._prefill_from_market)
         lay.addWidget(btn_prefill)
 
-        btn_open = QPushButton("Registrar (Antes)")
+        btn_open = QPushButton("1. Registrar (Antes)")
         btn_open.clicked.connect(self._on_open_trade)
         lay.addWidget(btn_open)
 
         lay.addWidget(self._spin_exit)
-        btn_close = QPushButton("Cerrar (Después)")
+        btn_close = QPushButton("2. Cerrar (Después)")
         btn_close.clicked.connect(self._on_close_selected_trade)
         lay.addWidget(btn_close)
 
@@ -223,16 +241,22 @@ class JournalWidget(QWidget):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        self._lbl_audit_hdr = QLabel("Auditoría rápida (selecciona una operación)")
+        self._lbl_audit_hdr = QLabel("3. Calificar y aprender (selecciona una operación)")
         self._lbl_audit_hdr.setObjectName("Title")
         lay.addWidget(self._lbl_audit_hdr)
 
         score_row = QHBoxLayout()
-        score_row.addWidget(QLabel("Ejecución (1–5 ★):"))
-        self._spin_score = QSpinBox()
-        self._spin_score.setRange(1, 5)
-        self._spin_score.setValue(4)
-        score_row.addWidget(self._spin_score)
+        score_row.addWidget(QLabel("Ejecución:"))
+        self._selected_score: int = 4
+        self._star_buttons: list[QPushButton] = []
+        for star_val in range(1, 6):
+            sbtn = QPushButton("★")
+            sbtn.setFixedWidth(34)
+            sbtn.setToolTip(f"Calificar ejecución con {star_val} de 5 estrellas (independiente de si ganó o perdió)")
+            sbtn.clicked.connect(lambda _c, v=star_val: self._set_star_score(v))
+            score_row.addWidget(sbtn)
+            self._star_buttons.append(sbtn)
+        self._set_star_score(4)
         score_row.addStretch(1)
         btn_save_audit = QPushButton("Guardar auditoría")
         btn_save_audit.clicked.connect(self._on_save_audit)
@@ -373,6 +397,14 @@ class JournalWidget(QWidget):
         )
         self.refresh()
 
+    def _set_star_score(self, score: int) -> None:
+        self._selected_score = max(1, min(5, score))
+        for idx, btn in enumerate(self._star_buttons, start=1):
+            active = idx <= self._selected_score
+            btn.setText("★" if active else "☆")
+            color = COLOR_AMBER if active else TEXT_MUTED
+            btn.setStyleSheet(f"color: {color}; font-size: 16px; padding: 2px;")
+
     def _on_trade_selected(self, row: int) -> None:
         if row < 0 or row >= len(self._trades):
             self._selected_trade_id = None
@@ -381,8 +413,8 @@ class JournalWidget(QWidget):
         self._selected_trade_id = trade.trade_id
         side_txt = "COMPRA" if trade.side is Side.BUY else "VENTA"
         r_txt = f"{trade.r_multiple:+.2f}R" if trade.r_multiple is not None else "ABIERTA"
-        self._lbl_audit_hdr.setText(f"Auditoría · {trade.symbol} {side_txt} ({r_txt})")
-        self._spin_score.setValue(trade.execution_score or 4)
+        self._lbl_audit_hdr.setText(f"3. Auditoría · {trade.symbol} {side_txt} ({r_txt})")
+        self._set_star_score(trade.execution_score or 4)
         self._txt_trade_notes.setPlainText(trade.notes)
         for tag, btn in self._tag_buttons.items():
             btn.setChecked(tag in trade.error_tags)
@@ -412,7 +444,7 @@ class JournalWidget(QWidget):
         chosen = [tag for tag, btn in self._tag_buttons.items() if btn.isChecked()]
         self._service.audit_trade(
             self._selected_trade_id,
-            execution_score=self._spin_score.value(),
+            execution_score=self._selected_score,
             error_tags=chosen,
             notes=self._txt_trade_notes.toPlainText(),
         )
