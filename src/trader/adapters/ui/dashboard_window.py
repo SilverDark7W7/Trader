@@ -49,6 +49,7 @@ class DashboardWindow(QMainWindow):
         vm: MarketViewModel,
         watchlist: Sequence[str],
         timeframes: Sequence[str],
+        journal_widget: QWidget | None = None,
     ) -> None:
         super().__init__()
         self._vm = vm
@@ -80,9 +81,11 @@ class DashboardWindow(QMainWindow):
             )
         )
         self._pages.addWidget(
-            self._build_placeholder_page(
+            journal_widget
+            if journal_widget is not None
+            else self._build_placeholder_page(
                 "Diario de Trading y Evaluación Diaria",
-                "Se habilitará en la Fase 5: registro de operaciones, capturas Antes/Después, errores y '¿Hoy fue un buen día?'.",
+                "Conecta JournalService para activar el diario interactivo.",
             )
         )
         body.addWidget(self._pages, 1)
@@ -161,7 +164,7 @@ class DashboardWindow(QMainWindow):
         layout.setSpacing(6)
 
         self._nav_buttons: list[QPushButton] = []
-        for idx, name in enumerate(("En Vivo", "Backtest", "Diario (Fase 5)")):
+        for idx, name in enumerate(("En Vivo", "Backtest", "Diario")):
             btn = QPushButton(name)
             btn.setCheckable(True)
             btn.setChecked(idx == 0)

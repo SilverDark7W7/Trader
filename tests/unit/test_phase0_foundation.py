@@ -153,4 +153,4 @@ def test_main_entrypoint_returns_zero(capsys: pytest.CaptureFixture[str]) -> Non
     assert code == 0
     assert "Trader v0.1.0" in output
     assert "BTCUSDT" in output
-    assert "Fase 4" in output
+    assert "Fase 5" in output

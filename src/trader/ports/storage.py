@@ -1,4 +1,4 @@
-"""Puerto de persistencia para histórico de velas, trades y revisiones diarias."""
+"""Puerto de persistencia para histórico de velas, trades, etiquetas y revisiones diarias."""
 
 from __future__ import annotations
 
@@ -31,12 +31,28 @@ class CandleCache(Protocol):
 
 
 class StorageRepository(CandleCache, Protocol):
+    def ensure_error_tags(self, tags: Sequence[str]) -> None:
+        """Asegura que las etiquetas de error base existan en el catálogo."""
+        ...
+
+    def list_error_tags(self) -> list[str]:
+        """Lista todas las etiquetas de error disponibles."""
+        ...
+
     def save_trade(self, trade: TradeRecord) -> None:
-        """Inserta o actualiza una operación en el diario."""
+        """Inserta o actualiza una operación en el diario junto a sus etiquetas."""
+        ...
+
+    def get_trade(self, trade_id: str) -> TradeRecord | None:
+        """Recupera una operación por su identificador."""
         ...
 
     def list_trades_by_day(self, day: date) -> list[TradeRecord]:
         """Lista las operaciones correspondientes a una fecha dada."""
+        ...
+
+    def list_trades_range(self, start_day: date, end_day: date) -> list[TradeRecord]:
+        """Lista las operaciones dentro del rango inclusivo [start_day, end_day]."""
         ...
 
     def save_daily_review(self, review: DailyReview) -> None:

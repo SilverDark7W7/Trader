@@ -142,3 +142,24 @@ def test_sound_player_generates_wav_file(tmp_path: Path) -> None:
     assert wav_path is not None
     assert wav_path.exists()
     assert wav_path.stat().st_size > 44
+
+
+def test_journal_widget_register_close_audit_and_reload(tmp_path: Path) -> None:
+    from trader.adapters.storage.sqlite import SqliteStorageRepository
+    from trader.adapters.ui.journal_widget import JournalWidget
+    from trader.application.journal_service import JournalService
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "5m")
+    vm.watchlist_prices["BTCUSDT"] = 45_000.0
+
+    with SqliteStorageRepository(tmp_path / "ui_journal.db") as repo:
+        svc = JournalService(repo=repo, default_error_tags=["FOMO", "Entrada tardía"])
+        widget = JournalWidget(svc, vm)
+        trade = widget.quick_register_from_hotkey(Side.BUY, before_path=None)
+        svc.close_trade(trade.trade_id, exit_price=45_450.0, risk_amount=100.0)
+        svc.audit_trade(trade.trade_id, execution_score=5, error_tags=[], notes="Plan perfecto")
+        widget.refresh()
+        assert widget._kpi_ops[1].text() == "1"
+        assert "EXCELENTE" in widget._lbl_verdict_pill.text() or "BUEN" in widget._lbl_verdict_pill.text()
+        widget.close()

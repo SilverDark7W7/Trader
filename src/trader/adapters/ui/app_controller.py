@@ -12,16 +12,19 @@ from PySide6.QtWidgets import QApplication
 from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.storage.signal_log import JsonlSignalLogger
+from trader.adapters.storage.sqlite import SqliteStorageRepository
 from trader.adapters.ui.dashboard_window import DashboardWindow
 from trader.adapters.ui.data_thread import DataWorkerThread
 from trader.adapters.ui.hotkeys import GlobalHotkeys
+from trader.adapters.ui.journal_widget import JournalWidget
 from trader.adapters.ui.overlay_window import OverlayWindow
 from trader.adapters.ui.region_selector import RegionSelectorOverlay
 from trader.adapters.ui.sound import SoundPlayer
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
+from trader.application.journal_service import JournalService
 from trader.config import Settings
 from trader.domain.engine.rules import EngineParams
-from trader.domain.events import LatencyUpdated, SignalConfirmed, SignalPreparing
+from trader.domain.events import AntiTiltAlert, LatencyUpdated, SignalConfirmed, SignalPreparing
 from trader.domain.models import Candle, LatencyStatus, Side
 from trader.ports.capture import CaptureRegion
 
@@ -75,14 +78,23 @@ def run_desktop_ui(
             sound.play("buy" if event.signal.side is Side.BUY else "sell")
         elif isinstance(event, SignalPreparing):
             sound.play("preparing")
+        elif isinstance(event, AntiTiltAlert):
+            sound.play("critical")
+            vm.status_message.emit(f"⚠ ALERTA ANTI-TILT: {event.reason}")
         elif isinstance(event, LatencyUpdated) and event.snapshot.status is LatencyStatus.CRITICAL:
             sound.play("critical")
 
     bridge.event_received.connect(on_alert_sound, Qt.ConnectionType.QueuedConnection)
 
-    overlay = OverlayWindow(vm)
-    dashboard = DashboardWindow(vm, settings.markets.watchlist, active_tfs)
+    repo = SqliteStorageRepository(settings.storage.db_path)
+    journal_service = JournalService(
+        repo=repo,
+        publish=bus.publish,
+        default_error_tags=settings.journal.default_error_tags,
+        anti_tilt_consecutive_losses=settings.journal.anti_tilt_consecutive_losses,
+    )
 
+    overlay = OverlayWindow(vm)
     selector_holder: list[RegionSelectorOverlay] = []
 
     def open_region_selector() -> None:
@@ -117,6 +129,14 @@ def run_desktop_ui(
             vm.status_message.emit(f"Error al capturar región: {exc}")
             return None
 
+    journal_widget = JournalWidget(journal_service, vm, capture_cb=perform_capture)
+    dashboard = DashboardWindow(
+        vm,
+        settings.markets.watchlist,
+        active_tfs,
+        journal_widget=journal_widget,
+    )
+
     def toggle_overlay(visible: bool) -> None:
         overlay.setVisible(visible)
 
@@ -129,9 +149,11 @@ def run_desktop_ui(
         elif action == "ghost":
             vm.set_ghost_mode(not vm.ghost_mode)
         elif action in ("buy", "sell"):
-            perform_capture(action)
+            shot = perform_capture(f"{action}_antes")
+            side = Side.BUY if action == "buy" else Side.SELL
+            trade = journal_widget.quick_register_from_hotkey(side, shot)
             vm.status_message.emit(
-                f"Atajo {action.upper()} registrado con captura (Diario completo en Fase 5)."
+                f"Operación {action.upper()} registrada ({trade.trade_id}) con captura Antes."
             )
 
     bridge.hotkey_triggered.connect(handle_hotkey_action, Qt.ConnectionType.QueuedConnection)
@@ -190,3 +212,4 @@ def run_desktop_ui(
             hotkeys.stop()
         if worker is not None:
             worker.stop()
+        repo.close()

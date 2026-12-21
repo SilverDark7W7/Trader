@@ -169,7 +169,7 @@ def _cmd_info(settings: Settings) -> int:
     print(f"Capturas: {settings.storage.screenshots_dir}")
     print(f"Log señales: {settings.storage.signals_log_path}")
     print(
-        "Estado: Fase 4 — interfaz gráfica PySide6, overlay y captura listos "
+        "Estado: Fase 5 — diario de trading, errores, anti-tilt y evaluación diaria listos "
         "(uv run trader ui | uv run trader live | uv run trader backtest | uv run trader bench)"
     )
     return 0
