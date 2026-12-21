@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF
-from PySide6.QtGui import QColor, QPainter, QPicture
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPicture
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from trader.adapters.ui.theme import ACCENT_CYAN, BG_PANEL, COLOR_AMBER, COLOR_GREEN, COLOR_RED
@@ -58,11 +58,14 @@ class CandlestickItem(pg.GraphicsObject):
 
 
 class LiveChartWidget(QWidget):
-    """Widget de gráfico en vivo con velas, EMA rápida/lenta y flechas de señal."""
+    """Widget de gráfico en vivo con auto-enfoque, límites finitos y centrado rápido."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, visible_bars: int = 90) -> None:
         super().__init__(parent)
         pg.setConfigOptions(antialias=True)
+        self._visible_bars = max(20, visible_bars)
+        self._last_series_key: tuple[str, str] | None = None
+        self._candles: list[Candle] = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -71,6 +74,7 @@ class LiveChartWidget(QWidget):
         self._plot.setBackground(QColor(BG_PANEL))
         self._plot.showGrid(x=True, y=True, alpha=0.18)
         self._plot.setMouseEnabled(x=True, y=True)
+        self._plot.setMenuEnabled(False)
         self._plot.getAxis("left").setTextPen("#94a3b8")
         self._plot.getAxis("bottom").setTextPen("#94a3b8")
 
@@ -90,14 +94,63 @@ class LiveChartWidget(QWidget):
 
         layout.addWidget(self._plot)
 
+    def _apply_bounds(self, candles: Sequence[Candle]) -> None:
+        """Restringe el ViewBox alrededor de las velas reales para no perderse en el vacío."""
+        if not candles:
+            return
+        n = len(candles)
+        min_low = min(c.low for c in candles)
+        max_high = max(c.high for c in candles)
+        span_y = max(max_high - min_low, abs(max_high) * 0.002, 1e-4)
+        pad_y = span_y * 0.40
+
+        vb = self._plot.getViewBox()
+        vb.setLimits(
+            xMin=-5.0,
+            xMax=float(n + 12),
+            minXRange=10.0,
+            maxXRange=float(max(n + 18, 40)),
+            yMin=min_low - pad_y * 2.0,
+            yMax=max_high + pad_y * 2.0,
+            minYRange=max(span_y * 0.05, 1e-5),
+            maxYRange=span_y * 4.0,
+        )
+
+    def fit_to_candles(self) -> None:
+        """Enfoca la vista directamente en las últimas velas y su rango de precios."""
+        if not self._candles:
+            return
+        n = len(self._candles)
+        x_start = max(0, n - self._visible_bars)
+        visible = self._candles[x_start:]
+        min_low = min(c.low for c in visible)
+        max_high = max(c.high for c in visible)
+        span_y = max(max_high - min_low, abs(max_high) * 0.002, 1e-4)
+        pad_y = span_y * 0.10
+
+        self._plot.setXRange(float(x_start) - 1.0, float(n) + 2.0, padding=0.0)
+        self._plot.setYRange(min_low - pad_y, max_high + pad_y, padding=0.0)
+
+    def reset_series_focus(self) -> None:
+        """Fuerza re-enfoque automático en la próxima llegada de velas."""
+        self._last_series_key = None
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        self.fit_to_candles()
+        super().mouseDoubleClickEvent(event)
+
     def update_chart(
         self,
         candles: Sequence[Candle],
         ema_fast: Sequence[float | None],
         ema_slow: Sequence[float | None],
         markers: Sequence[ChartMarker],
+        *,
+        force_focus: bool = False,
     ) -> None:
-        self._candles_item.set_candles(candles)
+        had_candles = bool(self._candles)
+        self._candles = list(candles)
+        self._candles_item.set_candles(self._candles)
 
         fx = [i for i, v in enumerate(ema_fast) if v is not None]
         fy = [float(v) for v in ema_fast if v is not None]
@@ -111,3 +164,12 @@ class LiveChartWidget(QWidget):
         sell_pts = [{"pos": (m.index, m.price)} for m in markers if m.side is Side.SELL]
         self._buy_scatter.setData(buy_pts)
         self._sell_scatter.setData(sell_pts)
+
+        if not self._candles:
+            return
+
+        series_key = (self._candles[0].symbol.upper(), self._candles[0].timeframe)
+        self._apply_bounds(self._candles)
+        if force_focus or not had_candles or series_key != self._last_series_key:
+            self._last_series_key = series_key
+            self.fit_to_candles()

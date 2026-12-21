@@ -163,3 +163,40 @@ def test_journal_widget_register_close_audit_and_reload(tmp_path: Path) -> None:
         assert widget._kpi_ops[1].text() == "1"
         assert "EXCELENTE" in widget._lbl_verdict_pill.text() or "BUEN" in widget._lbl_verdict_pill.text()
         widget.close()
+
+
+def test_chart_auto_focuses_and_limits_viewbox_on_symbol_switch() -> None:
+    from trader.adapters.ui.chart_widget import LiveChartWidget
+
+    _ensure_app()
+    chart = LiveChartWidget(visible_bars=20)
+    btc = [_candle(i, 45_000.0 + i * 5.0) for i in range(40)]
+    chart.update_chart(btc, [None] * 40, [None] * 40, [])
+
+    x_range, y_range = chart._plot.viewRange()
+    assert 18.0 <= x_range[0] <= 21.0
+    assert 44_900.0 <= y_range[0] <= 45_250.0
+    assert y_range[1] >= 45_195.0
+
+    # Cambiar a EURUSD (~1.0850): debe re-enfocar automáticamente sin quedarse en 45,000
+    eur = [
+        Candle(
+            market=MarketType.FOREX,
+            symbol="EURUSD",
+            timeframe="5m",
+            open_time_ms=1_700_000_000_000 + i * 300_000,
+            close_time_ms=1_700_000_299_999 + i * 300_000,
+            open=1.0850,
+            high=1.0860,
+            low=1.0840,
+            close=1.0855,
+            volume=10.0,
+            is_closed=True,
+        )
+        for i in range(30)
+    ]
+    chart.update_chart(eur, [None] * 30, [None] * 30, [])
+    _, y_eur = chart._plot.viewRange()
+    assert 1.08 <= y_eur[0] < 1.09
+    assert 1.08 < y_eur[1] <= 1.09
+    chart.close()

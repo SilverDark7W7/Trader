@@ -230,9 +230,16 @@ class DashboardWindow(QMainWindow):
         c_lay = QVBoxLayout(chart_panel)
         c_lay.setContentsMargins(10, 10, 10, 10)
         c_lay.setSpacing(6)
+        chart_hdr = QHBoxLayout()
         self._lbl_chart_title = QLabel(f"{self._vm.active_symbol} · {self._vm.active_timeframe}")
         self._lbl_chart_title.setObjectName("Title")
-        c_lay.addWidget(self._lbl_chart_title)
+        chart_hdr.addWidget(self._lbl_chart_title)
+        chart_hdr.addStretch(1)
+        btn_center = QPushButton("Centrar gráfico")
+        btn_center.setToolTip("Re-enfocar en las últimas velas (también puedes hacer doble clic en el gráfico)")
+        btn_center.clicked.connect(lambda: self._chart.fit_to_candles())
+        chart_hdr.addWidget(btn_center)
+        c_lay.addLayout(chart_hdr)
 
         self._chart = LiveChartWidget()
         c_lay.addWidget(self._chart, 1)
@@ -303,6 +310,7 @@ class DashboardWindow(QMainWindow):
         data = self._cmb_market.itemData(idx)
         if isinstance(data, tuple) and len(data) == 2:
             market_str, symbol = str(data[0]), str(data[1])
+            self._chart.reset_series_focus()
             self.request_switch_market.emit(market_str, symbol)
 
     def _on_paper_toggled(self, checked: bool) -> None:
@@ -316,6 +324,7 @@ class DashboardWindow(QMainWindow):
         self._btn_paper.blockSignals(False)
 
     def _on_tf_changed(self, tf: str) -> None:
+        self._chart.reset_series_focus()
         self._vm.set_active(self._vm.active_symbol, tf)
         self.request_change_timeframe.emit(tf)
 
