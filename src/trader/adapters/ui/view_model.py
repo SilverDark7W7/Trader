@@ -1,0 +1,299 @@
+"""Puente thread-safe Qt y ViewModel ligero (MVVM) para Overlay y Dashboard."""
+
+from __future__ import annotations
+
+import time
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime
+
+from PySide6.QtCore import QObject, Signal
+
+from trader.domain.engine.indicators import IncrementalEMA
+from trader.domain.events import (
+    CandleUpdated,
+    FeedStatusChanged,
+    LatencyUpdated,
+    SignalCleared,
+    SignalConfirmed,
+    SignalEvaluated,
+    SignalPreparing,
+)
+from trader.domain.latency import candle_countdown_ms
+from trader.domain.models import (
+    Candle,
+    FeedStatus,
+    LatencySnapshot,
+    LatencyStatus,
+    Side,
+    SignalSnapshot,
+    SignalStage,
+)
+from trader.ports.capture import CaptureRegion
+
+
+class QtEventBridge(QObject):
+    """Reenvía eventos desde el hilo asyncio/pynput al hilo principal Qt."""
+
+    event_received = Signal(object)
+    hotkey_triggered = Signal(str)
+
+    def handle_event(self, event: object) -> None:
+        self.event_received.emit(event)
+
+    def handle_hotkey(self, action: str) -> None:
+        self.hotkey_triggered.emit(action)
+
+
+@dataclass(frozen=True, slots=True)
+class AlertEntry:
+    time_str: str
+    symbol: str
+    timeframe: str
+    label: str
+    detail: str
+    stage: SignalStage
+    side: Side | None
+
+
+@dataclass(frozen=True, slots=True)
+class ChartMarker:
+    index: int
+    price: float
+    side: Side
+
+
+class MarketViewModel(QObject):
+    """Estado reactivo compartido entre OverlayWindow y DashboardWindow."""
+
+    state_changed = Signal()
+    candles_changed = Signal()
+    alert_added = Signal(object)
+    ghost_mode_changed = Signal(bool)
+    region_changed = Signal(object)
+    status_message = Signal(str)
+
+    def __init__(
+        self,
+        symbol: str,
+        timeframe: str,
+        ema_fast_period: int = 20,
+        ema_slow_period: int = 50,
+        max_candles: int = 300,
+    ) -> None:
+        super().__init__()
+        self.active_symbol = symbol.upper()
+        self.active_timeframe = timeframe
+        self._ema_fast_period = ema_fast_period
+        self._ema_slow_period = ema_slow_period
+        self._max_candles = max_candles
+
+        self.feed_status: FeedStatus = FeedStatus.CONNECTING
+        self.feed_detail: str = "Iniciando..."
+        self.latency: LatencySnapshot = LatencySnapshot(
+            symbol=self.active_symbol,
+            network_ms=0.0,
+            app_ms=0.0,
+            clock_offset_ms=0.0,
+            stale_seconds=0.0,
+            status=LatencyStatus.OK,
+        )
+        self.signal: SignalSnapshot | None = None
+        self.ghost_mode: bool = False
+        self.capture_region: CaptureRegion | None = None
+        self.last_capture_ms: float = 0.0
+        self.last_capture_path: str = ""
+
+        self._candles: dict[tuple[str, str], deque[Candle]] = {}
+        self._markers: dict[tuple[str, str], deque[tuple[int, float, Side]]] = {}
+        self.watchlist_prices: dict[str, float] = {}
+        self.watchlist_stages: dict[str, tuple[SignalStage, Side | None]] = {}
+        self.alerts: deque[AlertEntry] = deque(maxlen=40)
+
+    def load_history(self, symbol: str, timeframe: str, candles: list[Candle]) -> None:
+        key = (symbol.upper(), timeframe)
+        buf: deque[Candle] = deque(maxlen=self._max_candles)
+        for c in candles[-self._max_candles :]:
+            buf.append(c)
+        self._candles[key] = buf
+        if buf:
+            self.watchlist_prices[symbol.upper()] = buf[-1].close
+        if key == (self.active_symbol, self.active_timeframe):
+            self.candles_changed.emit()
+            self.state_changed.emit()
+
+    def set_active(self, symbol: str, timeframe: str) -> None:
+        self.active_symbol = symbol.upper()
+        self.active_timeframe = timeframe
+        self.candles_changed.emit()
+        self.state_changed.emit()
+
+    def set_ghost_mode(self, enabled: bool) -> None:
+        if self.ghost_mode != enabled:
+            self.ghost_mode = enabled
+            self.ghost_mode_changed.emit(enabled)
+            self.state_changed.emit()
+
+    def set_capture_region(self, region: CaptureRegion) -> None:
+        self.capture_region = region
+        self.region_changed.emit(region)
+        self.status_message.emit(
+            f"Región seleccionada: {region.width}x{region.height} en ({region.left}, {region.top})"
+        )
+        self.state_changed.emit()
+
+    def record_capture(self, path_str: str, elapsed_ms: float) -> None:
+        self.last_capture_path = path_str
+        self.last_capture_ms = elapsed_ms
+        self.status_message.emit(f"Captura guardada ({elapsed_ms:.1f} ms): {path_str}")
+        self.state_changed.emit()
+
+    def active_candles(self) -> list[Candle]:
+        buf = self._candles.get((self.active_symbol, self.active_timeframe))
+        return list(buf) if buf else []
+
+    def active_emas(self) -> tuple[list[float | None], list[float | None]]:
+        candles = self.active_candles()
+        ema_f = IncrementalEMA(self._ema_fast_period)
+        ema_s = IncrementalEMA(self._ema_slow_period)
+        fast_vals: list[float | None] = []
+        slow_vals: list[float | None] = []
+        for c in candles:
+            fast_vals.append(ema_f.update(c.close))
+            slow_vals.append(ema_s.update(c.close))
+        return fast_vals, slow_vals
+
+    def active_markers(self) -> list[ChartMarker]:
+        candles = self.active_candles()
+        raw = self._markers.get((self.active_symbol, self.active_timeframe))
+        if not candles or not raw:
+            return []
+        index_by_close = {c.close_time_ms: idx for idx, c in enumerate(candles)}
+        markers: list[ChartMarker] = []
+        for ts_ms, price, side in raw:
+            idx = index_by_close.get(ts_ms)
+            if idx is not None:
+                markers.append(ChartMarker(index=idx, price=price, side=side))
+        return markers
+
+    def countdown_text(self, now_local_ms: int | None = None) -> str:
+        candles = self.active_candles()
+        if not candles:
+            return "--:--"
+        now_ms = (time.time_ns() // 1_000_000) if now_local_ms is None else now_local_ms
+        rem_ms = candle_countdown_ms(
+            close_time_ms=candles[-1].close_time_ms,
+            now_local_ms=now_ms,
+            clock_offset_ms=self.latency.clock_offset_ms,
+        )
+        total_s = rem_ms // 1000
+        mins, secs = divmod(total_s, 60)
+        return f"{mins:02d}:{secs:02d}"
+
+    def _add_alert(
+        self,
+        symbol: str,
+        timeframe: str,
+        label: str,
+        detail: str,
+        stage: SignalStage,
+        side: Side | None,
+    ) -> None:
+        entry = AlertEntry(
+            time_str=datetime.now().strftime("%H:%M:%S"),
+            symbol=symbol,
+            timeframe=timeframe,
+            label=label,
+            detail=detail,
+            stage=stage,
+            side=side,
+        )
+        self.alerts.appendleft(entry)
+        self.alert_added.emit(entry)
+
+    def on_event(self, event: object) -> None:
+        if isinstance(event, FeedStatusChanged):
+            self.feed_status = event.status
+            self.feed_detail = event.detail
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, LatencyUpdated):
+            self.latency = event.snapshot
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, CandleUpdated):
+            c = event.candle
+            key = (c.symbol.upper(), c.timeframe)
+            buf = self._candles.setdefault(key, deque(maxlen=self._max_candles))
+            if buf and buf[-1].open_time_ms == c.open_time_ms:
+                buf[-1] = c
+            elif not buf or c.open_time_ms > buf[-1].open_time_ms:
+                buf.append(c)
+            self.watchlist_prices[c.symbol.upper()] = c.close
+            if key == (self.active_symbol, self.active_timeframe):
+                self.candles_changed.emit()
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, SignalEvaluated):
+            sig = event.signal
+            self.watchlist_stages[sig.symbol.upper()] = (sig.stage, sig.side)
+            if sig.symbol.upper() == self.active_symbol and sig.timeframe == self.active_timeframe:
+                self.signal = sig
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, SignalPreparing):
+            sig = event.signal
+            self.watchlist_stages[sig.symbol.upper()] = (sig.stage, sig.side)
+            if sig.symbol.upper() == self.active_symbol and sig.timeframe == self.active_timeframe:
+                self.signal = sig
+            side_txt = "COMPRA" if sig.side is Side.BUY else "VENTA"
+            self._add_alert(
+                sig.symbol,
+                sig.timeframe,
+                f"PREPARANDO {side_txt}",
+                f"{sig.confluences}/{sig.max_confluences} · {sig.reason}",
+                SignalStage.PREPARING,
+                sig.side,
+            )
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, SignalConfirmed):
+            sig = event.signal
+            self.watchlist_stages[sig.symbol.upper()] = (sig.stage, sig.side)
+            key = (sig.symbol.upper(), sig.timeframe)
+            if sig.side is not None:
+                m_buf = self._markers.setdefault(key, deque(maxlen=50))
+                m_buf.append((sig.timestamp_ms, sig.price, sig.side))
+            if key == (self.active_symbol, self.active_timeframe):
+                self.signal = sig
+                self.candles_changed.emit()
+            side_txt = "COMPRA" if sig.side is Side.BUY else "VENTA"
+            self._add_alert(
+                sig.symbol,
+                sig.timeframe,
+                f"CONFIRMADA {side_txt}",
+                f"{sig.confluences}/{sig.max_confluences} @ {sig.price:,.2f}",
+                SignalStage.CONFIRMED,
+                sig.side,
+            )
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, SignalCleared):
+            if event.symbol.upper() == self.active_symbol and event.timeframe == self.active_timeframe:
+                self.signal = None
+            self.watchlist_stages[event.symbol.upper()] = (SignalStage.NEUTRAL, None)
+            self._add_alert(
+                event.symbol,
+                event.timeframe,
+                "NEUTRAL",
+                "Preparación disuelta",
+                SignalStage.NEUTRAL,
+                None,
+            )
+            self.state_changed.emit()

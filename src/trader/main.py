@@ -169,8 +169,8 @@ def _cmd_info(settings: Settings) -> int:
     print(f"Capturas: {settings.storage.screenshots_dir}")
     print(f"Log señales: {settings.storage.signals_log_path}")
     print(
-        "Estado: Fase 3 — backtesting histórico listo "
-        "(uv run trader backtest | uv run trader live | uv run trader bench)"
+        "Estado: Fase 4 — interfaz gráfica PySide6, overlay y captura listos "
+        "(uv run trader ui | uv run trader live | uv run trader backtest | uv run trader bench)"
     )
     return 0
 
@@ -531,6 +531,27 @@ def _cmd_backtest(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(settings: Settings, args: argparse.Namespace) -> int:
+    from trader.adapters.ui.app_controller import run_desktop_ui
+
+    symbol = args.symbol or settings.markets.default_symbol
+    timeframes = (
+        tuple(tf.strip() for tf in args.timeframes.split(",") if tf.strip())
+        if args.timeframes
+        else settings.markets.timeframes
+    )
+    return run_desktop_ui(
+        settings=settings,
+        engine_params=engine_params_from(settings),
+        symbol=symbol,
+        timeframes=timeframes,
+        overlay_only=bool(args.overlay_only),
+        enable_feed=not bool(args.no_feed),
+        enable_hotkeys=not bool(args.no_hotkeys),
+        auto_close_s=args.auto_close,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trader", description="Asistente Trader CLI")
     sub = parser.add_subparsers(dest="command")
@@ -564,6 +585,14 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--commission-bps", type=float, default=None, help="Comisión por lado en bps.")
     bt.add_argument("--spread-bps", type=float, default=None, help="Spread total en bps.")
     bt.add_argument("--max-hold", type=int, default=None, help="Máximo de velas abiertas (0=sin límite).")
+
+    ui = sub.add_parser("ui", help="Abre la app de escritorio PySide6 (Dashboard + Overlay).")
+    ui.add_argument("--symbol", default=None, help="Par inicial (ej. BTCUSDT).")
+    ui.add_argument("--timeframes", default=None, help="Lista separada por comas (ej. 1m,5m,15m).")
+    ui.add_argument("--overlay-only", action="store_true", help="Abre únicamente el overlay flotante.")
+    ui.add_argument("--no-feed", action="store_true", help="Inicia la UI sin conectar al feed.")
+    ui.add_argument("--no-hotkeys", action="store_true", help="Desactiva atajos globales.")
+    ui.add_argument("--auto-close", type=float, default=None, help="Cierra automáticamente tras N segundos.")
     return parser
 
 
@@ -578,6 +607,8 @@ def main(argv: Sequence[str] | None = None, config_path: Path | None = None) -> 
         return _cmd_bench(settings, args)
     if args.command == "backtest":
         return _cmd_backtest(settings, args)
+    if args.command == "ui":
+        return _cmd_ui(settings, args)
     return _cmd_info(settings)
 
 
