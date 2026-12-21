@@ -47,6 +47,9 @@ def test_load_settings_uses_portable_paths() -> None:
     assert settings.latency.stale_seconds == 3.0
     assert settings.feeds.binance.rest_base_url.startswith("https://")
     assert settings.feeds.binance.ws_base_url.startswith("wss://")
+    assert settings.backtest.initial_capital == 10_000.0
+    assert settings.backtest.commission_bps == 10.0
+    assert settings.backtest.default_days == 90
 
 
 def test_runtime_event_loop_selection_and_run_async() -> None:
@@ -150,4 +153,4 @@ def test_main_entrypoint_returns_zero(capsys: pytest.CaptureFixture[str]) -> Non
     assert code == 0
     assert "Trader v0.1.0" in output
     assert "BTCUSDT" in output
-    assert "Fase 2" in output
+    assert "Fase 3" in output

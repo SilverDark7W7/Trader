@@ -85,6 +85,18 @@ class FeedsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class BacktestSettings:
+    initial_capital: float
+    risk_per_trade_pct: float
+    commission_bps: float
+    spread_bps: float
+    max_hold_candles: int
+    close_on_opposite_signal: bool
+    warmup_candles: int
+    default_days: int
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     project_root: Path
     config_path: Path
@@ -95,6 +107,7 @@ class Settings:
     journal: JournalConfig
     storage: StorageConfig
     feeds: FeedsConfig
+    backtest: BacktestSettings
 
 
 def _require_section(raw: dict[str, Any], key: str) -> dict[str, Any]:
@@ -120,6 +133,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
     storage_raw = _require_section(raw, "storage")
     feeds_raw = _require_section(raw, "feeds")
     binance_raw = _require_section(feeds_raw, "binance")
+    backtest_raw = _require_section(raw, "backtest")
 
     data_dir_value = Path(str(storage_raw["data_dir"]))
     data_dir = data_dir_value if data_dir_value.is_absolute() else root / data_dir_value
@@ -183,5 +197,15 @@ def load_settings(config_path: Path | None = None) -> Settings:
                 backoff_base_seconds=float(binance_raw["backoff_base_seconds"]),
                 backoff_max_seconds=float(binance_raw["backoff_max_seconds"]),
             ),
+        ),
+        backtest=BacktestSettings(
+            initial_capital=float(backtest_raw["initial_capital"]),
+            risk_per_trade_pct=float(backtest_raw["risk_per_trade_pct"]),
+            commission_bps=float(backtest_raw["commission_bps"]),
+            spread_bps=float(backtest_raw["spread_bps"]),
+            max_hold_candles=int(backtest_raw["max_hold_candles"]),
+            close_on_opposite_signal=bool(backtest_raw["close_on_opposite_signal"]),
+            warmup_candles=int(backtest_raw["warmup_candles"]),
+            default_days=int(backtest_raw["default_days"]),
         ),
     )

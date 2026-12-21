@@ -19,9 +19,22 @@ from trader.domain.events import FeedStatusChanged
 from trader.domain.latency import estimate_clock_offset_ms
 from trader.domain.models import Candle, FeedStatus, MarketTick, MarketType
 
-SUPPORTED_TIMEFRAMES = frozenset(
-    {"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"}
-)
+TIMEFRAME_MS: dict[str, int] = {
+    "1m": 60_000,
+    "3m": 180_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "30m": 1_800_000,
+    "1h": 3_600_000,
+    "2h": 7_200_000,
+    "4h": 14_400_000,
+    "6h": 21_600_000,
+    "8h": 28_800_000,
+    "12h": 43_200_000,
+    "1d": 86_400_000,
+}
+
+SUPPORTED_TIMEFRAMES = frozenset(TIMEFRAME_MS.keys())
 
 _REGION_BLOCK_MESSAGE = (
     "Binance bloqueado en tu región: cambia a "
@@ -237,6 +250,61 @@ class BinanceFeed:
         rows = await self._http_get_json(url, params)
         server_now_ms = int(self._clock_ms() + self._clock_offset_ms)
         return [parse_rest_kline(row, upper_symbol, timeframe, server_now_ms) for row in rows]
+
+    async def fetch_historical_range(
+        self,
+        symbol: str,
+        timeframe: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        on_progress: Callable[[int], None] | None = None,
+    ) -> list[Candle]:
+        """Descarga paginada de velas cerradas en [start_ms, end_ms] (lotes de 1000)."""
+        if timeframe not in TIMEFRAME_MS:
+            raise ValueError(f"Timeframe no soportado por Binance: {timeframe}")
+        if end_ms < start_ms:
+            return []
+
+        interval_ms = TIMEFRAME_MS[timeframe]
+        upper_symbol = symbol.strip().upper()
+        url = f"{self._rest_base_url}/api/v3/klines"
+
+        collected: dict[int, Candle] = {}
+        cursor = start_ms
+        page = 0
+
+        while cursor <= end_ms:
+            params: dict[str, Any] = {
+                "symbol": upper_symbol,
+                "interval": timeframe,
+                "startTime": cursor,
+                "endTime": end_ms,
+                "limit": 1000,
+            }
+            rows = await self._http_get_json(url, params)
+            if not rows:
+                break
+
+            server_now_ms = int(self._clock_ms() + self._clock_offset_ms)
+            last_open_ms = cursor
+            for row in rows:
+                candle = parse_rest_kline(row, upper_symbol, timeframe, server_now_ms)
+                last_open_ms = candle.open_time_ms
+                if candle.is_closed and start_ms <= candle.open_time_ms <= end_ms:
+                    collected[candle.open_time_ms] = candle
+
+            page += 1
+            if on_progress is not None:
+                on_progress(len(collected))
+
+            next_cursor = last_open_ms + interval_ms
+            if next_cursor <= cursor or len(rows) < 1000:
+                break
+            cursor = next_cursor
+            await self._sleep(0.05)
+
+        return [collected[k] for k in sorted(collected)]
 
     async def stream(
         self,

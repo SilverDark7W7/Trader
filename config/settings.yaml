@@ -61,3 +61,13 @@ feeds:
     ws_base_url: wss://stream.binance.com:9443
     backoff_base_seconds: 0.5
     backoff_max_seconds: 30
+
+backtest:
+  initial_capital: 10000.0
+  risk_per_trade_pct: 1.0
+  commission_bps: 10.0
+  spread_bps: 2.0
+  max_hold_candles: 48
+  close_on_opposite_signal: true
+  warmup_candles: 200
+  default_days: 90

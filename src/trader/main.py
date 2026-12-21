@@ -6,16 +6,22 @@ import argparse
 import platform
 import time
 from collections.abc import Sequence
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 
 from trader import __version__
-from trader.adapters.feeds.binance import BinanceFeed, FeedError, wall_clock_ms
+from trader.adapters.feeds.binance import TIMEFRAME_MS, BinanceFeed, FeedError, wall_clock_ms
+from trader.adapters.storage.candle_cache import SqliteCandleCache
 from trader.adapters.storage.signal_log import JsonlSignalLogger
+from trader.application.backtest_service import compare_variants, sync_historical_cache
 from trader.application.live_monitor import LiveMonitor
 from trader.application.signal_service import SignalService
 from trader.config import Settings, load_settings
+from trader.domain.backtest.models import BacktestConfig, BacktestResult
+from trader.domain.backtest.simulator import run_backtest
 from trader.domain.engine.rules import EngineParams
 from trader.domain.engine.signal_engine import SignalEngine
 from trader.domain.events import (
@@ -162,7 +168,10 @@ def _cmd_info(settings: Settings) -> int:
     print(f"DB SQLite (WAL): {settings.storage.db_path}")
     print(f"Capturas: {settings.storage.screenshots_dir}")
     print(f"Log señales: {settings.storage.signals_log_path}")
-    print("Estado: Fase 2 — motor de señales listo (uv run trader live | uv run trader bench)")
+    print(
+        "Estado: Fase 3 — backtesting histórico listo "
+        "(uv run trader backtest | uv run trader live | uv run trader bench)"
+    )
     return 0
 
 
@@ -363,6 +372,165 @@ def _cmd_bench(settings: Settings, args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _fmt_date(ms: int) -> str:
+    if ms <= 0:
+        return "-"
+    return datetime.fromtimestamp(ms / 1000.0, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _fmt_pf(pf: float) -> str:
+    return "inf" if pf == float("inf") else f"{pf:.2f}"
+
+
+def _print_backtest_result(label: str, res: BacktestResult) -> None:
+    m = res.metrics
+    exits = ", ".join(f"{k}={v}" for k, v in sorted(m.exit_counts.items())) or "ninguna"
+    print(f"\n=== Backtest [{label}] — {res.symbol} {res.timeframe} ===")
+    print(f"Periodo: {_fmt_date(res.start_ms)} -> {_fmt_date(res.end_ms)}")
+    print(
+        f"Velas evaluadas: {res.candles_evaluated} (warmup={res.warmup_used}) | "
+        f"Supuestos: cap=${res.config.initial_capital:,.0f}, riesgo={res.config.risk_per_trade_pct:.1f}%, "
+        f"com={res.config.commission_bps:.1f}bps, spread={res.config.spread_bps:.1f}bps, "
+        f"max_hold={res.config.max_hold_candles}"
+    )
+    print(
+        f"Operaciones: {m.total_trades} (W={m.wins} / L={m.losses} / BE={m.breakeven}) | "
+        f"Win rate: {m.win_rate_pct:.1f}% | Profit factor: {_fmt_pf(m.profit_factor)}"
+    )
+    print(
+        f"Esperanza: {m.expectancy_r:+.3f}R (prom win {m.avg_win_r:+.2f}R / prom loss {m.avg_loss_r:+.2f}R)"
+    )
+    print(
+        f"PnL neto: ${m.net_pnl:+,.2f} ({m.net_return_pct:+.2f}%) | "
+        f"Capital final: ${m.final_capital:,.2f} | Comisiones: ${m.total_fees:,.2f}"
+    )
+    print(f"Max drawdown: ${m.max_drawdown_abs:,.2f} ({m.max_drawdown_pct:.2f}%)")
+    print(f"Salidas: {exits}")
+
+
+def _cmd_backtest(settings: Settings, args: argparse.Namespace) -> int:
+    symbol = (args.symbol or settings.markets.default_symbol).upper()
+    timeframe = args.timeframe or "15m"
+    if timeframe not in TIMEFRAME_MS:
+        print(f"[ERROR] Timeframe no soportado: {timeframe}", flush=True)
+        return 1
+
+    days = int(args.days if args.days is not None else settings.backtest.default_days)
+    if days < 1:
+        print("[ERROR] --days debe ser >= 1.", flush=True)
+        return 1
+
+    bt_cfg = BacktestConfig(
+        initial_capital=args.capital if args.capital is not None else settings.backtest.initial_capital,
+        risk_per_trade_pct=args.risk_pct if args.risk_pct is not None else settings.backtest.risk_per_trade_pct,
+        commission_bps=args.commission_bps if args.commission_bps is not None else settings.backtest.commission_bps,
+        spread_bps=args.spread_bps if args.spread_bps is not None else settings.backtest.spread_bps,
+        max_hold_candles=args.max_hold if args.max_hold is not None else settings.backtest.max_hold_candles,
+        close_on_opposite_signal=settings.backtest.close_on_opposite_signal,
+        warmup_candles=settings.backtest.warmup_candles,
+    )
+
+    interval_ms = TIMEFRAME_MS[timeframe]
+    span_ms = days * 86_400_000 + bt_cfg.warmup_candles * interval_ms
+
+    with SqliteCandleCache(settings.storage.db_path) as cache:
+        if not args.offline:
+            now_ms = wall_clock_ms()
+            sync_start = now_ms - span_ms
+            binance_cfg = settings.feeds.binance
+            feed = BinanceFeed(
+                rest_base_url=binance_cfg.rest_base_url,
+                ws_base_url=binance_cfg.ws_base_url,
+                backoff_base_s=binance_cfg.backoff_base_seconds,
+                backoff_cap_s=binance_cfg.backoff_max_seconds,
+            )
+            print(
+                f"Sincronizando caché SQLite ({cache.journal_mode().upper()}) "
+                f"para {symbol} {timeframe} ({days} días + {bt_cfg.warmup_candles} warmup)...",
+                flush=True,
+            )
+            try:
+                downloaded, total_cached = run_async(
+                    sync_historical_cache(
+                        cache=cache,
+                        fetcher=feed,
+                        symbol=symbol,
+                        timeframe=timeframe,
+                        start_ms=sync_start,
+                        end_ms=now_ms,
+                        interval_ms=interval_ms,
+                    )
+                )
+            except (FeedError, ValueError) as exc:
+                print(f"[ERROR] {exc}", flush=True)
+                return 1
+            print(
+                f"Caché lista: descargadas={downloaded}, disponibles en rango={total_cached}",
+                flush=True,
+            )
+
+        bounds = cache.candle_bounds(symbol, timeframe)
+        if bounds is None:
+            print(
+                f"[ERROR] No hay velas cacheadas para {symbol} {timeframe} en {settings.storage.db_path}. "
+                "Ejecuta sin --offline primero.",
+                flush=True,
+            )
+            return 1
+
+        end_ms = bounds[1]
+        start_ms = end_ms - span_ms
+        candles = cache.load_candles(symbol, timeframe, start_ms=start_ms, end_ms=end_ms)
+
+    if len(candles) <= bt_cfg.warmup_candles:
+        print(
+            f"[ERROR] Velas insuficientes ({len(candles)}) para warmup={bt_cfg.warmup_candles}.",
+            flush=True,
+        )
+        return 1
+
+    base_params = engine_params_from(settings)
+    t0 = time.perf_counter()
+
+    if args.compare:
+        variants = [
+            ("base (vol>=1.5x, RR 1:2)", base_params),
+            ("vol_1.2 (vol>=1.2x, RR 1:2)", replace(base_params, volume_multiplier=1.2)),
+            (
+                "rr_2.5_rsi_amplio",
+                replace(
+                    base_params,
+                    volume_multiplier=1.2,
+                    atr_target_multiplier=2.5,
+                    rsi_buy_min=45.0,
+                    rsi_buy_max=75.0,
+                    rsi_sell_min=25.0,
+                    rsi_sell_max=55.0,
+                ),
+            ),
+        ]
+        results = compare_variants(candles, variants, bt_cfg)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        for label, res in results:
+            _print_backtest_result(label, res)
+
+        print(f"\n--- Comparativa rápida ({len(candles)} velas, {elapsed_ms:.1f} ms) ---")
+        for label, res in results:
+            m = res.metrics
+            print(
+                f"  {label:<28} | trades={m.total_trades:>4} | WR={m.win_rate_pct:>5.1f}% | "
+                f"PF={_fmt_pf(m.profit_factor):>5} | E[R]={m.expectancy_r:+.3f}R | "
+                f"DD={m.max_drawdown_pct:>5.2f}% | PnL=${m.net_pnl:+,.2f}"
+            )
+    else:
+        res = run_backtest(candles, base_params, bt_cfg)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _print_backtest_result("base", res)
+        print(f"Tiempo de simulación: {elapsed_ms:.1f} ms")
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="trader", description="Asistente Trader CLI")
     sub = parser.add_subparsers(dest="command")
@@ -384,6 +552,18 @@ def build_parser() -> argparse.ArgumentParser:
     bench = sub.add_parser("bench", help="Mide rendimiento O(1) del motor de señales.")
     bench.add_argument("--candles", type=int, default=20_000, help="Total de velas sintéticas.")
     bench.add_argument("--intrabar", type=int, default=3, help="Ticks intravela por vela.")
+
+    bt = sub.add_parser("backtest", help="Ejecuta backtest histórico con caché SQLite WAL.")
+    bt.add_argument("--symbol", default=None, help="Par (ej. BTCUSDT).")
+    bt.add_argument("--timeframe", default="15m", help="Temporalidad (ej. 15m, 1h, 5m).")
+    bt.add_argument("--days", type=int, default=None, help="Días de histórico (ej. 90 a 180).")
+    bt.add_argument("--offline", action="store_true", help="Usa solo caché SQLite sin red.")
+    bt.add_argument("--compare", action="store_true", help="Compara 3 variantes de parámetros.")
+    bt.add_argument("--capital", type=float, default=None, help="Capital inicial.")
+    bt.add_argument("--risk-pct", type=float, default=None, help="Riesgo por operación (%).")
+    bt.add_argument("--commission-bps", type=float, default=None, help="Comisión por lado en bps.")
+    bt.add_argument("--spread-bps", type=float, default=None, help="Spread total en bps.")
+    bt.add_argument("--max-hold", type=int, default=None, help="Máximo de velas abiertas (0=sin límite).")
     return parser
 
 
@@ -396,6 +576,8 @@ def main(argv: Sequence[str] | None = None, config_path: Path | None = None) -> 
         return _cmd_live(settings, args)
     if args.command == "bench":
         return _cmd_bench(settings, args)
+    if args.command == "backtest":
+        return _cmd_backtest(settings, args)
     return _cmd_info(settings)
 
 

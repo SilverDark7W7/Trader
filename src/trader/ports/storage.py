@@ -2,26 +2,35 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date
 from typing import Protocol
 
 from trader.domain.models import Candle, DailyReview, TradeRecord
 
 
-class StorageRepository(Protocol):
-    def save_candles(self, candles: list[Candle]) -> None:
-        """Guarda o actualiza un lote de velas."""
+class CandleCache(Protocol):
+    def save_candles(self, candles: Sequence[Candle]) -> int:
+        """Guarda o actualiza un lote de velas y devuelve cuántas se escribieron."""
         ...
 
     def load_candles(
         self,
         symbol: str,
         timeframe: str,
-        limit: int,
+        limit: int = 0,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
     ) -> list[Candle]:
-        """Carga las últimas velas almacenadas para un par y temporalidad."""
+        """Carga velas almacenadas en orden cronológico ascendente."""
         ...
 
+    def candle_bounds(self, symbol: str, timeframe: str) -> tuple[int, int, int] | None:
+        """Retorna (min_open_ms, max_open_ms, count) o None si no hay velas."""
+        ...
+
+
+class StorageRepository(CandleCache, Protocol):
     def save_trade(self, trade: TradeRecord) -> None:
         """Inserta o actualiza una operación en el diario."""
         ...
