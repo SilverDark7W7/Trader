@@ -39,6 +39,8 @@ from trader.domain.events import (
 )
 from trader.domain.models import Candle, LatencyStatus, MarketType, Side
 from trader.domain.latency import LatencyTracker
+from trader.logging_setup import run_startup_diagnostics, setup_rotating_logging
+from trader.profiler import run_end_to_end_profile
 from trader.runtime import detect_event_loop_name, run_async
 
 
@@ -172,9 +174,15 @@ def _cmd_info(settings: Settings) -> int:
     print(f"DB SQLite (WAL): {settings.storage.db_path}")
     print(f"Capturas: {settings.storage.screenshots_dir}")
     print(f"Log señales: {settings.storage.signals_log_path}")
+    warnings = run_startup_diagnostics(settings)
+    if warnings:
+        for w in warnings:
+            print(f"[DIAGNÓSTICO] {w}")
+    else:
+        print("Diagnóstico de arranque: OK (SQLite WAL + runtime listos)")
     print(
-        "Estado: Fase 6 — conector Forex (Twelve Data + MT5 opcional) y Paper Trading listos "
-        "(uv run trader ui | uv run trader live | uv run trader backtest | uv run trader bench)"
+        "Estado: Fase 7 — etapa inicial completa "
+        "(uv run trader ui | uv run trader live | uv run trader backtest | uv run trader profile)"
     )
     return 0
 
@@ -565,8 +573,28 @@ def _cmd_backtest(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_profile(settings: Settings, args: argparse.Namespace) -> int:
+    iters = max(200, int(args.iterations))
+    rep = run_end_to_end_profile(iterations=iters, params=engine_params_from(settings))
+    print(f"Perfilado extremo a extremo ({rep.iterations} iteraciones)")
+    print(f"  Parseo orjson:    {rep.parse_avg_us:>7.2f} µs")
+    print(f"  Motor O(1):       {rep.engine_avg_us:>7.2f} µs")
+    print(f"  EventBus memoria: {rep.bus_avg_us:>7.2f} µs")
+    print(f"  TOTAL tick local: {rep.total_local_avg_us:>7.2f} µs ({rep.total_local_avg_us / 1000.0:.4f} ms)")
+    print(f"  SQLite WAL write: {rep.sqlite_write_avg_us:>7.2f} µs ({rep.sqlite_write_avg_us / 1000.0:.3f} ms)")
+    print(f"  Delta memoria:    {rep.memory_delta_kb:+.1f} KB")
+    ok = rep.total_local_avg_us < 5_000.0
+    print(f"Resultado: {'OK (< 5 ms, sin necesidad de módulo Rust extra)' if ok else 'REVISAR'}")
+    return 0 if ok else 1
+
+
 def _cmd_ui(settings: Settings, args: argparse.Namespace) -> int:
     from trader.adapters.ui.app_controller import run_desktop_ui
+
+    logger = setup_rotating_logging(settings.storage.logs_dir)
+    for w in run_startup_diagnostics(settings):
+        logger.warning("Startup diagnostic: %s", w)
+    logger.info("Iniciando interfaz de escritorio Trader v%s", __version__)
 
     market = MarketType(args.market or settings.markets.default_market)
     default_sym = (
@@ -639,6 +667,9 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--no-hotkeys", action="store_true", help="Desactiva atajos globales.")
     ui.add_argument("--paper", action="store_true", help="Inicia con Paper Trading activado.")
     ui.add_argument("--auto-close", type=float, default=None, help="Cierra automáticamente tras N segundos.")
+
+    prof = sub.add_parser("profile", help="Perfila latencia extremo a extremo y uso de memoria.")
+    prof.add_argument("--iterations", type=int, default=5_000, help="Número de ticks sintéticos.")
     return parser
 
 
@@ -653,6 +684,8 @@ def main(argv: Sequence[str] | None = None, config_path: Path | None = None) -> 
         return _cmd_bench(settings, args)
     if args.command == "backtest":
         return _cmd_backtest(settings, args)
+    if args.command == "profile":
+        return _cmd_profile(settings, args)
     if args.command == "ui":
         return _cmd_ui(settings, args)
     return _cmd_info(settings)
