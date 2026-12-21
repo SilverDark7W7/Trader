@@ -245,32 +245,80 @@ class DashboardWindow(QMainWindow):
         c_lay.addWidget(self._chart, 1)
         layout.addWidget(chart_panel, 1)
 
-        # Panel derecho inspector
+        # Panel derecho inspector (lectura rápida Compra / Venta / Esperar)
         insp = QFrame()
         insp.setObjectName("Panel")
-        insp.setFixedWidth(280)
+        insp.setFixedWidth(305)
         i_lay = QVBoxLayout(insp)
         i_lay.setContentsMargins(10, 10, 10, 10)
-        i_lay.setSpacing(10)
+        i_lay.setSpacing(8)
 
-        self._lbl_confl_title = QLabel("Confluencia: 0/4")
-        self._lbl_confl_title.setObjectName("Title")
-        i_lay.addWidget(self._lbl_confl_title)
+        # 1. Tarjeta grande de acción principal
+        self._action_card = QFrame()
+        ac_lay = QVBoxLayout(self._action_card)
+        ac_lay.setContentsMargins(10, 10, 10, 10)
+        ac_lay.setSpacing(2)
+        self._lbl_action_title = QLabel("ESPERAR")
+        self._lbl_action_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_action_title.setStyleSheet("font-size: 20px; font-weight: 900; background: transparent;")
+        self._lbl_action_sub = QLabel("Sin señal clara todavía · 0/4")
+        self._lbl_action_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_action_sub.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; background: transparent;")
+        ac_lay.addWidget(self._lbl_action_title)
+        ac_lay.addWidget(self._lbl_action_sub)
+        i_lay.addWidget(self._action_card)
 
         self._confl_bar = QProgressBar()
         self._confl_bar.setRange(0, 4)
         self._confl_bar.setValue(0)
         self._confl_bar.setTextVisible(False)
-        self._confl_bar.setFixedHeight(10)
+        self._confl_bar.setFixedHeight(8)
         i_lay.addWidget(self._confl_bar)
 
-        self._lbl_signal_state = QLabel("Estado: NEUTRAL")
-        self._lbl_signal_state.setWordWrap(True)
-        i_lay.addWidget(self._lbl_signal_state)
+        # 2. Checklist visual de las 4 condiciones
+        chk_card = QFrame()
+        chk_card.setObjectName("Card")
+        chk_lay = QVBoxLayout(chk_card)
+        chk_lay.setContentsMargins(10, 8, 10, 8)
+        chk_lay.setSpacing(4)
+        lbl_chk_hdr = QLabel("POR QUÉ (4 REGLAS)")
+        lbl_chk_hdr.setObjectName("Muted")
+        chk_lay.addWidget(lbl_chk_hdr)
+
+        self._lbl_rule_trend = QLabel("○ Tendencia (EMA 20/50): --")
+        self._lbl_rule_rsi = QLabel("○ Fuerza (RSI): --")
+        self._lbl_rule_price = QLabel("○ Precio vs EMA 20: --")
+        self._lbl_rule_vol = QLabel("○ Volumen: --")
+        for lbl in (self._lbl_rule_trend, self._lbl_rule_rsi, self._lbl_rule_price, self._lbl_rule_vol):
+            lbl.setStyleSheet("font-size: 12px;")
+            chk_lay.addWidget(lbl)
+        i_lay.addWidget(chk_card)
+
+        # 3. Niveles sugeridos (Entrada / SL / TP) + cierre vela
+        lvl_card = QFrame()
+        lvl_card.setObjectName("Card")
+        lvl_lay = QVBoxLayout(lvl_card)
+        lvl_lay.setContentsMargins(10, 8, 10, 8)
+        lvl_lay.setSpacing(4)
+        lvl_row = QHBoxLayout()
+        self._lbl_entry = QLabel("Entrada\n--")
+        self._lbl_sl = QLabel("Stop Loss\n--")
+        self._lbl_tp = QLabel("Take Profit\n--")
+        self._lbl_entry.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_sl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_tp.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_sl.setStyleSheet(f"color: {COLOR_RED}; font-weight: 700; font-size: 12px;")
+        self._lbl_tp.setStyleSheet(f"color: {COLOR_GREEN}; font-weight: 700; font-size: 12px;")
+        self._lbl_entry.setStyleSheet("font-weight: 700; font-size: 12px;")
+        for lbl in (self._lbl_entry, self._lbl_sl, self._lbl_tp):
+            lvl_row.addWidget(lbl, 1)
+        lvl_lay.addLayout(lvl_row)
 
         self._lbl_countdown = QLabel("Cierre vela: --:--")
+        self._lbl_countdown.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._lbl_countdown.setObjectName("Muted")
-        i_lay.addWidget(self._lbl_countdown)
+        lvl_lay.addWidget(self._lbl_countdown)
+        i_lay.addWidget(lvl_card)
 
         self._lbl_region = QLabel("Región captura: sin seleccionar")
         self._lbl_region.setObjectName("Muted")
@@ -333,6 +381,13 @@ class DashboardWindow(QMainWindow):
         self._btn_ghost.setChecked(enabled)
         self._btn_ghost.blockSignals(False)
 
+    @staticmethod
+    def _set_rule_label(label: QLabel, passed: bool, text: str) -> None:
+        mark = "✓" if passed else "○"
+        color = COLOR_GREEN if passed else TEXT_MUTED
+        label.setText(f"{mark} {text}")
+        label.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: {'700' if passed else '400'};")
+
     def _refresh_countdown(self) -> None:
         self._lbl_countdown.setText(f"Cierre vela: {self._vm.countdown_text()}")
 
@@ -384,22 +439,87 @@ class DashboardWindow(QMainWindow):
             if item is not None:
                 item.setText(f"{sym}  {p_txt}\n{stage_lbl}")
 
-        # Confluencia
+        # Panel derecho: acción principal + checklist de 4 reglas + niveles SL/TP
         sig = self._vm.signal
         if sig is None:
-            self._lbl_confl_title.setText("Confluencia: 0/4")
+            border_c, bg_c = signal_colors(SignalStage.NEUTRAL, None)
+            self._action_card.setStyleSheet(
+                f"background-color: {bg_c}; border: 2px solid {border_c}; border-radius: 10px;"
+            )
+            self._lbl_action_title.setText("ESPERAR")
+            self._lbl_action_title.setStyleSheet(
+                f"color: {border_c}; font-size: 20px; font-weight: 900; background: transparent;"
+            )
+            self._lbl_action_sub.setText("Sin señal clara todavía · 0/4")
             self._confl_bar.setValue(0)
-            self._lbl_signal_state.setText("Estado: NEUTRAL")
+            self._lbl_rule_trend.setText("○ Tendencia (EMA 20/50): esperando...")
+            self._lbl_rule_rsi.setText("○ Fuerza (RSI): --")
+            self._lbl_rule_price.setText("○ Precio vs EMA 20: --")
+            self._lbl_rule_vol.setText("○ Volumen: --")
+            self._lbl_entry.setText("Entrada\n--")
+            self._lbl_sl.setText("Stop Loss\n--")
+            self._lbl_tp.setText("Take Profit\n--")
         else:
-            border_c, _ = signal_colors(sig.stage, sig.side)
-            self._lbl_confl_title.setText(f"Confluencia: {sig.confluences}/{sig.max_confluences}")
+            border_c, bg_c = signal_colors(sig.stage, sig.side)
+            self._action_card.setStyleSheet(
+                f"background-color: {bg_c}; border: 2px solid {border_c}; border-radius: 10px;"
+            )
+            self._lbl_action_title.setStyleSheet(
+                f"color: {border_c}; font-size: 20px; font-weight: 900; background: transparent;"
+            )
+            if sig.stage is SignalStage.CONFIRMED and sig.side is Side.BUY:
+                self._lbl_action_title.setText("▲ COMPRAR")
+                self._lbl_action_sub.setText(f"Confirmada {sig.confluences}/{sig.max_confluences} · vela cerrada")
+            elif sig.stage is SignalStage.CONFIRMED and sig.side is Side.SELL:
+                self._lbl_action_title.setText("▼ VENDER")
+                self._lbl_action_sub.setText(f"Confirmada {sig.confluences}/{sig.max_confluences} · vela cerrada")
+            elif sig.stage is SignalStage.PREPARING and sig.side is Side.BUY:
+                self._lbl_action_title.setText("PREPARANDO COMPRA")
+                self._lbl_action_sub.setText(
+                    f"Casi listo ({sig.confluences}/{sig.max_confluences}) · espera cierre"
+                )
+            elif sig.stage is SignalStage.PREPARING and sig.side is Side.SELL:
+                self._lbl_action_title.setText("PREPARANDO VENTA")
+                self._lbl_action_sub.setText(
+                    f"Casi listo ({sig.confluences}/{sig.max_confluences}) · espera cierre"
+                )
+            else:
+                self._lbl_action_title.setText("ESPERAR")
+                self._lbl_action_sub.setText(
+                    f"Sin confluencia suficiente ({sig.confluences}/{sig.max_confluences})"
+                )
+
             self._confl_bar.setValue(sig.confluences)
             self._confl_bar.setStyleSheet(
                 f"QProgressBar::chunk {{ background-color: {border_c}; border-radius: 4px; }}"
             )
-            self._lbl_signal_state.setText(
-                f"Estado: {sig.stage.value.upper()} ({sig.reason})"
-            )
+
+            ind = sig.indicators
+            ema_f = ind.get("ema_fast", 0.0)
+            ema_s = ind.get("ema_slow", 0.0)
+            rsi = ind.get("rsi", 0.0)
+            vol_ratio = ind.get("volume_ratio", 0.0)
+            buy_s = int(ind.get("buy_score", 0))
+            sell_s = int(ind.get("sell_score", 0))
+            target_side = sig.side or (Side.BUY if buy_s >= sell_s else Side.SELL)
+
+            trend_ok = (ema_f > ema_s) if target_side is Side.BUY else (ema_f < ema_s)
+            trend_txt = "Alcista (EMA20 > EMA50)" if ema_f >= ema_s else "Bajista (EMA20 < EMA50)"
+            rsi_ok = (50.0 <= rsi < 70.0) if target_side is Side.BUY else (30.0 < rsi <= 50.0)
+            price_ok = (sig.price > ema_f) if target_side is Side.BUY else (sig.price < ema_f)
+            price_txt = "Arriba de EMA20" if sig.price >= ema_f else "Debajo de EMA20"
+            vol_ok = vol_ratio >= 1.5
+
+            self._set_rule_label(self._lbl_rule_trend, trend_ok, f"Tendencia: {trend_txt}")
+            self._set_rule_label(self._lbl_rule_rsi, rsi_ok, f"Fuerza RSI: {rsi:.1f}")
+            self._set_rule_label(self._lbl_rule_price, price_ok, f"Precio: {price_txt}")
+            self._set_rule_label(self._lbl_rule_vol, vol_ok, f"Volumen: x{vol_ratio:.2f}")
+
+            sl = ind.get("stop_suggest")
+            tp = ind.get("target_suggest")
+            self._lbl_entry.setText(f"Entrada\n{sig.price:,.2f}")
+            self._lbl_sl.setText(f"Stop Loss\n{sl:,.2f}" if sl is not None else "Stop Loss\n--")
+            self._lbl_tp.setText(f"Take Profit\n{tp:,.2f}" if tp is not None else "Take Profit\n--")
 
         if self._vm.capture_region is not None:
             r = self._vm.capture_region
