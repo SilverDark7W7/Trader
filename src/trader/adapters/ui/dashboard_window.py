@@ -43,6 +43,8 @@ class DashboardWindow(QMainWindow):
     request_capture = Signal()
     request_toggle_sound = Signal(bool)
     request_change_timeframe = Signal(str)
+    request_switch_market = Signal(str, str)
+    request_toggle_paper = Signal(bool)
 
     def __init__(
         self,
@@ -151,6 +153,17 @@ class DashboardWindow(QMainWindow):
         self._btn_sound.setChecked(True)
         self._btn_sound.toggled.connect(self._on_sound_toggled)
 
+        self._cmb_market = QComboBox()
+        self._cmb_market.addItem("Cripto · BTCUSDT", ("crypto", "BTCUSDT"))
+        self._cmb_market.addItem("Forex · EURUSD", ("forex", "EURUSD"))
+        self._cmb_market.currentIndexChanged.connect(self._on_market_changed)
+
+        self._btn_paper = QPushButton("Paper: OFF")
+        self._btn_paper.setCheckable(True)
+        self._btn_paper.toggled.connect(self._on_paper_toggled)
+
+        layout.addWidget(self._cmb_market)
+        layout.addWidget(self._btn_paper)
         for btn in (self._btn_overlay, self._btn_ghost, btn_region, btn_capture, self._btn_sound):
             layout.addWidget(btn)
         return bar
@@ -285,6 +298,22 @@ class DashboardWindow(QMainWindow):
     def _on_sound_toggled(self, checked: bool) -> None:
         self._btn_sound.setText("Sonido ON" if checked else "Sonido OFF")
         self.request_toggle_sound.emit(checked)
+
+    def _on_market_changed(self, idx: int) -> None:
+        data = self._cmb_market.itemData(idx)
+        if isinstance(data, tuple) and len(data) == 2:
+            market_str, symbol = str(data[0]), str(data[1])
+            self.request_switch_market.emit(market_str, symbol)
+
+    def _on_paper_toggled(self, checked: bool) -> None:
+        self._btn_paper.setText("Paper: ON" if checked else "Paper: OFF")
+        self.request_toggle_paper.emit(checked)
+
+    def set_paper_status(self, enabled: bool, balance: float) -> None:
+        self._btn_paper.blockSignals(True)
+        self._btn_paper.setChecked(enabled)
+        self._btn_paper.setText(f"Paper: ${balance:,.0f}" if enabled else "Paper: OFF")
+        self._btn_paper.blockSignals(False)
 
     def _on_tf_changed(self, tf: str) -> None:
         self._vm.set_active(self._vm.active_symbol, tf)

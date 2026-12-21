@@ -14,10 +14,14 @@ import numpy as np
 
 from trader import __version__
 from trader.adapters.feeds.binance import TIMEFRAME_MS, BinanceFeed, FeedError, wall_clock_ms
+from trader.adapters.feeds.factory import create_market_feed
 from trader.adapters.storage.candle_cache import SqliteCandleCache
 from trader.adapters.storage.signal_log import JsonlSignalLogger
+from trader.adapters.storage.sqlite import SqliteStorageRepository
 from trader.application.backtest_service import compare_variants, sync_historical_cache
+from trader.application.journal_service import JournalService
 from trader.application.live_monitor import LiveMonitor
+from trader.application.paper_trader import PaperAccountConfig, PaperTrader
 from trader.application.signal_service import SignalService
 from trader.config import Settings, load_settings
 from trader.domain.backtest.models import BacktestConfig, BacktestResult
@@ -169,14 +173,20 @@ def _cmd_info(settings: Settings) -> int:
     print(f"Capturas: {settings.storage.screenshots_dir}")
     print(f"Log señales: {settings.storage.signals_log_path}")
     print(
-        "Estado: Fase 5 — diario de trading, errores, anti-tilt y evaluación diaria listos "
+        "Estado: Fase 6 — conector Forex (Twelve Data + MT5 opcional) y Paper Trading listos "
         "(uv run trader ui | uv run trader live | uv run trader backtest | uv run trader bench)"
     )
     return 0
 
 
 def _cmd_live(settings: Settings, args: argparse.Namespace) -> int:
-    symbol = (args.symbol or settings.markets.default_symbol).upper()
+    market = MarketType(args.market or settings.markets.default_market)
+    default_sym = (
+        settings.markets.default_symbol
+        if market is MarketType.CRYPTO
+        else settings.feeds.forex.default_symbol
+    )
+    symbol = (args.symbol or default_sym).upper()
     timeframes = (
         tuple(tf.strip() for tf in args.timeframes.split(",") if tf.strip())
         if args.timeframes
@@ -188,9 +198,30 @@ def _cmd_live(settings: Settings, args: argparse.Namespace) -> int:
     printer = ConsolePrinter()
     signal_logger = JsonlSignalLogger(settings.storage.signals_log_path)
 
+    repo = SqliteStorageRepository(settings.storage.db_path) if args.paper else None
+    paper_trader: PaperTrader | None = None
+    if repo is not None:
+        journal = JournalService(
+            repo=repo,
+            publish=printer,
+            default_error_tags=settings.journal.default_error_tags,
+            anti_tilt_consecutive_losses=settings.journal.anti_tilt_consecutive_losses,
+        )
+        paper_trader = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=settings.paper_trading.initial_balance,
+                risk_per_trade_pct=settings.paper_trading.risk_per_trade_pct,
+                auto_execute_signals=settings.paper_trading.auto_execute_signals,
+            ),
+            market=market,
+        )
+
     def publish_signal(event: object) -> None:
         printer(event)
         signal_logger(event)
+        if paper_trader is not None:
+            paper_trader.handle(event)
 
     signal_service = SignalService(
         params=engine_params_from(settings),
@@ -202,6 +233,8 @@ def _cmd_live(settings: Settings, args: argparse.Namespace) -> int:
     def publish_monitor(event: object) -> None:
         printer(event)
         signal_service.handle(event)
+        if paper_trader is not None:
+            paper_trader.handle(event)
 
     tracker = LatencyTracker(
         ok_ms=settings.latency.ok_ms,
@@ -217,12 +250,9 @@ def _cmd_live(settings: Settings, args: argparse.Namespace) -> int:
         else:
             printer(event)
 
-    binance_cfg = settings.feeds.binance
-    feed = BinanceFeed(
-        rest_base_url=binance_cfg.rest_base_url,
-        ws_base_url=binance_cfg.ws_base_url,
-        backoff_base_s=binance_cfg.backoff_base_seconds,
-        backoff_cap_s=binance_cfg.backoff_max_seconds,
+    feed = create_market_feed(
+        market=market,
+        settings=settings,
         on_status=forward_status,
         force_drop_after_s=args.simulate_drop_after,
     )
@@ -237,9 +267,10 @@ def _cmd_live(settings: Settings, args: argparse.Namespace) -> int:
     monitor_holder.append(monitor)
 
     loop_name = detect_event_loop_name()
+    paper_tag = " | PAPER=ON" if args.paper else ""
     print(
-        f"Iniciando live Binance: {symbol} ({', '.join(timeframes)}) "
-        f"| duración={duration_s}s | loop={loop_name}",
+        f"Iniciando live {market.value.upper()}: {symbol} ({', '.join(timeframes)}) "
+        f"| duración={duration_s}s | loop={loop_name}{paper_tag}",
         flush=True,
     )
 
@@ -258,6 +289,9 @@ def _cmd_live(settings: Settings, args: argparse.Namespace) -> int:
     except (FeedError, ValueError) as exc:
         print(f"[ERROR] {exc}", flush=True)
         return 1
+    finally:
+        if repo is not None:
+            repo.close()
 
     hist_summary = ", ".join(f"{tf}={cnt}" for tf, cnt in report.history_counts.items())
     lat = report.latency
@@ -534,7 +568,13 @@ def _cmd_backtest(settings: Settings, args: argparse.Namespace) -> int:
 def _cmd_ui(settings: Settings, args: argparse.Namespace) -> int:
     from trader.adapters.ui.app_controller import run_desktop_ui
 
-    symbol = args.symbol or settings.markets.default_symbol
+    market = MarketType(args.market or settings.markets.default_market)
+    default_sym = (
+        settings.markets.default_symbol
+        if market is MarketType.CRYPTO
+        else settings.feeds.forex.default_symbol
+    )
+    symbol = args.symbol or default_sym
     timeframes = (
         tuple(tf.strip() for tf in args.timeframes.split(",") if tf.strip())
         if args.timeframes
@@ -543,11 +583,13 @@ def _cmd_ui(settings: Settings, args: argparse.Namespace) -> int:
     return run_desktop_ui(
         settings=settings,
         engine_params=engine_params_from(settings),
+        market=market,
         symbol=symbol,
         timeframes=timeframes,
         overlay_only=bool(args.overlay_only),
         enable_feed=not bool(args.no_feed),
         enable_hotkeys=not bool(args.no_hotkeys),
+        enable_paper=bool(args.paper),
         auto_close_s=args.auto_close,
     )
 
@@ -558,11 +600,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("info", help="Muestra resumen de configuración y runtime.")
 
-    live = sub.add_parser("live", help="Conecta al feed en vivo de Binance y evalúa señales.")
-    live.add_argument("--symbol", default=None, help="Par (ej. BTCUSDT).")
+    live = sub.add_parser("live", help="Conecta al feed en vivo (Cripto o Forex) y evalúa señales.")
+    live.add_argument("--market", choices=["crypto", "forex"], default=None, help="Mercado (crypto|forex).")
+    live.add_argument("--symbol", default=None, help="Par (ej. BTCUSDT o EURUSD).")
     live.add_argument("--timeframes", default=None, help="Lista separada por comas (ej. 1m,5m).")
     live.add_argument("--duration", type=float, default=60.0, help="Duración en segundos.")
     live.add_argument("--history", type=int, default=None, help="Velas históricas por timeframe.")
+    live.add_argument("--paper", action="store_true", help="Activa Paper Trading registrando en SQLite.")
     live.add_argument(
         "--simulate-drop-after",
         type=float,
@@ -587,11 +631,13 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--max-hold", type=int, default=None, help="Máximo de velas abiertas (0=sin límite).")
 
     ui = sub.add_parser("ui", help="Abre la app de escritorio PySide6 (Dashboard + Overlay).")
-    ui.add_argument("--symbol", default=None, help="Par inicial (ej. BTCUSDT).")
+    ui.add_argument("--market", choices=["crypto", "forex"], default=None, help="Mercado inicial (crypto|forex).")
+    ui.add_argument("--symbol", default=None, help="Par inicial (ej. BTCUSDT o EURUSD).")
     ui.add_argument("--timeframes", default=None, help="Lista separada por comas (ej. 1m,5m,15m).")
     ui.add_argument("--overlay-only", action="store_true", help="Abre únicamente el overlay flotante.")
     ui.add_argument("--no-feed", action="store_true", help="Inicia la UI sin conectar al feed.")
     ui.add_argument("--no-hotkeys", action="store_true", help="Desactiva atajos globales.")
+    ui.add_argument("--paper", action="store_true", help="Inicia con Paper Trading activado.")
     ui.add_argument("--auto-close", type=float, default=None, help="Cierra automáticamente tras N segundos.")
     return parser
 

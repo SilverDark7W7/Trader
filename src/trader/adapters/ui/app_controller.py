@@ -22,10 +22,18 @@ from trader.adapters.ui.region_selector import RegionSelectorOverlay
 from trader.adapters.ui.sound import SoundPlayer
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
 from trader.application.journal_service import JournalService
+from trader.application.paper_trader import PaperAccountConfig, PaperTrader
 from trader.config import Settings
 from trader.domain.engine.rules import EngineParams
-from trader.domain.events import AntiTiltAlert, LatencyUpdated, SignalConfirmed, SignalPreparing
-from trader.domain.models import Candle, LatencyStatus, Side
+from trader.domain.events import (
+    AntiTiltAlert,
+    LatencyUpdated,
+    SignalConfirmed,
+    SignalPreparing,
+    TradeClosed,
+    TradeRecorded,
+)
+from trader.domain.models import Candle, LatencyStatus, MarketType, Side
 from trader.ports.capture import CaptureRegion
 
 
@@ -40,16 +48,23 @@ def run_desktop_ui(
     settings: Settings,
     engine_params: EngineParams,
     *,
+    market: MarketType = MarketType.CRYPTO,
     symbol: str | None = None,
     timeframes: tuple[str, ...] | None = None,
     overlay_only: bool = False,
     enable_feed: bool = True,
     enable_hotkeys: bool = True,
+    enable_paper: bool = False,
     auto_close_s: float | None = None,
 ) -> int:
     """Arranca la app PySide6 (Hilo 1 Qt + Hilo 2 asyncio datos)."""
     app = QApplication.instance() or QApplication(sys.argv)
-    active_symbol = (symbol or settings.markets.default_symbol).upper()
+    default_sym = (
+        settings.markets.default_symbol
+        if market is MarketType.CRYPTO
+        else settings.feeds.forex.default_symbol
+    )
+    active_symbol = (symbol or default_sym).upper()
     active_tfs = timeframes or settings.markets.timeframes
     active_tf = active_tfs[0]
 
@@ -93,6 +108,17 @@ def run_desktop_ui(
         default_error_tags=settings.journal.default_error_tags,
         anti_tilt_consecutive_losses=settings.journal.anti_tilt_consecutive_losses,
     )
+    paper_trader = PaperTrader(
+        journal=journal_service,
+        config=PaperAccountConfig(
+            initial_balance=settings.paper_trading.initial_balance,
+            risk_per_trade_pct=settings.paper_trading.risk_per_trade_pct,
+            auto_execute_signals=settings.paper_trading.auto_execute_signals,
+        ),
+        market=market,
+    )
+    paper_trader.enabled = enable_paper
+    bus.subscribe(object, paper_trader.handle)
 
     overlay = OverlayWindow(vm)
     selector_holder: list[RegionSelectorOverlay] = []
@@ -130,12 +156,21 @@ def run_desktop_ui(
             return None
 
     journal_widget = JournalWidget(journal_service, vm, capture_cb=perform_capture)
+    watchlist = tuple(dict.fromkeys((*settings.markets.watchlist, *settings.feeds.forex.watchlist)))
     dashboard = DashboardWindow(
         vm,
-        settings.markets.watchlist,
+        watchlist,
         active_tfs,
         journal_widget=journal_widget,
     )
+    dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
+
+    def refresh_paper_ui(event: object) -> None:
+        if isinstance(event, (TradeRecorded, TradeClosed)):
+            dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
+            journal_widget.refresh()
+
+    bridge.event_received.connect(refresh_paper_ui, Qt.ConnectionType.QueuedConnection)
 
     def toggle_overlay(visible: bool) -> None:
         overlay.setVisible(visible)
@@ -162,11 +197,47 @@ def run_desktop_ui(
     overlay.request_capture.connect(lambda: perform_capture("overlay"))
     overlay.request_toggle_ghost.connect(vm.set_ghost_mode)
 
+    worker_holder: list[DataWorkerThread | None] = [None]
+
+    def start_worker(target_market: MarketType, target_symbol: str) -> None:
+        if worker_holder[0] is not None:
+            worker_holder[0].stop()
+            worker_holder[0] = None
+        if not enable_feed:
+            return
+        w = DataWorkerThread(
+            settings=settings,
+            engine_params=engine_params,
+            bus=bus,
+            symbol=target_symbol,
+            timeframes=active_tfs,
+            market=target_market,
+            on_history=history_bridge.push,
+        )
+        w.start()
+        worker_holder[0] = w
+
+    def switch_market(market_str: str, new_symbol: str) -> None:
+        new_market = MarketType(market_str)
+        paper_trader.market = new_market
+        vm.set_active(new_symbol, vm.active_timeframe)
+        vm.status_message.emit(f"Cambiando mercado a {new_market.value.upper()} ({new_symbol})...")
+        start_worker(new_market, new_symbol)
+
+    def toggle_paper(enabled: bool) -> None:
+        paper_trader.enabled = enabled
+        dashboard.set_paper_status(enabled, paper_trader.balance)
+        vm.status_message.emit(
+            f"Paper Trading {'ACTIVADO' if enabled else 'DESACTIVADO'} (Balance: ${paper_trader.balance:,.2f})"
+        )
+
     dashboard.request_toggle_overlay.connect(toggle_overlay)
     dashboard.request_toggle_ghost.connect(vm.set_ghost_mode)
     dashboard.request_select_region.connect(open_region_selector)
     dashboard.request_capture.connect(lambda: perform_capture("dashboard"))
     dashboard.request_toggle_sound.connect(toggle_sound)
+    dashboard.request_switch_market.connect(switch_market)
+    dashboard.request_toggle_paper.connect(toggle_paper)
 
     hotkeys: GlobalHotkeys | None = None
     if enable_hotkeys:
@@ -180,17 +251,7 @@ def run_desktop_ui(
         )
         hotkeys.start()
 
-    worker: DataWorkerThread | None = None
-    if enable_feed:
-        worker = DataWorkerThread(
-            settings=settings,
-            engine_params=engine_params,
-            bus=bus,
-            symbol=active_symbol,
-            timeframes=active_tfs,
-            on_history=history_bridge.push,
-        )
-        worker.start()
+    start_worker(market, active_symbol)
 
     # Posicionar overlay en esquina superior derecha
     screen = QApplication.primaryScreen()
@@ -210,6 +271,6 @@ def run_desktop_ui(
     finally:
         if hotkeys is not None:
             hotkeys.stop()
-        if worker is not None:
-            worker.stop()
+        if worker_holder[0] is not None:
+            worker_holder[0].stop()
         repo.close()

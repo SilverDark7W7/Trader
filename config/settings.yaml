@@ -61,6 +61,19 @@ feeds:
     ws_base_url: wss://stream.binance.com:9443
     backoff_base_seconds: 0.5
     backoff_max_seconds: 30
+  forex:
+    provider: twelvedata
+    default_symbol: EURUSD
+    watchlist:
+      - EURUSD
+      - GBPUSD
+    rest_base_url: https://api.twelvedata.com
+    ws_base_url: wss://ws.twelvedata.com/v1/quotes/price
+
+paper_trading:
+  initial_balance: 10000.0
+  risk_per_trade_pct: 1.0
+  auto_execute_signals: true
 
 backtest:
   initial_capital: 10000.0

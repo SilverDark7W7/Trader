@@ -7,14 +7,15 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 
-from trader.adapters.feeds.binance import BinanceFeed, wall_clock_ms
+from trader.adapters.feeds.binance import wall_clock_ms
+from trader.adapters.feeds.factory import create_market_feed
 from trader.application.live_monitor import LiveMonitor
 from trader.application.signal_service import SignalService
 from trader.config import Settings
 from trader.domain.engine.rules import EngineParams
 from trader.domain.events import FeedStatusChanged
 from trader.domain.latency import LatencyTracker
-from trader.domain.models import Candle, FeedStatus
+from trader.domain.models import Candle, FeedStatus, MarketType
 from trader.ports.bus import EventBus
 from trader.runtime import run_async
 
@@ -29,6 +30,7 @@ class DataWorkerThread:
         bus: EventBus,
         symbol: str,
         timeframes: Sequence[str],
+        market: MarketType = MarketType.CRYPTO,
         on_history: Callable[[str, str, list[Candle]], None] | None = None,
     ) -> None:
         self._settings = settings
@@ -36,6 +38,7 @@ class DataWorkerThread:
         self._bus = bus
         self._symbol = symbol.upper()
         self._timeframes = tuple(timeframes)
+        self._market = market
         self._on_history = on_history
 
         self._thread: threading.Thread | None = None
@@ -99,12 +102,9 @@ class DataWorkerThread:
             else:
                 self._bus.publish(event)
 
-        bcfg = self._settings.feeds.binance
-        feed = BinanceFeed(
-            rest_base_url=bcfg.rest_base_url,
-            ws_base_url=bcfg.ws_base_url,
-            backoff_base_s=bcfg.backoff_base_seconds,
-            backoff_cap_s=bcfg.backoff_max_seconds,
+        feed = create_market_feed(
+            market=self._market,
+            settings=self._settings,
             on_status=forward_status,
         )
         monitor = LiveMonitor(

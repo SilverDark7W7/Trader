@@ -50,6 +50,9 @@ def test_load_settings_uses_portable_paths() -> None:
     assert settings.backtest.initial_capital == 10_000.0
     assert settings.backtest.commission_bps == 10.0
     assert settings.backtest.default_days == 90
+    assert settings.feeds.forex.provider == "twelvedata"
+    assert settings.feeds.forex.default_symbol == "EURUSD"
+    assert settings.paper_trading.initial_balance == 10_000.0
 
 
 def test_runtime_event_loop_selection_and_run_async() -> None:
@@ -153,4 +156,4 @@ def test_main_entrypoint_returns_zero(capsys: pytest.CaptureFixture[str]) -> Non
     assert code == 0
     assert "Trader v0.1.0" in output
     assert "BTCUSDT" in output
-    assert "Fase 5" in output
+    assert "Fase 6" in output

@@ -79,9 +79,26 @@ class BinanceFeedConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ForexFeedConfig:
+    provider: str
+    default_symbol: str
+    watchlist: tuple[str, ...]
+    rest_base_url: str
+    ws_base_url: str
+
+
+@dataclass(frozen=True, slots=True)
 class FeedsConfig:
     stale_check_interval_seconds: float
     binance: BinanceFeedConfig
+    forex: ForexFeedConfig
+
+
+@dataclass(frozen=True, slots=True)
+class PaperTradingConfig:
+    initial_balance: float
+    risk_per_trade_pct: float
+    auto_execute_signals: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +125,7 @@ class Settings:
     storage: StorageConfig
     feeds: FeedsConfig
     backtest: BacktestSettings
+    paper_trading: PaperTradingConfig
 
 
 def _require_section(raw: dict[str, Any], key: str) -> dict[str, Any]:
@@ -133,7 +151,9 @@ def load_settings(config_path: Path | None = None) -> Settings:
     storage_raw = _require_section(raw, "storage")
     feeds_raw = _require_section(raw, "feeds")
     binance_raw = _require_section(feeds_raw, "binance")
+    forex_raw = _require_section(feeds_raw, "forex")
     backtest_raw = _require_section(raw, "backtest")
+    paper_raw = _require_section(raw, "paper_trading")
 
     data_dir_value = Path(str(storage_raw["data_dir"]))
     data_dir = data_dir_value if data_dir_value.is_absolute() else root / data_dir_value
@@ -197,6 +217,13 @@ def load_settings(config_path: Path | None = None) -> Settings:
                 backoff_base_seconds=float(binance_raw["backoff_base_seconds"]),
                 backoff_max_seconds=float(binance_raw["backoff_max_seconds"]),
             ),
+            forex=ForexFeedConfig(
+                provider=str(forex_raw["provider"]),
+                default_symbol=str(forex_raw["default_symbol"]),
+                watchlist=tuple(str(item) for item in forex_raw["watchlist"]),
+                rest_base_url=str(forex_raw["rest_base_url"]),
+                ws_base_url=str(forex_raw["ws_base_url"]),
+            ),
         ),
         backtest=BacktestSettings(
             initial_capital=float(backtest_raw["initial_capital"]),
@@ -207,5 +234,10 @@ def load_settings(config_path: Path | None = None) -> Settings:
             close_on_opposite_signal=bool(backtest_raw["close_on_opposite_signal"]),
             warmup_candles=int(backtest_raw["warmup_candles"]),
             default_days=int(backtest_raw["default_days"]),
+        ),
+        paper_trading=PaperTradingConfig(
+            initial_balance=float(paper_raw["initial_balance"]),
+            risk_per_trade_pct=float(paper_raw["risk_per_trade_pct"]),
+            auto_execute_signals=bool(paper_raw["auto_execute_signals"]),
         ),
     )
