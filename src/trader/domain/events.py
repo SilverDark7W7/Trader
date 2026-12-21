@@ -1,0 +1,47 @@
+"""Eventos inmutables publicados en memoria dentro del proceso único."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+
+from trader.domain.models import Candle, LatencySnapshot, SignalSnapshot, TradeRecord
+
+
+@dataclass(frozen=True, slots=True)
+class CandleUpdated:
+    candle: Candle
+    received_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class LatencyUpdated:
+    snapshot: LatencySnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class SignalPreparing:
+    signal: SignalSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class SignalConfirmed:
+    signal: SignalSnapshot
+
+
+@dataclass(frozen=True, slots=True)
+class TradeRecorded:
+    trade: TradeRecord
+
+
+@dataclass(frozen=True, slots=True)
+class TradeClosed:
+    trade: TradeRecord
+
+
+@dataclass(frozen=True, slots=True)
+class AntiTiltAlert:
+    triggered_at: datetime
+    reason: str
+    consecutive_losses: int
+    session_flags: tuple[str, ...] = ()

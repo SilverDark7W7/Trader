@@ -1,0 +1,29 @@
+# Entorno virtual y caché Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Herramientas de test y lint
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secretos y configuración local
+.env
+.env.local
+
+# Datos locales (DB SQLite y capturas)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Archivos del SO / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

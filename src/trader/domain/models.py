@@ -1,0 +1,138 @@
+"""Entidades inmutables y reglas puras de clasificación del dominio."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from enum import StrEnum
+from pathlib import Path
+
+
+class MarketType(StrEnum):
+    CRYPTO = "crypto"
+    FOREX = "forex"
+
+
+class Side(StrEnum):
+    BUY = "buy"
+    SELL = "sell"
+
+
+class SignalStage(StrEnum):
+    NEUTRAL = "neutral"
+    PREPARING = "preparing"
+    CONFIRMED = "confirmed"
+
+
+class LatencyStatus(StrEnum):
+    OK = "ok"
+    WARN = "warn"
+    CRITICAL = "critical"
+
+
+class DayVerdict(StrEnum):
+    EXCELLENT = "excellent"
+    GOOD = "good"
+    FAIR = "fair"
+    BAD = "bad"
+
+
+def classify_latency(
+    network_ms: float,
+    app_ms: float,
+    stale_seconds: float = 0.0,
+    ok_ms: float = 150.0,
+    warn_ms: float = 400.0,
+    stale_limit_s: float = 3.0,
+) -> LatencyStatus:
+    """Clasifica el retraso total (Red + App) y feed congelado en un semáforo."""
+    if stale_seconds > stale_limit_s:
+        return LatencyStatus.CRITICAL
+    total_ms = network_ms + app_ms
+    if total_ms > warn_ms:
+        return LatencyStatus.CRITICAL
+    if total_ms >= ok_ms:
+        return LatencyStatus.WARN
+    return LatencyStatus.OK
+
+
+@dataclass(frozen=True, slots=True)
+class Candle:
+    market: MarketType
+    symbol: str
+    timeframe: str
+    open_time_ms: int
+    close_time_ms: int
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float
+    is_closed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LatencySnapshot:
+    symbol: str
+    network_ms: float
+    app_ms: float
+    clock_offset_ms: float = 0.0
+    stale_seconds: float = 0.0
+    status: LatencyStatus = LatencyStatus.OK
+
+    @property
+    def total_ms(self) -> float:
+        return self.network_ms + self.app_ms
+
+
+@dataclass(frozen=True, slots=True)
+class SignalSnapshot:
+    symbol: str
+    timeframe: str
+    stage: SignalStage
+    side: Side | None
+    confluences: int
+    max_confluences: int
+    price: float
+    timestamp_ms: int
+    indicators: dict[str, float] = field(default_factory=dict)
+    reason: str = ""
+    app_ms: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class TradeRecord:
+    trade_id: str
+    market: MarketType
+    symbol: str
+    timeframe: str
+    side: Side
+    origin: str
+    opened_at: datetime
+    entry_price: float
+    stop_loss: float
+    take_profit: float
+    closed_at: datetime | None = None
+    exit_price: float | None = None
+    pnl: float | None = None
+    r_multiple: float | None = None
+    execution_score: int | None = None
+    error_tags: tuple[str, ...] = ()
+    notes: str = ""
+    before_screenshot: Path | None = None
+    after_screenshot: Path | None = None
+    indicators_snapshot: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class DailyReview:
+    review_date: date
+    total_trades: int
+    win_rate: float
+    net_pnl: float
+    avg_r: float
+    plan_adherence_pct: float
+    verdict: DayVerdict
+    top_errors: tuple[tuple[str, int], ...] = ()
+    reflection: str = ""
+    improvement_action: str = ""

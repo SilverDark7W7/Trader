@@ -1,0 +1,141 @@
+"""Carga de configuración portable (Linux y Windows) usando pathlib.Path."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+def default_project_root() -> Path:
+    """Retorna la raíz del proyecto partiendo de src/trader/config.py."""
+    return Path(__file__).resolve().parents[2]
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    name: str
+    mode: str
+
+
+@dataclass(frozen=True, slots=True)
+class MarketsConfig:
+    default_market: str
+    default_symbol: str
+    watchlist: tuple[str, ...]
+    timeframes: tuple[str, ...]
+    history_candles: int
+
+
+@dataclass(frozen=True, slots=True)
+class LatencyConfig:
+    ok_ms: float
+    warn_ms: float
+    stale_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class EngineConfig:
+    ema_fast: int
+    ema_slow: int
+    rsi_period: int
+    atr_period: int
+    volume_multiplier: float
+    cooldown_candles: int
+    min_confluences_preparing: int
+    min_confluences_confirmed: int
+
+
+@dataclass(frozen=True, slots=True)
+class JournalConfig:
+    default_error_tags: tuple[str, ...]
+    anti_tilt_consecutive_losses: int
+
+
+@dataclass(frozen=True, slots=True)
+class StorageConfig:
+    data_dir: Path
+    db_path: Path
+    screenshots_dir: Path
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    project_root: Path
+    config_path: Path
+    app: AppConfig
+    markets: MarketsConfig
+    latency: LatencyConfig
+    engine: EngineConfig
+    journal: JournalConfig
+    storage: StorageConfig
+
+
+def _require_section(raw: dict[str, Any], key: str) -> dict[str, Any]:
+    section = raw.get(key)
+    if not isinstance(section, dict):
+        raise ValueError(f"Falta la sección obligatoria '{key}' en la configuración.")
+    return section
+
+
+def load_settings(config_path: Path | None = None) -> Settings:
+    """Lee config/settings.yaml y resuelve rutas portables con pathlib.Path."""
+    root = default_project_root()
+    resolved_config = (config_path or root / "config" / "settings.yaml").resolve()
+    raw = yaml.safe_load(resolved_config.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Formato YAML inválido en {resolved_config}")
+
+    app_raw = _require_section(raw, "app")
+    markets_raw = _require_section(raw, "markets")
+    latency_raw = _require_section(raw, "latency")
+    engine_raw = _require_section(raw, "engine")
+    journal_raw = _require_section(raw, "journal")
+    storage_raw = _require_section(raw, "storage")
+
+    data_dir_value = Path(str(storage_raw["data_dir"]))
+    data_dir = data_dir_value if data_dir_value.is_absolute() else root / data_dir_value
+    db_path = data_dir / str(storage_raw["db_filename"])
+    screenshots_dir = data_dir / str(storage_raw["screenshots_dirname"])
+
+    return Settings(
+        project_root=root,
+        config_path=resolved_config,
+        app=AppConfig(
+            name=str(app_raw["name"]),
+            mode=str(app_raw["mode"]),
+        ),
+        markets=MarketsConfig(
+            default_market=str(markets_raw["default_market"]),
+            default_symbol=str(markets_raw["default_symbol"]),
+            watchlist=tuple(str(item) for item in markets_raw["watchlist"]),
+            timeframes=tuple(str(item) for item in markets_raw["timeframes"]),
+            history_candles=int(markets_raw["history_candles"]),
+        ),
+        latency=LatencyConfig(
+            ok_ms=float(latency_raw["ok_ms"]),
+            warn_ms=float(latency_raw["warn_ms"]),
+            stale_seconds=float(latency_raw["stale_seconds"]),
+        ),
+        engine=EngineConfig(
+            ema_fast=int(engine_raw["ema_fast"]),
+            ema_slow=int(engine_raw["ema_slow"]),
+            rsi_period=int(engine_raw["rsi_period"]),
+            atr_period=int(engine_raw["atr_period"]),
+            volume_multiplier=float(engine_raw["volume_multiplier"]),
+            cooldown_candles=int(engine_raw["cooldown_candles"]),
+            min_confluences_preparing=int(engine_raw["min_confluences_preparing"]),
+            min_confluences_confirmed=int(engine_raw["min_confluences_confirmed"]),
+        ),
+        journal=JournalConfig(
+            default_error_tags=tuple(str(item) for item in journal_raw["default_error_tags"]),
+            anti_tilt_consecutive_losses=int(journal_raw["anti_tilt_consecutive_losses"]),
+        ),
+        storage=StorageConfig(
+            data_dir=data_dir,
+            db_path=db_path,
+            screenshots_dir=screenshots_dir,
+        ),
+    )

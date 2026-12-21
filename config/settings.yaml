@@ -1,0 +1,46 @@
+app:
+  name: Trader
+  mode: study_alerts_only
+
+markets:
+  default_market: crypto
+  default_symbol: BTCUSDT
+  watchlist:
+    - BTCUSDT
+    - ETHUSDT
+  timeframes:
+    - 1m
+    - 5m
+    - 15m
+  history_candles: 500
+
+latency:
+  ok_ms: 150
+  warn_ms: 400
+  stale_seconds: 3.0
+
+engine:
+  ema_fast: 20
+  ema_slow: 50
+  rsi_period: 14
+  atr_period: 14
+  volume_multiplier: 1.5
+  cooldown_candles: 2
+  min_confluences_preparing: 3
+  min_confluences_confirmed: 4
+
+journal:
+  default_error_tags:
+    - FOMO
+    - Entrada tardía
+    - Moví el SL
+    - Contra tendencia
+    - Sobreoperar
+    - Sin confluencia
+    - Noticia de alto impacto
+  anti_tilt_consecutive_losses: 3
+
+storage:
+  data_dir: data
+  db_filename: trader.db
+  screenshots_dirname: screenshots
