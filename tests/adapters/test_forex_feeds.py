@@ -106,3 +106,41 @@ async def test_mt5_guard_on_non_windows() -> None:
         feed = Mt5ForexFeed()
         with pytest.raises(FeedError, match="Windows"):
             await feed.fetch_historical("EURUSD", "1m", 10)
+
+
+async def test_yahoo_forex_feed_parses_eurusd_without_api_key() -> None:
+    from trader.adapters.feeds.yahoo_forex import YahooForexFeed, to_yahoo_forex_ticker
+
+    assert to_yahoo_forex_ticker("EURUSD") == "EURUSD=X"
+    assert to_yahoo_forex_ticker("eur/usd") == "EURUSD=X"
+
+    async def fake_get(_url: str, _params: dict[str, Any] | None) -> dict[str, Any]:
+        return {
+            "chart": {
+                "result": [
+                    {
+                        "timestamp": [1_700_000_000, 1_700_000_300],
+                        "indicators": {
+                            "quote": [
+                                {
+                                    "open": [1.0680, 1.0685],
+                                    "high": [1.0690, 1.0695],
+                                    "low": [1.0675, 1.0682],
+                                    "close": [1.0685, 1.0691],
+                                    "volume": [0, 0],
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "error": None,
+            }
+        }
+
+    feed = YahooForexFeed(http_get_json=fake_get)
+    candles = await feed.fetch_historical("EURUSD", "5m", 10)
+    assert len(candles) == 2
+    assert candles[0].market is MarketType.FOREX
+    assert candles[0].symbol == "EURUSD"
+    assert candles[0].is_closed is True
+    assert candles[1].close == pytest.approx(1.0691)

@@ -411,6 +411,8 @@ class DashboardWindow(QMainWindow):
         conn_color = COLOR_GREEN if status_txt == "CONNECTED" else COLOR_RED
         self._lbl_conn.setText(f"● {status_txt}")
         self._lbl_conn.setStyleSheet(f"color: {conn_color}; font-weight: 700; padding: 2px 8px;")
+        if status_txt == "DISCONNECTED" and self._vm.feed_detail:
+            self._status_bar.showMessage(f"Error de conexión: {self._vm.feed_detail}")
 
         lat = self._vm.latency
         lcolor = latency_color(lat.status)
