@@ -44,3 +44,11 @@ storage:
   data_dir: data
   db_filename: trader.db
   screenshots_dirname: screenshots
+
+feeds:
+  stale_check_interval_seconds: 0.5
+  binance:
+    rest_base_url: https://api.binance.com
+    ws_base_url: wss://stream.binance.com:9443
+    backoff_base_seconds: 0.5
+    backoff_max_seconds: 30

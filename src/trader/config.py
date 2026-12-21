@@ -62,6 +62,20 @@ class StorageConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class BinanceFeedConfig:
+    rest_base_url: str
+    ws_base_url: str
+    backoff_base_seconds: float
+    backoff_max_seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class FeedsConfig:
+    stale_check_interval_seconds: float
+    binance: BinanceFeedConfig
+
+
+@dataclass(frozen=True, slots=True)
 class Settings:
     project_root: Path
     config_path: Path
@@ -71,6 +85,7 @@ class Settings:
     engine: EngineConfig
     journal: JournalConfig
     storage: StorageConfig
+    feeds: FeedsConfig
 
 
 def _require_section(raw: dict[str, Any], key: str) -> dict[str, Any]:
@@ -94,6 +109,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
     engine_raw = _require_section(raw, "engine")
     journal_raw = _require_section(raw, "journal")
     storage_raw = _require_section(raw, "storage")
+    feeds_raw = _require_section(raw, "feeds")
+    binance_raw = _require_section(feeds_raw, "binance")
 
     data_dir_value = Path(str(storage_raw["data_dir"]))
     data_dir = data_dir_value if data_dir_value.is_absolute() else root / data_dir_value
@@ -137,5 +154,14 @@ def load_settings(config_path: Path | None = None) -> Settings:
             data_dir=data_dir,
             db_path=db_path,
             screenshots_dir=screenshots_dir,
+        ),
+        feeds=FeedsConfig(
+            stale_check_interval_seconds=float(feeds_raw["stale_check_interval_seconds"]),
+            binance=BinanceFeedConfig(
+                rest_base_url=str(binance_raw["rest_base_url"]),
+                ws_base_url=str(binance_raw["ws_base_url"]),
+                backoff_base_seconds=float(binance_raw["backoff_base_seconds"]),
+                backoff_max_seconds=float(binance_raw["backoff_max_seconds"]),
+            ),
         ),
     )

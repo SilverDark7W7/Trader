@@ -37,6 +37,14 @@ class DayVerdict(StrEnum):
     BAD = "bad"
 
 
+class FeedStatus(StrEnum):
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    DISCONNECTED = "disconnected"
+    RECONNECTING = "reconnecting"
+    STOPPED = "stopped"
+
+
 def classify_latency(
     network_ms: float,
     app_ms: float,
@@ -69,6 +77,14 @@ class Candle:
     close: float
     volume: float
     is_closed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MarketTick:
+    candle: Candle
+    event_time_ms: int
+    received_local_ms: int
+    app_ms: float
 
 
 @dataclass(frozen=True, slots=True)

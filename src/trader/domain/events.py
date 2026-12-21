@@ -5,7 +5,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from trader.domain.models import Candle, LatencySnapshot, SignalSnapshot, TradeRecord
+from trader.domain.models import (
+    Candle,
+    FeedStatus,
+    LatencySnapshot,
+    SignalSnapshot,
+    TradeRecord,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class FeedStatusChanged:
+    status: FeedStatus
+    detail: str = ""
+    attempt: int = 0
+    retry_in_s: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

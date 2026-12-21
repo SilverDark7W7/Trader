@@ -1,4 +1,4 @@
-"""Pruebas unitarias de la Fase 0: configuración, runtime, dominio y blindaje hexagonal."""
+"""Pruebas unitarias de la base hexagonal: config, runtime, dominio y blindaje AST."""
 
 from __future__ import annotations
 
@@ -21,9 +21,9 @@ from trader.domain.models import (
     classify_latency,
 )
 from trader.main import main
-from trader.runtime import install_best_event_loop, select_event_loop_name
+from trader.runtime import detect_event_loop_name, run_async, select_event_loop_name
 
-FORBIDDEN_DOMAIN_IMPORTS = {
+FORBIDDEN_CORE_IMPORTS = {
     "PySide6",
     "pyqtgraph",
     "websockets",
@@ -45,13 +45,20 @@ def test_load_settings_uses_portable_paths() -> None:
     assert settings.latency.ok_ms == 150.0
     assert settings.latency.warn_ms == 400.0
     assert settings.latency.stale_seconds == 3.0
+    assert settings.feeds.binance.rest_base_url.startswith("https://")
+    assert settings.feeds.binance.ws_base_url.startswith("wss://")
 
 
-def test_runtime_event_loop_selection() -> None:
+def test_runtime_event_loop_selection_and_run_async() -> None:
     assert select_event_loop_name("linux") == "uvloop"
     assert select_event_loop_name("win32") == "winloop"
-    active = install_best_event_loop()
-    assert active in {"uvloop", "winloop", "asyncio"}
+    detected = detect_event_loop_name()
+    assert detected in {"uvloop", "winloop", "asyncio"}
+
+    async def sample() -> int:
+        return 42
+
+    assert run_async(sample()) == 42
 
 
 def test_domain_models_and_events_are_immutable() -> None:
@@ -113,10 +120,11 @@ def test_classify_latency_thresholds(
     assert status is expected
 
 
-def test_domain_has_no_forbidden_imports() -> None:
-    domain_dir = Path(__file__).resolve().parents[2] / "src" / "trader" / "domain"
-    python_files = sorted(domain_dir.rglob("*.py"))
-    assert python_files, "No se encontraron archivos en src/trader/domain/"
+@pytest.mark.parametrize("layer", ["domain", "application"])
+def test_core_layers_have_no_forbidden_imports(layer: str) -> None:
+    layer_dir = Path(__file__).resolve().parents[2] / "src" / "trader" / layer
+    python_files = sorted(layer_dir.rglob("*.py"))
+    assert python_files, f"No se encontraron archivos en src/trader/{layer}/"
 
     violations: list[str] = []
     for file_path in python_files:
@@ -124,22 +132,22 @@ def test_domain_has_no_forbidden_imports() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    for forbidden in FORBIDDEN_DOMAIN_IMPORTS:
+                    for forbidden in FORBIDDEN_CORE_IMPORTS:
                         if alias.name == forbidden or alias.name.startswith(f"{forbidden}."):
                             violations.append(f"{file_path.name}: import {alias.name}")
             elif isinstance(node, ast.ImportFrom) and node.module:
-                for forbidden in FORBIDDEN_DOMAIN_IMPORTS:
+                for forbidden in FORBIDDEN_CORE_IMPORTS:
                     if node.module == forbidden or node.module.startswith(f"{forbidden}."):
                         violations.append(f"{file_path.name}: from {node.module} import ...")
 
-    assert not violations, f"Imports prohibidos en domain/: {violations}"
+    assert not violations, f"Imports prohibidos en {layer}/: {violations}"
 
 
 def test_main_entrypoint_returns_zero(capsys: pytest.CaptureFixture[str]) -> None:
-    code = main()
+    code = main([])
     output = capsys.readouterr().out
 
     assert code == 0
     assert "Trader v0.1.0" in output
     assert "BTCUSDT" in output
-    assert "Fase 0" in output
+    assert "Fase 1" in output

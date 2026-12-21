@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Protocol
 
-from trader.domain.models import Candle
+from trader.domain.models import Candle, MarketTick
 
 
 class MarketFeed(Protocol):
@@ -18,16 +18,20 @@ class MarketFeed(Protocol):
         """Descarga velas históricas para precalentar los buffers."""
         ...
 
-    def stream_candles(
+    def stream(
         self,
         symbol: str,
-        timeframe: str,
-    ) -> AsyncIterator[Candle]:
-        """Emite actualizaciones de velas en tiempo real."""
+        timeframes: Sequence[str],
+    ) -> AsyncIterator[MarketTick]:
+        """Emite ticks de velas en tiempo real para uno o varios timeframes."""
         ...
 
     async def sync_clock_offset_ms(self) -> float:
         """Calcula el desfase de reloj (exchange - local) en milisegundos."""
+        ...
+
+    def current_clock_offset_ms(self) -> float:
+        """Retorna el último desfase de reloj calculado en milisegundos."""
         ...
 
     async def close(self) -> None:
