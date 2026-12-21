@@ -24,10 +24,17 @@ engine:
   ema_slow: 50
   rsi_period: 14
   atr_period: 14
+  volume_period: 20
   volume_multiplier: 1.5
+  rsi_buy_min: 50.0
+  rsi_buy_max: 70.0
+  rsi_sell_min: 30.0
+  rsi_sell_max: 50.0
   cooldown_candles: 2
   min_confluences_preparing: 3
   min_confluences_confirmed: 4
+  atr_stop_multiplier: 1.5
+  atr_target_multiplier: 3.0
 
 journal:
   default_error_tags:
@@ -44,6 +51,8 @@ storage:
   data_dir: data
   db_filename: trader.db
   screenshots_dirname: screenshots
+  logs_dirname: logs
+  signals_log_filename: signals.jsonl
 
 feeds:
   stale_check_interval_seconds: 0.5

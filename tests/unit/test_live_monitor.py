@@ -64,6 +64,7 @@ class _FakeFeed:
 
 async def test_live_monitor_publishes_candles_latency_and_report() -> None:
     events: list[object] = []
+    warmups: list[tuple[str, str, int]] = []
     ticks = [
         MarketTick(_make_candle("1m", 101.0, False), 1_000, 1_020, 0.5),
         MarketTick(_make_candle("1m", 102.0, True), 2_000, 2_030, 0.6),
@@ -76,6 +77,7 @@ async def test_live_monitor_publishes_candles_latency_and_report() -> None:
         publish=events.append,
         clock_ms=lambda: 2_050,
         stale_check_interval_s=0.05,
+        on_history=lambda sym, tf, rows: warmups.append((sym, tf, len(rows))),
     )
 
     report = await monitor.run("BTCUSDT", ["1m", "5m"], history_limit=10, duration_s=None)
@@ -83,8 +85,10 @@ async def test_live_monitor_publishes_candles_latency_and_report() -> None:
     assert feed.closed is True
     assert report.ticks == 2
     assert report.closed_candles == 1
-    assert report.clock_offset_ms == 12.5
+    assert report.initial_clock_offset_ms == 12.5
+    assert report.final_clock_offset_ms == 12.5
     assert report.history_counts == {"1m": 3, "5m": 3}
+    assert warmups == [("BTCUSDT", "1m", 3), ("BTCUSDT", "5m", 3)]
     assert report.stale_alerts == 0
     assert len([e for e in events if isinstance(e, CandleUpdated)]) == 2
     assert len([e for e in events if isinstance(e, LatencyUpdated)]) == 2

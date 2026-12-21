@@ -42,10 +42,17 @@ class EngineConfig:
     ema_slow: int
     rsi_period: int
     atr_period: int
+    volume_period: int
     volume_multiplier: float
+    rsi_buy_min: float
+    rsi_buy_max: float
+    rsi_sell_min: float
+    rsi_sell_max: float
     cooldown_candles: int
     min_confluences_preparing: int
     min_confluences_confirmed: int
+    atr_stop_multiplier: float
+    atr_target_multiplier: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +66,8 @@ class StorageConfig:
     data_dir: Path
     db_path: Path
     screenshots_dir: Path
+    logs_dir: Path
+    signals_log_path: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +125,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
     data_dir = data_dir_value if data_dir_value.is_absolute() else root / data_dir_value
     db_path = data_dir / str(storage_raw["db_filename"])
     screenshots_dir = data_dir / str(storage_raw["screenshots_dirname"])
+    logs_dir = data_dir / str(storage_raw["logs_dirname"])
+    signals_log_path = logs_dir / str(storage_raw["signals_log_filename"])
 
     return Settings(
         project_root=root,
@@ -141,10 +152,17 @@ def load_settings(config_path: Path | None = None) -> Settings:
             ema_slow=int(engine_raw["ema_slow"]),
             rsi_period=int(engine_raw["rsi_period"]),
             atr_period=int(engine_raw["atr_period"]),
+            volume_period=int(engine_raw["volume_period"]),
             volume_multiplier=float(engine_raw["volume_multiplier"]),
+            rsi_buy_min=float(engine_raw["rsi_buy_min"]),
+            rsi_buy_max=float(engine_raw["rsi_buy_max"]),
+            rsi_sell_min=float(engine_raw["rsi_sell_min"]),
+            rsi_sell_max=float(engine_raw["rsi_sell_max"]),
             cooldown_candles=int(engine_raw["cooldown_candles"]),
             min_confluences_preparing=int(engine_raw["min_confluences_preparing"]),
             min_confluences_confirmed=int(engine_raw["min_confluences_confirmed"]),
+            atr_stop_multiplier=float(engine_raw["atr_stop_multiplier"]),
+            atr_target_multiplier=float(engine_raw["atr_target_multiplier"]),
         ),
         journal=JournalConfig(
             default_error_tags=tuple(str(item) for item in journal_raw["default_error_tags"]),
@@ -154,6 +172,8 @@ def load_settings(config_path: Path | None = None) -> Settings:
             data_dir=data_dir,
             db_path=db_path,
             screenshots_dir=screenshots_dir,
+            logs_dir=logs_dir,
+            signals_log_path=signals_log_path,
         ),
         feeds=FeedsConfig(
             stale_check_interval_seconds=float(feeds_raw["stale_check_interval_seconds"]),

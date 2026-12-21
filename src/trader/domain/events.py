@@ -44,6 +44,19 @@ class SignalConfirmed:
 
 
 @dataclass(frozen=True, slots=True)
+class SignalCleared:
+    symbol: str
+    timeframe: str
+    timestamp_ms: int
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class SignalEvaluated:
+    signal: SignalSnapshot
+
+
+@dataclass(frozen=True, slots=True)
 class TradeRecorded:
     trade: TradeRecord
 

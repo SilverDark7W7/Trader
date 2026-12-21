@@ -251,7 +251,7 @@ class BinanceFeed:
         try:
             while not self._closed:
                 if has_connected_once:
-                    self._emit_status(FeedStatus.RECONNECTING, f"Conectando a {symbol}", attempt=attempt)
+                    self._emit_status(FeedStatus.CONNECTING, f"Conectando a {symbol}", attempt=attempt)
                 else:
                     self._emit_status(FeedStatus.CONNECTING, f"Conectando a {symbol}")
 

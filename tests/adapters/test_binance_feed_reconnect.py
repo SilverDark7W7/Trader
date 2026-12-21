@@ -103,4 +103,5 @@ async def test_binance_feed_reconnects_with_backoff() -> None:
     connected_events = [e for e in statuses if e.status is FeedStatus.CONNECTED]
     reconnecting_events = [e for e in statuses if e.status is FeedStatus.RECONNECTING]
     assert len(connected_events) == 2
+    assert len(reconnecting_events) == 1
     assert any(e.retry_in_s == 0.5 for e in reconnecting_events)

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from trader.domain.events import CandleUpdated, FeedStatusChanged, LatencyUpdated
 from trader.domain.latency import LatencyStats, LatencyTracker
-from trader.domain.models import FeedStatus
+from trader.domain.models import Candle, FeedStatus
 from trader.ports.feed import MarketFeed
 
 
@@ -17,7 +17,8 @@ from trader.ports.feed import MarketFeed
 class LiveSessionReport:
     symbol: str
     timeframes: tuple[str, ...]
-    clock_offset_ms: float
+    initial_clock_offset_ms: float
+    final_clock_offset_ms: float
     history_counts: dict[str, int]
     ticks: int
     closed_candles: int
@@ -36,12 +37,14 @@ class LiveMonitor:
         publish: Callable[[object], None],
         clock_ms: Callable[[], int],
         stale_check_interval_s: float = 0.5,
+        on_history: Callable[[str, str, list[Candle]], object] | None = None,
     ) -> None:
         self._feed = feed
         self._tracker = tracker
         self._publish = publish
         self._clock_ms = clock_ms
         self._stale_check_interval_s = stale_check_interval_s
+        self._on_history = on_history
         self._reconnects = 0
         self._stale_alerts = 0
 
@@ -66,12 +69,14 @@ class LiveMonitor:
         duration_s: float | None = None,
     ) -> LiveSessionReport:
         tf_tuple = tuple(timeframes)
-        clock_offset_ms = await self._feed.sync_clock_offset_ms()
+        initial_clock_offset_ms = await self._feed.sync_clock_offset_ms()
 
         history_counts: dict[str, int] = {}
         for tf in tf_tuple:
             candles = await self._feed.fetch_historical(symbol, tf, history_limit)
             history_counts[tf] = len(candles)
+            if self._on_history is not None:
+                self._on_history(symbol.upper(), tf, candles)
 
         ticks = 0
         closed_candles = 0
@@ -105,7 +110,8 @@ class LiveMonitor:
         return LiveSessionReport(
             symbol=symbol.upper(),
             timeframes=tf_tuple,
-            clock_offset_ms=clock_offset_ms,
+            initial_clock_offset_ms=initial_clock_offset_ms,
+            final_clock_offset_ms=self._feed.current_clock_offset_ms(),
             history_counts=history_counts,
             ticks=ticks,
             closed_candles=closed_candles,
