@@ -1,20 +1,22 @@
-"""Ventana principal Dashboard En Vivo con buscador dinámico y diseño cognitivo."""
+"""Ventana principal Dashboard En Vivo — diseño cognitivo despejado (Fase 1)."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QProgressBar,
     QPushButton,
     QStackedWidget,
@@ -28,14 +30,16 @@ from trader.adapters.feeds.catalog import (
     resolve_custom_symbol,
     search_assets,
 )
-from trader.adapters.ui.chart_widget import LiveChartWidget
+from trader.adapters.ui.chart_widget import LiveChartWidget, format_price_label
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
     APP_QSS,
+    BORDER_SUBTLE,
     COLOR_AMBER,
     COLOR_GREEN,
     COLOR_RED,
     TEXT_MUTED,
+    TEXT_PRIMARY,
     latency_color,
     signal_colors,
 )
@@ -52,28 +56,28 @@ def build_guidance_phrase(
     stage: SignalStage,
     side: Side | None,
 ) -> str:
-    """Genera una frase clara en español explicando qué falta o qué hacer."""
+    """Genera una frase simple en español sin siglas explicando qué falta o qué hacer."""
     side_txt = "compra" if side is Side.BUY else ("venta" if side is Side.SELL else "señal")
     if stage is SignalStage.CONFIRMED:
         return f"Señal de {side_txt} confirmada al cierre. Respeta tu Stop Loss."
     missing: list[str] = []
     if not trend_ok:
-        missing.append("tendencia EMA")
+        missing.append("tendencia clara")
     if not rsi_ok:
-        missing.append("fuerza RSI")
+        missing.append("fuerza")
     if not price_ok:
-        missing.append("precio sobre/bajo EMA20")
+        missing.append("ubicación del precio")
     if not vol_ok:
         missing.append("volumen alto")
     if not missing:
-        return f"Todas las reglas alineadas para {side_txt}: espera el cierre de vela."
+        return f"Todo alineado para {side_txt}. Espera el cierre de la vela."
     if len(missing) == 1:
         return f"Falta solo: {missing[0]} para confirmar {side_txt}."
-    return "Faltan: " + ", ".join(missing) + "."
+    return "Espera. Faltan: " + ", ".join(missing) + "."
 
 
 class DashboardWindow(QMainWindow):
-    """Panel principal multiplataforma de Trader con buscador dinámico y UX cognitiva."""
+    """Panel principal minimalista con menú Herramientas, horas reales y 4 bloques claros."""
 
     request_toggle_overlay = Signal(bool)
     request_toggle_ghost = Signal(bool)
@@ -84,6 +88,7 @@ class DashboardWindow(QMainWindow):
     request_switch_market = Signal(str, str)
     request_toggle_paper = Signal(bool)
     request_toggle_favorite = Signal(str, str)
+    request_quick_trade = Signal(str)
 
     def __init__(
         self,
@@ -111,7 +116,7 @@ class DashboardWindow(QMainWindow):
         )
         self._loading_symbol: str | None = None
 
-        self.setWindowTitle("Trader — Asistente de Estudio (Cripto & Forex)")
+        self.setWindowTitle("Trader — Copiloto de Estudio (Cripto & Forex)")
         self.resize(1320, 780)
         self.setStyleSheet(APP_QSS)
 
@@ -129,6 +134,7 @@ class DashboardWindow(QMainWindow):
 
         self._pages = QStackedWidget()
         self._pages.addWidget(self._build_live_page())
+        self._pages.addWidget(self._build_alerts_page())
         self._pages.addWidget(
             self._build_placeholder_page(
                 "Backtesting Histórico",
@@ -149,17 +155,16 @@ class DashboardWindow(QMainWindow):
 
         self._status_bar = self.statusBar()
         self._status_bar.showMessage(
-            "Listo · Ctrl+K buscar par · Doble clic en gráfico para centrar · Ctrl+Shift+C capturar"
+            "Listo · Ctrl+K buscar par · Doble clic en gráfico para centrar"
         )
 
-        # Atajo Ctrl+K para ir directo al buscador
         shortcut_search = QShortcut(QKeySequence("Ctrl+K"), self)
         shortcut_search.activated.connect(self._focus_search)
 
         self._vm.state_changed.connect(self.refresh_state)
         self._vm.candles_changed.connect(self.refresh_chart)
         self._vm.alert_added.connect(self._prepend_alert)
-        self._vm.ghost_mode_changed.connect(self._sync_ghost_button)
+        self._vm.ghost_mode_changed.connect(self._sync_ghost_action)
         self._vm.status_message.connect(self._status_bar.showMessage)
 
         self._clock_timer = QTimer(self)
@@ -175,26 +180,24 @@ class DashboardWindow(QMainWindow):
         bar = QFrame()
         bar.setObjectName("Panel")
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 8, 14, 8)
+        layout.setSpacing(12)
 
         brand = QLabel("Trader")
         brand.setStyleSheet(f"color: {ACCENT_CYAN}; font-size: 17px; font-weight: 800;")
         layout.addWidget(brand)
 
-        # Buscador rápido Ctrl+K
         self._top_search = QLineEdit()
-        self._top_search.setPlaceholderText("Buscar par (Ctrl+K): SOL, XRP, EURUSD, Oro...")
-        self._top_search.setFixedWidth(285)
+        self._top_search.setPlaceholderText("Buscar par (Ctrl+K): BTC, SOL, EURUSD, Oro...")
+        self._top_search.setFixedWidth(300)
         self._top_search.setStyleSheet(
-            "background-color: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 5px 10px;"
+            "background-color: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 6px 10px;"
         )
         self._top_search.textChanged.connect(self._on_search_text_changed)
         self._top_search.returnPressed.connect(self._on_search_enter)
         layout.addWidget(self._top_search)
 
-        # Semáforo humano de conexión (tooltip tiene el desglose técnico)
-        self._lbl_latency_bar = QLabel("● Conexión: Conectando...")
+        self._lbl_latency_bar = QLabel("● Conectando...")
         self._lbl_latency_bar.setStyleSheet(
             "padding: 4px 10px; border-radius: 8px; font-weight: 700;"
         )
@@ -203,52 +206,57 @@ class DashboardWindow(QMainWindow):
 
         self._btn_paper = QPushButton("Paper: OFF")
         self._btn_paper.setCheckable(True)
-        self._btn_paper.setToolTip(
-            "Modo simulación (Paper Trading): practica señales en vivo con dinero virtual sin arriesgar capital real."
-        )
+        self._btn_paper.setToolTip("Practica señales en vivo con capital virtual sin arriesgar dinero real.")
         self._btn_paper.toggled.connect(self._on_paper_toggled)
+        layout.addWidget(self._btn_paper)
 
         self._btn_overlay = QPushButton("Overlay")
         self._btn_overlay.setCheckable(True)
         self._btn_overlay.setChecked(True)
         self._btn_overlay.setToolTip("Muestra u oculta la ventana flotante compacta sobre tus gráficos.")
         self._btn_overlay.toggled.connect(self.request_toggle_overlay.emit)
+        layout.addWidget(self._btn_overlay)
 
-        self._btn_ghost = QPushButton("Fantasma")
-        self._btn_ghost.setCheckable(True)
-        self._btn_ghost.setToolTip(
-            "Modo Fantasma (Ctrl+Shift+G): tus clics atraviesan el overlay para dibujar en el gráfico de atrás."
-        )
-        self._btn_ghost.toggled.connect(self.request_toggle_ghost.emit)
+        # Menú compacto Herramientas ▾ (agrupa acciones secundarias para limpiar la barra)
+        self._btn_tools = QPushButton("Herramientas ▾")
+        self._tools_menu = QMenu(self)
 
-        btn_region = QPushButton("Región")
-        btn_region.setToolTip("Dibuja un recuadro sobre la zona de velas que quieres capturar.")
-        btn_region.clicked.connect(self.request_select_region.emit)
+        self._act_ghost = QAction("Modo Fantasma (Ctrl+Shift+G)", self)
+        self._act_ghost.setCheckable(True)
+        self._act_ghost.toggled.connect(self.request_toggle_ghost.emit)
 
-        btn_capture = QPushButton("Capturar")
-        btn_capture.setToolTip("Guarda una foto instantánea de la región seleccionada (Ctrl+Shift+C).")
-        btn_capture.clicked.connect(self.request_capture.emit)
+        act_region = QAction("Seleccionar Región de Captura", self)
+        act_region.triggered.connect(self.request_select_region.emit)
 
-        self._btn_sound = QPushButton("Sonido ON")
-        self._btn_sound.setCheckable(True)
-        self._btn_sound.setChecked(True)
-        self._btn_sound.setToolTip("Activa o silencia las alertas sonoras de compra, venta y conexión.")
-        self._btn_sound.toggled.connect(self._on_sound_toggled)
+        act_capture = QAction("Capturar Pantalla (Ctrl+Shift+C)", self)
+        act_capture.triggered.connect(self.request_capture.emit)
 
-        for btn in (self._btn_paper, self._btn_overlay, self._btn_ghost, btn_region, btn_capture, self._btn_sound):
-            layout.addWidget(btn)
+        self._act_sound = QAction("Alertas Sonoras", self)
+        self._act_sound.setCheckable(True)
+        self._act_sound.setChecked(True)
+        self._act_sound.toggled.connect(self.request_toggle_sound.emit)
+
+        self._tools_menu.addAction(self._act_ghost)
+        self._tools_menu.addSeparator()
+        self._tools_menu.addAction(act_region)
+        self._tools_menu.addAction(act_capture)
+        self._tools_menu.addSeparator()
+        self._tools_menu.addAction(self._act_sound)
+        self._btn_tools.setMenu(self._tools_menu)
+        layout.addWidget(self._btn_tools)
+
         return bar
 
     def _build_sidebar(self) -> QFrame:
         side = QFrame()
         side.setObjectName("Panel")
-        side.setFixedWidth(135)
+        side.setFixedWidth(128)
         layout = QVBoxLayout(side)
         layout.setContentsMargins(8, 10, 8, 10)
         layout.setSpacing(6)
 
         self._nav_buttons: list[QPushButton] = []
-        for idx, name in enumerate(("En Vivo", "Backtest", "Diario")):
+        for idx, name in enumerate(("En Vivo", "Alertas", "Backtest", "Diario")):
             btn = QPushButton(name)
             btn.setCheckable(True)
             btn.setChecked(idx == 0)
@@ -263,23 +271,37 @@ class DashboardWindow(QMainWindow):
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == index)
 
+    def _build_alerts_page(self) -> QWidget:
+        panel = QFrame()
+        panel.setObjectName("Panel")
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        hdr = QLabel("Historial de Alertas de la Sesión")
+        hdr.setObjectName("Title")
+        sub = QLabel("Aquí se registran todas las señales PREPARANDO y CONFIRMADAS sin distraer tu gráfico.")
+        sub.setObjectName("Muted")
+        lay.addWidget(hdr)
+        lay.addWidget(sub)
+
+        self._alerts_list = QListWidget()
+        lay.addWidget(self._alerts_list, 1)
+        return panel
+
     def _build_live_page(self) -> QWidget:
         page = QWidget()
         layout = QHBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        # ZONA 1 (Izquierda — ELEGIR): Buscador + Filtros + Lista dinámica
+        # ZONA 1 (Izquierda — ELEGIR)
         watch_panel = QFrame()
         watch_panel.setObjectName("Panel")
-        watch_panel.setFixedWidth(235)
+        watch_panel.setFixedWidth(220)
         w_lay = QVBoxLayout(watch_panel)
         w_lay.setContentsMargins(10, 10, 10, 10)
         w_lay.setSpacing(8)
-
-        lbl_w = QLabel("1. ELEGIR MERCADO")
-        lbl_w.setObjectName("Muted")
-        w_lay.addWidget(lbl_w)
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(4)
@@ -298,9 +320,7 @@ class DashboardWindow(QMainWindow):
         w_lay.addLayout(filter_row)
 
         tf_row = QHBoxLayout()
-        tf_lbl = QLabel("Velas:")
-        tf_lbl.setToolTip("Duración de cada vela en el gráfico (1m, 5m, 15m).")
-        tf_row.addWidget(tf_lbl)
+        tf_row.addWidget(QLabel("Velas:"))
         self._cmb_tf = QComboBox()
         self._cmb_tf.addItems(self._timeframes)
         self._cmb_tf.setCurrentText(self._vm.active_timeframe)
@@ -312,13 +332,13 @@ class DashboardWindow(QMainWindow):
         self._watchlist_widget.itemClicked.connect(self._on_asset_item_clicked)
         w_lay.addWidget(self._watchlist_widget, 1)
 
-        self._lbl_catalog_hint = QLabel("Escribe arriba y pulsa Enter para abrir cualquier par.")
+        self._lbl_catalog_hint = QLabel("Busca arriba y pulsa Enter.")
         self._lbl_catalog_hint.setObjectName("Muted")
         self._lbl_catalog_hint.setWordWrap(True)
         w_lay.addWidget(self._lbl_catalog_hint)
         layout.addWidget(watch_panel, 0)
 
-        # ZONA 2 (Centro — MIRAR): Gráfico + Leyenda EMA + Favorito + Centrar
+        # ZONA 2 (Centro — MIRAR)
         chart_panel = QFrame()
         chart_panel.setObjectName("Panel")
         c_lay = QVBoxLayout(chart_panel)
@@ -330,9 +350,10 @@ class DashboardWindow(QMainWindow):
         self._lbl_chart_title.setObjectName("Title")
         chart_hdr.addWidget(self._lbl_chart_title)
 
-        self._btn_fav = QPushButton("☆ Favorito")
+        self._btn_fav = QPushButton("☆")
         self._btn_fav.setCheckable(True)
-        self._btn_fav.setToolTip("Fija o quita este par de tu lista rápida de favoritos.")
+        self._btn_fav.setFixedWidth(36)
+        self._btn_fav.setToolTip("Fijar o quitar de favoritos.")
         self._btn_fav.clicked.connect(self._on_fav_clicked)
         chart_hdr.addWidget(self._btn_fav)
 
@@ -343,15 +364,15 @@ class DashboardWindow(QMainWindow):
 
         lbl_ema20 = QLabel("— EMA 20")
         lbl_ema20.setStyleSheet(f"color: {ACCENT_CYAN}; font-size: 11px; font-weight: 700;")
-        lbl_ema20.setToolTip("Media móvil rápida de 20 velas (dirección inmediata del precio).")
+        lbl_ema20.setToolTip("Media móvil rápida de 20 velas.")
         lbl_ema50 = QLabel("— EMA 50")
         lbl_ema50.setStyleSheet(f"color: {COLOR_AMBER}; font-size: 11px; font-weight: 700;")
-        lbl_ema50.setToolTip("Media móvil lenta de 50 velas (tendencia principal).")
+        lbl_ema50.setToolTip("Media móvil lenta de 50 velas.")
         chart_hdr.addWidget(lbl_ema20)
         chart_hdr.addWidget(lbl_ema50)
 
         btn_center = QPushButton("Centrar")
-        btn_center.setToolTip("Re-enfocar en las últimas velas (o haz doble clic en el gráfico).")
+        btn_center.setToolTip("Re-enfocar velas (o doble clic en el gráfico).")
         btn_center.clicked.connect(lambda: self._chart.fit_to_candles())
         chart_hdr.addWidget(btn_center)
         c_lay.addLayout(chart_hdr)
@@ -360,36 +381,35 @@ class DashboardWindow(QMainWindow):
         c_lay.addWidget(self._chart, 1)
         layout.addWidget(chart_panel, 1)
 
-        # ZONA 3 (Derecha — DECIDIR): Acción principal + Qué falta + 4 reglas + Niveles R:R
+        # ZONA 3 (Derecha — DECIDIR: 4 bloques limpios y aireados)
         insp = QFrame()
         insp.setObjectName("Panel")
-        insp.setFixedWidth(315)
+        insp.setFixedWidth(290)
         i_lay = QVBoxLayout(insp)
-        i_lay.setContentsMargins(10, 10, 10, 10)
-        i_lay.setSpacing(8)
+        i_lay.setContentsMargins(14, 14, 14, 14)
+        i_lay.setSpacing(14)
 
-        lbl_dec = QLabel("3. DECISIÓN EN VIVO")
-        lbl_dec.setObjectName("Muted")
-        i_lay.addWidget(lbl_dec)
-
+        # Bloque 1: Semáforo principal grande
         self._action_card = QFrame()
         ac_lay = QVBoxLayout(self._action_card)
-        ac_lay.setContentsMargins(10, 10, 10, 10)
-        ac_lay.setSpacing(2)
-        self._lbl_action_title = QLabel("ESPERAR")
+        ac_lay.setContentsMargins(12, 16, 12, 16)
+        ac_lay.setSpacing(4)
+        self._lbl_action_title = QLabel("ESPERA")
         self._lbl_action_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lbl_action_title.setStyleSheet("font-size: 20px; font-weight: 900; background: transparent;")
-        self._lbl_action_sub = QLabel("Sin señal clara todavía · 0/4")
+        self._lbl_action_title.setStyleSheet("font-size: 22px; font-weight: 900; background: transparent;")
+        self._lbl_action_sub = QLabel("0 de 4 condiciones")
         self._lbl_action_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._lbl_action_sub.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; background: transparent;")
         ac_lay.addWidget(self._lbl_action_title)
         ac_lay.addWidget(self._lbl_action_sub)
         i_lay.addWidget(self._action_card)
 
-        self._lbl_guidance = QLabel("Observando el mercado hasta que se alineen las reglas.")
+        # Bloque 2: 1 frase simple en lenguaje humano + barra limpia
+        self._lbl_guidance = QLabel("Observando el mercado hasta que haya una oportunidad clara.")
         self._lbl_guidance.setWordWrap(True)
+        self._lbl_guidance.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._lbl_guidance.setStyleSheet(
-            f"color: {ACCENT_CYAN}; font-size: 12px; font-weight: 600; padding: 2px 4px;"
+            f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600; padding: 2px 4px;"
         )
         i_lay.addWidget(self._lbl_guidance)
 
@@ -400,73 +420,90 @@ class DashboardWindow(QMainWindow):
         self._confl_bar.setFixedHeight(8)
         i_lay.addWidget(self._confl_bar)
 
-        chk_card = QFrame()
-        chk_card.setObjectName("Card")
-        chk_lay = QVBoxLayout(chk_card)
-        chk_lay.setContentsMargins(10, 8, 10, 8)
-        chk_lay.setSpacing(4)
-        lbl_chk_hdr = QLabel("POR QUÉ (4 REGLAS)")
-        lbl_chk_hdr.setObjectName("Muted")
-        chk_lay.addWidget(lbl_chk_hdr)
+        # Bloque 3: 4 píldoras simples (números técnicos solo en tooltip)
+        pills_grid = QGridLayout()
+        pills_grid.setSpacing(8)
+        self._pill_trend = self._make_rule_pill("○ Tendencia")
+        self._pill_rsi = self._make_rule_pill("○ Fuerza")
+        self._pill_price = self._make_rule_pill("○ Precio")
+        self._pill_vol = self._make_rule_pill("○ Volumen")
+        pills_grid.addWidget(self._pill_trend, 0, 0)
+        pills_grid.addWidget(self._pill_rsi, 0, 1)
+        pills_grid.addWidget(self._pill_price, 1, 0)
+        pills_grid.addWidget(self._pill_vol, 1, 1)
+        i_lay.addLayout(pills_grid)
 
-        self._lbl_rule_trend = QLabel("○ Tendencia (EMA 20/50): esperando...")
-        self._lbl_rule_trend.setToolTip("Compara EMA 20 vs EMA 50 para confirmar la dirección de la tendencia.")
-        self._lbl_rule_rsi = QLabel("○ Fuerza (RSI): --")
-        self._lbl_rule_rsi.setToolTip("RSI mide la fuerza sin agotamiento: 50–70 favorece compra, 30–50 favorece venta.")
-        self._lbl_rule_price = QLabel("○ Precio vs EMA 20: --")
-        self._lbl_rule_price.setToolTip("Confirma que el precio acompaña la tendencia por arriba o debajo de EMA 20.")
-        self._lbl_rule_vol = QLabel("○ Volumen: --")
-        self._lbl_rule_vol.setToolTip("Confirma interés real cuando el volumen supera 1.5× su promedio reciente.")
-        for lbl in (self._lbl_rule_trend, self._lbl_rule_rsi, self._lbl_rule_price, self._lbl_rule_vol):
-            lbl.setStyleSheet("font-size: 12px;")
-            chk_lay.addWidget(lbl)
-        i_lay.addWidget(chk_card)
+        # Bloque 4: Cuenta regresiva grande + niveles compactos + botones directos
+        timer_card = QFrame()
+        timer_card.setObjectName("Card")
+        tc_lay = QVBoxLayout(timer_card)
+        tc_lay.setContentsMargins(10, 10, 10, 10)
+        tc_lay.setSpacing(6)
 
-        lvl_card = QFrame()
-        lvl_card.setObjectName("Card")
-        lvl_lay = QVBoxLayout(lvl_card)
-        lvl_lay.setContentsMargins(10, 8, 10, 8)
-        lvl_lay.setSpacing(4)
-        lvl_row = QHBoxLayout()
-        self._lbl_entry = QLabel("Entrada\n--")
-        self._lbl_sl = QLabel("Stop Loss\n--")
-        self._lbl_tp = QLabel("Take Profit\n--")
-        self._lbl_entry.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lbl_sl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lbl_tp.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._lbl_sl.setStyleSheet(f"color: {COLOR_RED}; font-weight: 700; font-size: 12px;")
-        self._lbl_tp.setStyleSheet(f"color: {COLOR_GREEN}; font-weight: 700; font-size: 12px;")
-        self._lbl_entry.setStyleSheet("font-weight: 700; font-size: 12px;")
-        for lbl in (self._lbl_entry, self._lbl_sl, self._lbl_tp):
-            lvl_row.addWidget(lbl, 1)
-        lvl_lay.addLayout(lvl_row)
+        lbl_cd_hdr = QLabel("CIERRE DE VELA")
+        lbl_cd_hdr.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_cd_hdr.setObjectName("Muted")
+        self._lbl_countdown = QLabel("--:--")
+        self._lbl_countdown.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_countdown.setStyleSheet(f"color: {ACCENT_CYAN}; font-size: 24px; font-weight: 800;")
+        self._lbl_levels_summary = QLabel("SL --  ·  TP --  ·  R:R --")
+        self._lbl_levels_summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_levels_summary.setObjectName("Muted")
+        tc_lay.addWidget(lbl_cd_hdr)
+        tc_lay.addWidget(self._lbl_countdown)
+        tc_lay.addWidget(self._lbl_levels_summary)
+        i_lay.addWidget(timer_card)
 
-        meta_row = QHBoxLayout()
-        self._lbl_rr = QLabel("R:R --")
-        self._lbl_rr.setObjectName("Muted")
-        self._lbl_rr.setToolTip("Relación Riesgo/Beneficio sugerida según ATR.")
-        self._lbl_countdown = QLabel("Cierre vela: --:--")
-        self._lbl_countdown.setObjectName("Muted")
-        meta_row.addWidget(self._lbl_rr)
-        meta_row.addStretch(1)
-        meta_row.addWidget(self._lbl_countdown)
-        lvl_lay.addLayout(meta_row)
-        i_lay.addWidget(lvl_card)
+        i_lay.addStretch(1)
 
-        self._lbl_region = QLabel("Región captura: sin seleccionar")
-        self._lbl_region.setObjectName("Muted")
-        self._lbl_region.setWordWrap(True)
-        i_lay.addWidget(self._lbl_region)
+        self._btn_quick_buy = QPushButton("▲ Registrar Compra")
+        self._btn_quick_buy.setStyleSheet(
+            f"background-color: rgba(16, 185, 129, 0.22); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; padding: 10px; font-size: 13px; font-weight: 800;"
+        )
+        self._btn_quick_buy.setToolTip("Registra una compra en tu Diario con captura automática Antes.")
+        self._btn_quick_buy.clicked.connect(lambda: self.request_quick_trade.emit("buy"))
 
-        lbl_alerts = QLabel("ALERTAS RECIENTES")
-        lbl_alerts.setObjectName("Muted")
-        i_lay.addWidget(lbl_alerts)
+        self._btn_quick_sell = QPushButton("▼ Registrar Venta")
+        self._btn_quick_sell.setStyleSheet(
+            f"background-color: rgba(239, 68, 68, 0.22); color: {COLOR_RED}; "
+            f"border: 1px solid {COLOR_RED}; padding: 10px; font-size: 13px; font-weight: 800;"
+        )
+        self._btn_quick_sell.setToolTip("Registra una venta en tu Diario con captura automática Antes.")
+        self._btn_quick_sell.clicked.connect(lambda: self.request_quick_trade.emit("sell"))
 
-        self._alerts_list = QListWidget()
-        i_lay.addWidget(self._alerts_list, 1)
+        i_lay.addWidget(self._btn_quick_buy)
+        i_lay.addWidget(self._btn_quick_sell)
         layout.addWidget(insp, 0)
 
         return page
+
+    @staticmethod
+    def _make_rule_pill(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setStyleSheet(
+            f"background-color: #192231; color: {TEXT_MUTED}; border: 1px solid {BORDER_SUBTLE}; "
+            "border-radius: 8px; padding: 8px 6px; font-size: 12px; font-weight: 600;"
+        )
+        return lbl
+
+    @staticmethod
+    def _set_rule_pill(label: QLabel, passed: bool, name: str, tooltip: str) -> None:
+        mark = "✓" if passed else "○"
+        label.setText(f"{mark} {name}")
+        label.setToolTip(tooltip)
+        if passed:
+            label.setStyleSheet(
+                f"background-color: rgba(16, 185, 129, 0.18); color: {COLOR_GREEN}; "
+                f"border: 1px solid {COLOR_GREEN}; border-radius: 8px; "
+                "padding: 8px 6px; font-size: 12px; font-weight: 800;"
+            )
+        else:
+            label.setStyleSheet(
+                f"background-color: #192231; color: {TEXT_MUTED}; border: 1px solid {BORDER_SUBTLE}; "
+                "border-radius: 8px; padding: 8px 6px; font-size: 12px; font-weight: 600;"
+            )
 
     @staticmethod
     def _build_placeholder_page(title: str, subtitle: str) -> QWidget:
@@ -483,11 +520,11 @@ class DashboardWindow(QMainWindow):
         lay.addWidget(s)
         return w
 
-    # --- Gestión del catálogo dinámico y favoritos ---
+    # --- Catálogo dinámico y favoritos ---
 
     def set_catalog(self, assets: Sequence[AssetInfo]) -> None:
         self._catalog = list(assets)
-        self._lbl_catalog_hint.setText(f"Catálogo listo: {len(self._catalog)} pares disponibles (Cripto + Forex).")
+        self._lbl_catalog_hint.setText(f"{len(self._catalog)} pares disponibles (Cripto + Forex).")
         self._rebuild_asset_list()
 
     def set_favorites(self, favorites: Sequence[tuple[str, str]]) -> None:
@@ -503,7 +540,7 @@ class DashboardWindow(QMainWindow):
         is_fav = self._is_favorite(self._vm.active_symbol)
         self._btn_fav.blockSignals(True)
         self._btn_fav.setChecked(is_fav)
-        self._btn_fav.setText("★ Favorito" if is_fav else "☆ Favorito")
+        self._btn_fav.setText("★" if is_fav else "☆")
         self._btn_fav.blockSignals(False)
 
     def _focus_search(self) -> None:
@@ -541,7 +578,7 @@ class DashboardWindow(QMainWindow):
     def _activate_asset(self, asset: AssetInfo) -> None:
         self._active_market = asset.market
         self._loading_symbol = asset.symbol
-        self._lbl_loading.setText(f"Cargando velas de {asset.symbol}...")
+        self._lbl_loading.setText(f"Cargando {asset.symbol}...")
         self._chart.reset_series_focus()
         self.request_switch_market.emit(asset.market.value, asset.symbol)
         self._update_fav_button()
@@ -554,7 +591,6 @@ class DashboardWindow(QMainWindow):
         matches = search_assets(self._catalog, query, market_filter=self._market_filter, limit=45)
 
         if not query:
-            # Mostrar favoritos primero
             by_sym = {a.symbol: a for a in self._catalog}
             ordered: list[AssetInfo] = []
             seen: set[str] = set()
@@ -575,22 +611,13 @@ class DashboardWindow(QMainWindow):
         self._watchlist_widget.clear()
         for asset in self._displayed_assets:
             star = "★ " if self._is_favorite(asset.symbol) else ""
-            tag = "Cripto" if asset.market is MarketType.CRYPTO else "Forex"
             price = self._vm.watchlist_prices.get(asset.symbol)
-            p_txt = f"  {price:,.4f}" if (price is not None and price < 10) else (f"  {price:,.2f}" if price is not None else "")
-            stage_info = self._vm.watchlist_stages.get(asset.symbol)
-            stage_badge = ""
-            if stage_info is not None and stage_info[0] is not SignalStage.NEUTRAL:
-                stage_badge = f" · {stage_info[0].value.upper()}"
-            item = QListWidgetItem(f"{star}{asset.symbol}{p_txt}\n{asset.display_name} ({tag}){stage_badge}")
+            p_txt = f" · {format_price_label(price)}" if price is not None else ""
+            item = QListWidgetItem(f"{star}{asset.symbol}{p_txt}\n{asset.display_name}")
             item.setData(Qt.ItemDataRole.UserRole, asset)
             self._watchlist_widget.addItem(item)
 
     # --- Eventos y refresco ---
-
-    def _on_sound_toggled(self, checked: bool) -> None:
-        self._btn_sound.setText("Sonido ON" if checked else "Sonido OFF")
-        self.request_toggle_sound.emit(checked)
 
     def _on_paper_toggled(self, checked: bool) -> None:
         self._btn_paper.setText("Paper: ON" if checked else "Paper: OFF")
@@ -607,25 +634,18 @@ class DashboardWindow(QMainWindow):
         self._vm.set_active(self._vm.active_symbol, tf)
         self.request_change_timeframe.emit(tf)
 
-    def _sync_ghost_button(self, enabled: bool) -> None:
-        self._btn_ghost.blockSignals(True)
-        self._btn_ghost.setChecked(enabled)
-        self._btn_ghost.blockSignals(False)
-
-    @staticmethod
-    def _set_rule_label(label: QLabel, passed: bool, text: str) -> None:
-        mark = "✓" if passed else "○"
-        color = COLOR_GREEN if passed else TEXT_MUTED
-        label.setText(f"{mark} {text}")
-        label.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: {'700' if passed else '400'};")
+    def _sync_ghost_action(self, enabled: bool) -> None:
+        self._act_ghost.blockSignals(True)
+        self._act_ghost.setChecked(enabled)
+        self._act_ghost.blockSignals(False)
 
     def _refresh_countdown(self) -> None:
-        self._lbl_countdown.setText(f"Cierre vela: {self._vm.countdown_text()}")
+        self._lbl_countdown.setText(self._vm.countdown_text())
 
     def _prepend_alert(self, entry: AlertEntry) -> None:
-        item = QListWidgetItem(f"{entry.time_str} · {entry.symbol} {entry.timeframe}\n{entry.label} — {entry.detail}")
+        item = QListWidgetItem(f"{entry.time_str} · {entry.symbol} {entry.timeframe} — {entry.label} ({entry.detail})")
         self._alerts_list.insertItem(0, item)
-        while self._alerts_list.count() > 40:
+        while self._alerts_list.count() > 50:
             self._alerts_list.takeItem(self._alerts_list.count() - 1)
 
     def refresh_chart(self) -> None:
@@ -635,6 +655,8 @@ class DashboardWindow(QMainWindow):
             self._lbl_loading.setText("")
         ema_f, ema_s = self._vm.active_emas()
         markers = self._vm.active_markers()
+        entry, sl, tp = self._vm.active_price_levels()
+        self._chart.set_price_levels(entry, sl, tp)
         self._chart.update_chart(candles, ema_f, ema_s, markers)
 
     def refresh_state(self) -> None:
@@ -647,86 +669,82 @@ class DashboardWindow(QMainWindow):
         lcolor = latency_color(lat.status)
 
         if status_txt == "DISCONNECTED":
-            pill_text = "● Conexión: Desconectado"
+            pill_text = "● Sin conexión"
             lcolor = COLOR_RED
             if self._vm.feed_detail:
                 self._status_bar.showMessage(f"Error de conexión: {self._vm.feed_detail}")
         elif status_txt == "CONNECTING":
-            pill_text = "● Conexión: Conectando..."
+            pill_text = "● Conectando..."
             lcolor = COLOR_AMBER
         elif lat.stale_seconds > 0:
-            pill_text = f"● Conexión: Congelada ({lat.stale_seconds:.1f}s) — No operar"
+            pill_text = f"● Congelado ({lat.stale_seconds:.0f}s)"
             lcolor = COLOR_RED
         elif lat.status is LatencyStatus.OK:
-            pill_text = f"● Conexión: Rápida ({lat.total_ms:.0f} ms)"
+            pill_text = f"● En vivo ({lat.total_ms:.0f} ms)"
         elif lat.status is LatencyStatus.WARN:
-            pill_text = f"● Conexión: Algo lenta ({lat.total_ms:.0f} ms)"
+            pill_text = f"● Lento ({lat.total_ms:.0f} ms)"
         else:
-            pill_text = f"● Conexión: Atrasada ({lat.total_ms:.0f} ms) — No operar"
+            pill_text = f"● Atrasado ({lat.total_ms:.0f} ms)"
 
         self._lbl_latency_bar.setText(pill_text)
         self._lbl_latency_bar.setToolTip(
-            f"Estado feed: {status_txt}\n"
+            f"Estado: {status_txt}\n"
             f"Red / Internet: {lat.network_ms:.1f} ms\n"
-            f"Procesamiento App: {lat.app_ms:.2f} ms\n"
-            f"Desfase reloj: {lat.clock_offset_ms:+.1f} ms"
+            f"App local: {lat.app_ms:.2f} ms\n"
+            f"Desfase reloj: {lat.clock_offset_ms:+.1f} ms\n"
+            f"Edad de vela actual: {lat.candle_age_ms / 1000.0:.1f} s"
         )
         self._lbl_latency_bar.setStyleSheet(
             f"background-color: rgba(15, 23, 42, 220); color: {lcolor}; "
             f"border: 1px solid {lcolor}; border-radius: 8px; padding: 4px 10px; font-weight: 700;"
         )
 
-        # Panel derecho: acción principal + frase guía + 4 reglas + niveles R:R
+        # Actualizar líneas SL/TP en el gráfico
+        entry, sl, tp = self._vm.active_price_levels()
+        self._chart.set_price_levels(entry, sl, tp)
+
+        # Panel derecho minimalista
         sig = self._vm.signal
         if sig is None:
             border_c, bg_c = signal_colors(SignalStage.NEUTRAL, None)
             self._action_card.setStyleSheet(
                 f"background-color: {bg_c}; border: 2px solid {border_c}; border-radius: 10px;"
             )
-            self._lbl_action_title.setText("ESPERAR")
+            self._lbl_action_title.setText("ESPERA")
             self._lbl_action_title.setStyleSheet(
-                f"color: {border_c}; font-size: 20px; font-weight: 900; background: transparent;"
+                f"color: {border_c}; font-size: 22px; font-weight: 900; background: transparent;"
             )
-            self._lbl_action_sub.setText("Sin señal clara todavía · 0/4")
-            self._lbl_guidance.setText("Observando el mercado hasta que se alineen las reglas.")
+            self._lbl_action_sub.setText("0 de 4 condiciones")
+            self._lbl_guidance.setText("Observando el mercado hasta que haya una oportunidad clara.")
             self._confl_bar.setValue(0)
-            self._lbl_rule_trend.setText("○ Tendencia (EMA 20/50): esperando...")
-            self._lbl_rule_rsi.setText("○ Fuerza (RSI): --")
-            self._lbl_rule_price.setText("○ Precio vs EMA 20: --")
-            self._lbl_rule_vol.setText("○ Volumen: --")
-            self._lbl_entry.setText("Entrada\n--")
-            self._lbl_sl.setText("Stop Loss\n--")
-            self._lbl_tp.setText("Take Profit\n--")
-            self._lbl_rr.setText("R:R --")
+            self._set_rule_pill(self._pill_trend, False, "Tendencia", "Esperando velas...")
+            self._set_rule_pill(self._pill_rsi, False, "Fuerza", "Esperando velas...")
+            self._set_rule_pill(self._pill_price, False, "Precio", "Esperando velas...")
+            self._set_rule_pill(self._pill_vol, False, "Volumen", "Esperando velas...")
+            self._lbl_levels_summary.setText("SL --  ·  TP --  ·  R:R --")
         else:
             border_c, bg_c = signal_colors(sig.stage, sig.side)
             self._action_card.setStyleSheet(
                 f"background-color: {bg_c}; border: 2px solid {border_c}; border-radius: 10px;"
             )
             self._lbl_action_title.setStyleSheet(
-                f"color: {border_c}; font-size: 20px; font-weight: 900; background: transparent;"
+                f"color: {border_c}; font-size: 22px; font-weight: 900; background: transparent;"
             )
             if sig.stage is SignalStage.CONFIRMED and sig.side is Side.BUY:
-                self._lbl_action_title.setText("▲ COMPRAR")
-                self._lbl_action_sub.setText(f"Confirmada {sig.confluences}/{sig.max_confluences} · vela cerrada")
+                self._lbl_action_title.setText("▲ COMPRAR AHORA")
+                self._lbl_action_sub.setText(f"Confirmada · {sig.confluences}/{sig.max_confluences}")
             elif sig.stage is SignalStage.CONFIRMED and sig.side is Side.SELL:
-                self._lbl_action_title.setText("▼ VENDER")
-                self._lbl_action_sub.setText(f"Confirmada {sig.confluences}/{sig.max_confluences} · vela cerrada")
+                self._lbl_action_title.setText("▼ VENDER AHORA")
+                self._lbl_action_sub.setText(f"Confirmada · {sig.confluences}/{sig.max_confluences}")
             elif sig.stage is SignalStage.PREPARING and sig.side is Side.BUY:
-                self._lbl_action_title.setText("PREPARANDO COMPRA")
-                self._lbl_action_sub.setText(
-                    f"Casi listo ({sig.confluences}/{sig.max_confluences}) · espera cierre"
-                )
+                self._lbl_action_title.setText("CASI LISTO · COMPRA")
+                self._lbl_action_sub.setText(f"{sig.confluences}/{sig.max_confluences} · espera cierre")
             elif sig.stage is SignalStage.PREPARING and sig.side is Side.SELL:
-                self._lbl_action_title.setText("PREPARANDO VENTA")
-                self._lbl_action_sub.setText(
-                    f"Casi listo ({sig.confluences}/{sig.max_confluences}) · espera cierre"
-                )
+                self._lbl_action_title.setText("CASI LISTO · VENTA")
+                self._lbl_action_sub.setText(f"{sig.confluences}/{sig.max_confluences} · espera cierre")
             else:
-                self._lbl_action_title.setText("ESPERAR")
-                self._lbl_action_sub.setText(
-                    f"Sin confluencia suficiente ({sig.confluences}/{sig.max_confluences})"
-                )
+                self._lbl_action_title.setText("ESPERA")
+                self._lbl_action_sub.setText(f"{sig.confluences} de {sig.max_confluences} condiciones")
 
             self._confl_bar.setValue(sig.confluences)
             self._confl_bar.setStyleSheet(
@@ -743,10 +761,8 @@ class DashboardWindow(QMainWindow):
             target_side = sig.side or (Side.BUY if buy_s >= sell_s else Side.SELL)
 
             trend_ok = (ema_f > ema_s) if target_side is Side.BUY else (ema_f < ema_s)
-            trend_txt = "Alcista (EMA20 > EMA50)" if ema_f >= ema_s else "Bajista (EMA20 < EMA50)"
             rsi_ok = (50.0 <= rsi < 70.0) if target_side is Side.BUY else (30.0 < rsi <= 50.0)
             price_ok = (sig.price > ema_f) if target_side is Side.BUY else (sig.price < ema_f)
-            price_txt = "Arriba de EMA20" if sig.price >= ema_f else "Debajo de EMA20"
             vol_ok = vol_ratio >= 1.5
 
             self._lbl_guidance.setText(
@@ -759,24 +775,35 @@ class DashboardWindow(QMainWindow):
                     side=target_side,
                 )
             )
-            self._set_rule_label(self._lbl_rule_trend, trend_ok, f"Tendencia: {trend_txt}")
-            self._set_rule_label(self._lbl_rule_rsi, rsi_ok, f"Fuerza RSI: {rsi:.1f}")
-            self._set_rule_label(self._lbl_rule_price, price_ok, f"Precio: {price_txt}")
-            self._set_rule_label(self._lbl_rule_vol, vol_ok, f"Volumen: x{vol_ratio:.2f}")
+            self._set_rule_pill(
+                self._pill_trend,
+                trend_ok,
+                "Tendencia",
+                f"EMA 20: {format_price_label(ema_f)} | EMA 50: {format_price_label(ema_s)}",
+            )
+            self._set_rule_pill(
+                self._pill_rsi,
+                rsi_ok,
+                "Fuerza",
+                f"RSI actual: {rsi:.1f} (compra 50–70, venta 30–50)",
+            )
+            self._set_rule_pill(
+                self._pill_price,
+                price_ok,
+                "Precio",
+                f"Precio: {format_price_label(sig.price)} vs EMA 20: {format_price_label(ema_f)}",
+            )
+            self._set_rule_pill(
+                self._pill_vol,
+                vol_ok,
+                "Volumen",
+                f"Volumen actual: {vol_ratio:.2f}× (mínimo 1.50×)",
+            )
 
-            sl = ind.get("stop_suggest")
-            tp = ind.get("target_suggest")
-            fmt = ",.4f" if sig.price < 10 else ",.2f"
-            self._lbl_entry.setText(f"Entrada\n{sig.price:{fmt}}")
-            self._lbl_sl.setText(f"Stop Loss\n{sl:{fmt}}" if sl is not None else "Stop Loss\n--")
-            self._lbl_tp.setText(f"Take Profit\n{tp:{fmt}}" if tp is not None else "Take Profit\n--")
-            if sl is not None and tp is not None and abs(sig.price - sl) > 0:
-                rr = abs(tp - sig.price) / abs(sig.price - sl)
-                self._lbl_rr.setText(f"Riesgo/Beneficio: 1 : {rr:.1f}")
+            if sl is not None and tp is not None and entry is not None and abs(entry - sl) > 0:
+                rr = abs(tp - entry) / abs(entry - sl)
+                self._lbl_levels_summary.setText(
+                    f"SL {format_price_label(sl)}  ·  TP {format_price_label(tp)}  ·  1:{rr:.1f}"
+                )
             else:
-                self._lbl_rr.setText("R:R --")
-
-        if self._vm.capture_region is not None:
-            r = self._vm.capture_region
-            extra = f" · última {self._vm.last_capture_ms:.1f} ms" if self._vm.last_capture_ms > 0 else ""
-            self._lbl_region.setText(f"Región: {r.width}x{r.height} @ ({r.left},{r.top}){extra}")
+                self._lbl_levels_summary.setText("SL --  ·  TP --  ·  R:R --")

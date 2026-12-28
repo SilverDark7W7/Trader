@@ -231,3 +231,135 @@ def test_cognitive_guidance_phrase_and_dashboard_search() -> None:
     dash._top_search.setText("oro")
     assert any(a.symbol == "XAUUSD" for a in dash._displayed_assets)
     dash.close()
+
+
+def test_candle_time_axis_formats_real_clock_times() -> None:
+    from trader.adapters.ui.chart_widget import CandleTimeAxis
+
+    _ensure_app()
+    axis = CandleTimeAxis()
+    base_ms = 1_700_000_000_000
+    # Rango intradía (< 24h) -> HH:MM
+    axis.set_timestamps([base_ms + i * 60_000 for i in range(10)])
+    labels = axis.tickStrings([-1.0, 0.0, 5.0, 20.0], 1.0, 1.0)
+    assert labels[0] == ""
+    assert ":" in labels[1] and "/" not in labels[1]
+    assert ":" in labels[2] and "/" not in labels[2]
+    assert labels[3] == ""
+
+    # Rango multidiario (>= 24h) -> DD/MM HH:MM
+    axis.set_timestamps([base_ms, base_ms + 90_000_000])
+    multi = axis.tickStrings([0.0, 1.0], 1.0, 1.0)
+    assert "/" in multi[0] and ":" in multi[0]
+    assert "/" in multi[1] and ":" in multi[1]
+
+
+def test_chart_price_levels_and_view_model_active_position() -> None:
+    from datetime import UTC, datetime
+
+    from trader.adapters.ui.chart_widget import LiveChartWidget
+    from trader.domain.events import TradeClosed, TradeRecorded
+    from trader.domain.models import TradeRecord
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "5m")
+    assert vm.active_price_levels() == (None, None, None)
+
+    sig = SignalSnapshot(
+        symbol="BTCUSDT",
+        timeframe="5m",
+        stage=SignalStage.PREPARING,
+        side=Side.BUY,
+        confluences=3,
+        max_confluences=4,
+        price=45_000.0,
+        timestamp_ms=1_700_000_300_000,
+        indicators={"stop_suggest": 44_700.0, "target_suggest": 45_600.0},
+        reason="EMA20>EMA50",
+    )
+    vm.on_event(SignalPreparing(signal=sig))
+    assert vm.active_price_levels() == (45_000.0, 44_700.0, 45_600.0)
+
+    # Una posición abierta tiene prioridad sobre los niveles sugeridos de la señal
+    open_trade = TradeRecord(
+        trade_id="t-1",
+        market=MarketType.CRYPTO,
+        symbol="BTCUSDT",
+        timeframe="5m",
+        side=Side.BUY,
+        origin="manual",
+        opened_at=datetime.now(UTC),
+        entry_price=45_050.0,
+        stop_loss=44_800.0,
+        take_profit=45_550.0,
+    )
+    vm.on_event(TradeRecorded(trade=open_trade))
+    assert vm.active_price_levels() == (45_050.0, 44_800.0, 45_550.0)
+
+    chart = LiveChartWidget()
+    chart.set_price_levels(*vm.active_price_levels())
+    assert chart._entry_line.isVisible()
+    assert chart._sl_line.isVisible()
+    assert chart._tp_line.isVisible()
+
+    # Al cerrar la operación y limpiar la señal, las líneas se ocultan
+    closed_trade = TradeRecord(
+        trade_id="t-1",
+        market=MarketType.CRYPTO,
+        symbol="BTCUSDT",
+        timeframe="5m",
+        side=Side.BUY,
+        origin="manual",
+        opened_at=open_trade.opened_at,
+        entry_price=45_050.0,
+        stop_loss=44_800.0,
+        take_profit=45_550.0,
+        closed_at=datetime.now(UTC),
+        exit_price=45_550.0,
+    )
+    vm.on_event(TradeClosed(trade=closed_trade))
+    vm.on_event(SignalCleared("BTCUSDT", "5m", 1_700_000_600_000, "cleared"))
+    assert vm.active_price_levels() == (None, None, None)
+
+    chart.set_price_levels(*vm.active_price_levels())
+    assert not chart._entry_line.isVisible()
+    assert not chart._sl_line.isVisible()
+    assert not chart._tp_line.isVisible()
+    chart.close()
+
+
+def test_dashboard_phase1_tools_menu_alerts_tab_and_quick_trade() -> None:
+    _ensure_app()
+    vm = MarketViewModel("EURUSD", "5m")
+    vm.on_event(FeedStatusChanged(status=FeedStatus.CONNECTED, detail="EUR/USD"))
+    vm.on_event(
+        LatencyUpdated(
+            LatencySnapshot(
+                symbol="EURUSD",
+                network_ms=42.0,
+                app_ms=0.7,
+                clock_offset_ms=0.0,
+                stale_seconds=0.0,
+                status=LatencyStatus.OK,
+                candle_age_ms=38_000.0,
+            )
+        )
+    )
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m"])
+
+    # Menú compacto Herramientas ▾ y pestaña Alertas separada
+    assert len(dash._tools_menu.actions()) >= 4
+    assert dash._pages.count() == 4
+    assert [b.text() for b in dash._nav_buttons] == ["En Vivo", "Alertas", "Backtest", "Diario"]
+
+    # Tooltip de conexión muestra edad de vela separada de la latencia de red
+    assert "En vivo" in dash._lbl_latency_bar.text()
+    assert "Edad de vela actual: 38.0 s" in dash._lbl_latency_bar.toolTip()
+
+    # Botones directos de registro rápido emiten buy / sell
+    emitted: list[str] = []
+    dash.request_quick_trade.connect(emitted.append)
+    dash._btn_quick_buy.click()
+    dash._btn_quick_sell.click()
+    assert emitted == ["buy", "sell"]
+    dash.close()

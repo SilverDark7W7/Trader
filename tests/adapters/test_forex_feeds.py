@@ -101,6 +101,47 @@ async def test_twelvedata_rest_history_and_ws_candle_aggregation() -> None:
     assert closed_ticks[0].candle.high == pytest.approx(1.0862)
 
 
+async def test_twelvedata_minute_floored_timestamp_does_not_trigger_false_critical_latency() -> None:
+    from trader.domain.latency import LatencyTracker
+    from trader.domain.models import LatencyStatus
+
+    # Twelve Data redondea timestamp al inicio del minuto (:00), 42 segundos antes del reloj local
+    minute_start_s = 1_700_000_040
+    local_now_ms = (minute_start_s + 42) * 1000
+    ws_messages = [
+        orjson.dumps({"event": "subscribe-status", "status": "ok"}),
+        orjson.dumps({"event": "price", "symbol": "EUR/USD", "price": 1.0855, "timestamp": minute_start_s}),
+    ]
+    fake_ws = _FakeTdWs(ws_messages)
+
+    @contextlib.asynccontextmanager
+    async def fake_ws_connect(_url: str) -> AsyncIterator[_FakeTdWs]:
+        yield fake_ws
+
+    feed = TwelveDataForexFeed(
+        api_key="demo-key",
+        ws_connect=fake_ws_connect,
+        clock_ms=lambda: local_now_ms,
+    )
+
+    received = []
+    async with contextlib.aclosing(feed.stream("EURUSD", ["5m"])) as stream:
+        async for tick in stream:
+            received.append(tick)
+            await feed.close()
+
+    assert len(received) == 1
+    tick = received[0]
+    assert tick.measured_network_ms is not None
+    assert tick.measured_network_ms < 500.0
+
+    tracker = LatencyTracker(ok_ms=150.0, warn_ms=400.0, stale_limit_s=3.0)
+    snap = tracker.record(tick, clock_offset_ms=0.0)
+    assert snap.status is LatencyStatus.OK
+    assert snap.network_ms < 150.0
+    assert snap.candle_age_ms >= 42_000.0
+
+
 async def test_mt5_guard_on_non_windows() -> None:
     if sys.platform != "win32":
         feed = Mt5ForexFeed()

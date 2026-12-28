@@ -18,6 +18,8 @@ from trader.domain.events import (
     SignalConfirmed,
     SignalEvaluated,
     SignalPreparing,
+    TradeClosed,
+    TradeRecorded,
 )
 from trader.domain.latency import candle_countdown_ms
 from trader.domain.models import (
@@ -28,6 +30,7 @@ from trader.domain.models import (
     Side,
     SignalSnapshot,
     SignalStage,
+    TradeRecord,
 )
 from trader.ports.capture import CaptureRegion
 
@@ -99,6 +102,8 @@ class MarketViewModel(QObject):
             status=LatencyStatus.OK,
         )
         self.signal: SignalSnapshot | None = None
+        self.active_position: TradeRecord | None = None
+        self._open_positions: dict[str, TradeRecord] = {}
         self.ghost_mode: bool = False
         self.capture_region: CaptureRegion | None = None
         self.last_capture_ms: float = 0.0
@@ -125,8 +130,21 @@ class MarketViewModel(QObject):
     def set_active(self, symbol: str, timeframe: str) -> None:
         self.active_symbol = symbol.upper()
         self.active_timeframe = timeframe
+        self.active_position = self._open_positions.get(self.active_symbol)
         self.candles_changed.emit()
         self.state_changed.emit()
+
+    def active_price_levels(self) -> tuple[float | None, float | None, float | None]:
+        """Devuelve (entry, stop_loss, take_profit) de posición abierta o señal activa."""
+        pos = self._open_positions.get(self.active_symbol)
+        if pos is not None:
+            return pos.entry_price, pos.stop_loss, pos.take_profit
+        sig = self.signal
+        if sig is not None and sig.stage in {SignalStage.PREPARING, SignalStage.CONFIRMED}:
+            sl = sig.indicators.get("stop_suggest")
+            tp = sig.indicators.get("target_suggest")
+            return sig.price, sl, tp
+        return None, None, None
 
     def set_ghost_mode(self, enabled: bool) -> None:
         if self.ghost_mode != enabled:
@@ -296,4 +314,26 @@ class MarketViewModel(QObject):
                 SignalStage.NEUTRAL,
                 None,
             )
+            self.candles_changed.emit()
             self.state_changed.emit()
+            return
+
+        if isinstance(event, TradeRecorded):
+            sym = event.trade.symbol.upper()
+            if event.trade.closed_at is None:
+                self._open_positions[sym] = event.trade
+            if sym == self.active_symbol:
+                self.active_position = self._open_positions.get(sym)
+                self.candles_changed.emit()
+                self.state_changed.emit()
+            return
+
+        if isinstance(event, TradeClosed):
+            sym = event.trade.symbol.upper()
+            existing = self._open_positions.get(sym)
+            if existing is not None and existing.trade_id == event.trade.trade_id:
+                self._open_positions.pop(sym, None)
+            if sym == self.active_symbol:
+                self.active_position = self._open_positions.get(sym)
+                self.candles_changed.emit()
+                self.state_changed.emit()

@@ -85,6 +85,7 @@ class MarketTick:
     event_time_ms: int
     received_local_ms: int
     app_ms: float
+    measured_network_ms: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +96,7 @@ class LatencySnapshot:
     clock_offset_ms: float = 0.0
     stale_seconds: float = 0.0
     status: LatencyStatus = LatencyStatus.OK
+    candle_age_ms: float = 0.0
 
     @property
     def total_ms(self) -> float:

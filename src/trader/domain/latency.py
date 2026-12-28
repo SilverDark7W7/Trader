@@ -81,11 +81,23 @@ class LatencyTracker:
         self._stale_reported: bool = False
 
     def record(self, tick: MarketTick, clock_offset_ms: float) -> LatencySnapshot:
-        """Registra un tick entrante y devuelve su snapshot de latencia clasificado."""
-        net_ms = network_latency_ms(
-            event_time_ms=tick.event_time_ms,
-            received_local_ms=tick.received_local_ms,
-            clock_offset_ms=clock_offset_ms,
+        """Registra un tick entrante y devuelve su snapshot de latencia clasificado.
+
+        Si el proveedor suministra ``measured_network_ms`` (p. ej. RTT real de ping
+        en feeds cuyo timestamp se redondea al inicio del minuto), se usa ese valor
+        para el semáforo de red sin confundirlo con la edad normal de la vela.
+        """
+        if tick.measured_network_ms is not None:
+            net_ms = max(0.0, tick.measured_network_ms)
+        else:
+            net_ms = network_latency_ms(
+                event_time_ms=tick.event_time_ms,
+                received_local_ms=tick.received_local_ms,
+                clock_offset_ms=clock_offset_ms,
+            )
+        candle_age_ms = max(
+            0.0,
+            tick.received_local_ms + clock_offset_ms - tick.candle.open_time_ms,
         )
         app_ms = max(0.0, tick.app_ms)
         status = classify_latency(
@@ -111,6 +123,7 @@ class LatencyTracker:
             clock_offset_ms=clock_offset_ms,
             stale_seconds=0.0,
             status=status,
+            candle_age_ms=candle_age_ms,
         )
 
     def check_stale(self, now_local_ms: int) -> LatencySnapshot | None:

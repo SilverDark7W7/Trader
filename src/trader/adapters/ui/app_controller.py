@@ -273,6 +273,7 @@ def run_desktop_ui(
     dashboard.request_toggle_sound.connect(toggle_sound)
     dashboard.request_switch_market.connect(switch_market)
     dashboard.request_toggle_paper.connect(toggle_paper)
+    dashboard.request_quick_trade.connect(handle_hotkey_action)
 
     hotkeys: GlobalHotkeys | None = None
     if enable_hotkeys:

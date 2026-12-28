@@ -200,6 +200,8 @@ class TwelveDataForexFeed:
         self._backoff_jitter_ratio = backoff_jitter_ratio
         self._max_reconnect_attempts = max_reconnect_attempts
         self._closed = False
+        self._measured_network_ms: float = 0.0
+        self._ping_interval_s: float = 15.0
 
     def _require_key(self) -> str:
         if not self._api_key:
@@ -262,6 +264,20 @@ class TwelveDataForexFeed:
         ]
         return candles
 
+    async def _measure_ws_ping_ms(self, ws: Any) -> float | None:
+        """Mide latencia real one-way (RTT / 2) vía ping WebSocket si está disponible."""
+        ping_fn = getattr(ws, "ping", None)
+        if not callable(ping_fn):
+            return None
+        try:
+            t0 = time.perf_counter()
+            pong_waiter = await ping_fn()
+            if pong_waiter is not None:
+                await asyncio.wait_for(pong_waiter, timeout=3.0)
+            return max(0.0, (time.perf_counter() - t0) * 500.0)
+        except Exception:
+            return None
+
     async def stream(
         self,
         symbol: str,
@@ -291,29 +307,45 @@ class TwelveDataForexFeed:
                         sub_msg = orjson.dumps(
                             {"action": "subscribe", "params": {"symbols": td_symbol}}
                         ).decode("utf-8")
+                        sub_sent_at = time.perf_counter()
                         await ws.send(sub_msg)
+                        measured_sub_rtt = False
+                        last_ping_at = time.monotonic()
                         self._emit_status(FeedStatus.CONNECTED, f"{td_symbol} ({', '.join(timeframes)})")
 
                         async for raw in ws:
                             if self._closed:
                                 return
                             t0 = time.perf_counter()
+                            if not measured_sub_rtt:
+                                self._measured_network_ms = max(0.0, (t0 - sub_sent_at) * 500.0)
+                                measured_sub_rtt = True
                             msg = orjson.loads(raw)
                             if not isinstance(msg, dict) or msg.get("event") != "price":
                                 continue
+
+                            # Refrescar RTT real cada ~15 s sin bloquear el parseo
+                            now_mono = time.monotonic()
+                            if (now_mono - last_ping_at) >= self._ping_interval_s:
+                                last_ping_at = now_mono
+                                ping_ms = await self._measure_ws_ping_ms(ws)
+                                if ping_ms is not None:
+                                    self._measured_network_ms = ping_ms
+
                             price = float(msg["price"])
                             ts_s = float(msg.get("timestamp", self._clock_ms() / 1000.0))
-                            event_ms = int(ts_s * 1000)
+                            candle_ts_ms = int(ts_s * 1000)
                             recv_ms = self._clock_ms()
                             app_ms = (time.perf_counter() - t0) * 1000.0
                             vol = float(msg.get("day_volume", 1.0) or 1.0)
                             for agg in aggregators.values():
-                                for candle in agg.on_price(price, event_ms, volume=vol):
+                                for candle in agg.on_price(price, candle_ts_ms, volume=vol):
                                     yield MarketTick(
                                         candle=candle,
-                                        event_time_ms=event_ms,
+                                        event_time_ms=candle_ts_ms,
                                         received_local_ms=recv_ms,
                                         app_ms=app_ms,
+                                        measured_network_ms=self._measured_network_ms,
                                     )
 
                     if self._closed:

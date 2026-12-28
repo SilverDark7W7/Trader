@@ -1,17 +1,61 @@
-"""Gráfico de velas japonés de alto rendimiento sobre PyQtGraph + EMAs + marcadores."""
+"""Gráfico de velas en PyQtGraph con eje horario real, precio actual y niveles SL/TP."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import datetime
 
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF
+from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPicture
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from trader.adapters.ui.theme import ACCENT_CYAN, BG_PANEL, COLOR_AMBER, COLOR_GREEN, COLOR_RED
+from trader.adapters.ui.theme import (
+    ACCENT_CYAN,
+    BG_PANEL,
+    COLOR_AMBER,
+    COLOR_GREEN,
+    COLOR_RED,
+    TEXT_PRIMARY,
+)
 from trader.adapters.ui.view_model import ChartMarker
 from trader.domain.models import Candle, Side
+
+
+def format_price_label(price: float) -> str:
+    """Formatea precios con 5/4 decimales en Forex (<10) y 2 en Cripto/Metales."""
+    if abs(price) < 10.0:
+        return f"{price:,.5f}"
+    return f"{price:,.2f}"
+
+
+class CandleTimeAxis(pg.AxisItem):
+    """Eje X que traduce índices de velas a horas reales legibles (HH:MM o DD/MM HH:MM)."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(orientation="bottom", *args, **kwargs)
+        self._timestamps_ms: list[int] = []
+
+    def set_timestamps(self, timestamps_ms: Sequence[int]) -> None:
+        self._timestamps_ms = list(timestamps_ms)
+
+    def tickStrings(self, values: list[float], scale: float, spacing: float) -> list[str]:
+        _ = scale, spacing
+        n = len(self._timestamps_ms)
+        if n == 0:
+            return ["" for _ in values]
+
+        span_ms = self._timestamps_ms[-1] - self._timestamps_ms[0]
+        fmt = "%d/%m %H:%M" if span_ms >= 86_400_000 else "%H:%M"
+        labels: list[str] = []
+        for v in values:
+            idx = int(round(v))
+            if 0 <= idx < n:
+                dt = datetime.fromtimestamp(self._timestamps_ms[idx] / 1000.0)
+                labels.append(dt.strftime(fmt))
+            else:
+                labels.append("")
+        return labels
 
 
 class CandlestickItem(pg.GraphicsObject):
@@ -46,7 +90,7 @@ class CandlestickItem(pg.GraphicsObject):
             painter.drawLine(QPointF(idx, c.low), QPointF(idx, c.high))
             top = max(c.open, c.close)
             bottom = min(c.open, c.close)
-            height = max(top - bottom, (c.high - c.low) * 0.04 or 0.01)
+            height = max(top - bottom, (c.high - c.low) * 0.04 or 0.00001)
             painter.drawRect(QRectF(idx - half_w, bottom, half_w * 2.0, height))
         painter.end()
 
@@ -58,7 +102,7 @@ class CandlestickItem(pg.GraphicsObject):
 
 
 class LiveChartWidget(QWidget):
-    """Widget de gráfico en vivo con auto-enfoque, límites finitos y centrado rápido."""
+    """Widget de gráfico en vivo con horas reales, precio actual, SL/TP y límites finitos."""
 
     def __init__(self, parent: QWidget | None = None, visible_bars: int = 90) -> None:
         super().__init__(parent)
@@ -66,13 +110,15 @@ class LiveChartWidget(QWidget):
         self._visible_bars = max(20, visible_bars)
         self._last_series_key: tuple[str, str] | None = None
         self._candles: list[Candle] = []
+        self._levels: tuple[float | None, float | None, float | None] = (None, None, None)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self._plot = pg.PlotWidget()
+        self._time_axis = CandleTimeAxis()
+        self._plot = pg.PlotWidget(axisItems={"bottom": self._time_axis})
         self._plot.setBackground(QColor(BG_PANEL))
-        self._plot.showGrid(x=True, y=True, alpha=0.18)
+        self._plot.showGrid(x=True, y=True, alpha=0.16)
         self._plot.setMouseEnabled(x=True, y=True)
         self._plot.setMenuEnabled(False)
         self._plot.getAxis("left").setTextPen("#94a3b8")
@@ -92,15 +138,87 @@ class LiveChartWidget(QWidget):
         self._plot.addItem(self._buy_scatter)
         self._plot.addItem(self._sell_scatter)
 
+        # Línea horizontal del precio actual
+        self._price_line = pg.InfiniteLine(
+            angle=0,
+            movable=False,
+            pen=pg.mkPen(TEXT_PRIMARY, width=1.1, style=Qt.PenStyle.DashLine),
+            label="",
+            labelOpts={"position": 0.96, "color": TEXT_PRIMARY, "fill": (15, 23, 42, 210)},
+        )
+        self._price_line.hide()
+        self._plot.addItem(self._price_line)
+
+        # Líneas visuales de Entrada, Stop Loss (roja) y Take Profit (verde)
+        self._entry_line = pg.InfiniteLine(
+            angle=0,
+            movable=False,
+            pen=pg.mkPen(ACCENT_CYAN, width=1.1, style=Qt.PenStyle.DotLine),
+            label="",
+            labelOpts={"position": 0.06, "color": ACCENT_CYAN, "fill": (15, 23, 42, 200)},
+        )
+        self._sl_line = pg.InfiniteLine(
+            angle=0,
+            movable=False,
+            pen=pg.mkPen(COLOR_RED, width=1.4, style=Qt.PenStyle.DashLine),
+            label="",
+            labelOpts={"position": 0.94, "color": COLOR_RED, "fill": (15, 23, 42, 210)},
+        )
+        self._tp_line = pg.InfiniteLine(
+            angle=0,
+            movable=False,
+            pen=pg.mkPen(COLOR_GREEN, width=1.4, style=Qt.PenStyle.DashLine),
+            label="",
+            labelOpts={"position": 0.94, "color": COLOR_GREEN, "fill": (15, 23, 42, 210)},
+        )
+        for line in (self._entry_line, self._sl_line, self._tp_line):
+            line.hide()
+            self._plot.addItem(line)
+
         layout.addWidget(self._plot)
+
+    def set_price_levels(
+        self,
+        entry: float | None,
+        stop_loss: float | None,
+        take_profit: float | None,
+    ) -> None:
+        """Muestra u oculta las líneas visuales de Entrada, SL (rojo) y TP (verde)."""
+        self._levels = (entry, stop_loss, take_profit)
+        if entry is not None and entry > 0:
+            self._entry_line.setValue(entry)
+            self._entry_line.label.setFormat(f"Entrada {format_price_label(entry)}")
+            self._entry_line.show()
+        else:
+            self._entry_line.hide()
+
+        if stop_loss is not None and stop_loss > 0:
+            self._sl_line.setValue(stop_loss)
+            self._sl_line.label.setFormat(f"SL {format_price_label(stop_loss)}")
+            self._sl_line.show()
+        else:
+            self._sl_line.hide()
+
+        if take_profit is not None and take_profit > 0:
+            self._tp_line.setValue(take_profit)
+            self._tp_line.label.setFormat(f"TP {format_price_label(take_profit)}")
+            self._tp_line.show()
+        else:
+            self._tp_line.hide()
 
     def _apply_bounds(self, candles: Sequence[Candle]) -> None:
         """Restringe el ViewBox alrededor de las velas reales para no perderse en el vacío."""
         if not candles:
             return
         n = len(candles)
-        min_low = min(c.low for c in candles)
-        max_high = max(c.high for c in candles)
+        lows = [c.low for c in candles]
+        highs = [c.high for c in candles]
+        for lvl in self._levels:
+            if lvl is not None and lvl > 0:
+                lows.append(lvl)
+                highs.append(lvl)
+        min_low = min(lows)
+        max_high = max(highs)
         span_y = max(max_high - min_low, abs(max_high) * 0.002, 1e-4)
         pad_y = span_y * 0.40
 
@@ -126,7 +244,7 @@ class LiveChartWidget(QWidget):
         min_low = min(c.low for c in visible)
         max_high = max(c.high for c in visible)
         span_y = max(max_high - min_low, abs(max_high) * 0.002, 1e-4)
-        pad_y = span_y * 0.10
+        pad_y = span_y * 0.12
 
         self._plot.setXRange(float(x_start) - 1.0, float(n) + 2.0, padding=0.0)
         self._plot.setYRange(min_low - pad_y, max_high + pad_y, padding=0.0)
@@ -150,6 +268,7 @@ class LiveChartWidget(QWidget):
     ) -> None:
         had_candles = bool(self._candles)
         self._candles = list(candles)
+        self._time_axis.set_timestamps([c.open_time_ms for c in self._candles])
         self._candles_item.set_candles(self._candles)
 
         fx = [i for i, v in enumerate(ema_fast) if v is not None]
@@ -166,7 +285,13 @@ class LiveChartWidget(QWidget):
         self._sell_scatter.setData(sell_pts)
 
         if not self._candles:
+            self._price_line.hide()
             return
+
+        last_price = self._candles[-1].close
+        self._price_line.setValue(last_price)
+        self._price_line.label.setFormat(format_price_label(last_price))
+        self._price_line.show()
 
         series_key = (self._candles[0].symbol.upper(), self._candles[0].timeframe)
         self._apply_bounds(self._candles)

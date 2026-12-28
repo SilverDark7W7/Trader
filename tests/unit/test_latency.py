@@ -99,3 +99,32 @@ def test_tracker_check_stale_fires_once_and_resets() -> None:
     stale_again = tracker.check_stale(9_500)
     assert stale_again is not None
     assert stale_again.status is LatencyStatus.CRITICAL
+
+
+def test_tracker_uses_measured_network_ms_and_separates_candle_age() -> None:
+    tracker = LatencyTracker(ok_ms=150.0, warn_ms=400.0, stale_limit_s=3.0)
+    candle = Candle(
+        market=MarketType.FOREX,
+        symbol="EURUSD",
+        timeframe="5m",
+        open_time_ms=1_700_000_000_000,
+        close_time_ms=1_700_000_299_999,
+        open=1.0850,
+        high=1.0855,
+        low=1.0848,
+        close=1.0852,
+        volume=1.0,
+        is_closed=False,
+    )
+    # Timestamp redondeado al minuto (42 s atrás), pero RTT real medido = 45 ms
+    tick = MarketTick(
+        candle=candle,
+        event_time_ms=1_700_000_000_000,
+        received_local_ms=1_700_000_042_000,
+        app_ms=0.8,
+        measured_network_ms=45.0,
+    )
+    snap = tracker.record(tick, clock_offset_ms=0.0)
+    assert snap.network_ms == 45.0
+    assert snap.candle_age_ms == 42_000.0
+    assert snap.status is LatencyStatus.OK
