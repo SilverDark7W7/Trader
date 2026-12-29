@@ -33,6 +33,7 @@ from trader.config import Settings, UiPreferences, load_ui_preferences, save_ui_
 from trader.domain.backtest.models import BacktestConfig
 from trader.domain.engine.rules import EngineParams
 from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr
+from trader.domain.journal.risk_advisor import RiskContext
 from trader.domain.regime.classifier import MarketRegime
 from trader.domain.strategies.recommender import StrategyRecommender
 from trader.domain.events import (
@@ -452,8 +453,23 @@ def run_desktop_ui(
             target_trade = vm.active_position
 
         sig = vm.signal
+        ctx = vm.strategy_context
         atr = float(sig.indicators.get("atr", 0.0)) if sig is not None else 0.0
+        rel_vol = float(sig.indicators.get("volume_ratio", 1.0)) if sig is not None else 1.0
         cur_prefs = prefs_holder[0]
+
+        def _build_risk_context(ref_entry: float, target_market: MarketType, tf_str: str) -> RiskContext:
+            atr_pct = (atr / ref_entry) * 100.0 if (ref_entry > 0.0 and atr > 0.0) else 0.0
+            return RiskContext(
+                regime=ctx.regime if ctx is not None else "unknown",
+                mtf_trend=ctx.mtf_direction if ctx is not None else "neutral",
+                relative_volume=rel_vol,
+                has_real_volume=(target_market is MarketType.CRYPTO),
+                strategy_group_id=vm.active_group_id,
+                timeframe=tf_str,
+                atr_pct=atr_pct,
+                historical_hint=None,
+            )
 
         if target_trade is not None:
             live_p = vm.watchlist_prices.get(target_trade.symbol.upper(), target_trade.entry_price)
@@ -471,6 +487,11 @@ def run_desktop_ui(
                 current_price=live_p,
                 prefs=cur_prefs,
                 original_sl=orig_sl,
+                risk_context=_build_risk_context(
+                    target_trade.entry_price,
+                    target_trade.market,
+                    target_trade.timeframe,
+                ),
                 parent=dashboard,
             )
             try:
@@ -524,6 +545,11 @@ def run_desktop_ui(
             prefs=cur_prefs,
             suggested_sl=sug_sl,
             suggested_tp=sug_tp,
+            risk_context=_build_risk_context(
+                live_p,
+                current_market_holder[0],
+                vm.active_timeframe,
+            ),
             parent=dashboard,
         )
         try:

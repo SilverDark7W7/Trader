@@ -286,3 +286,177 @@ def test_paper_trader_evaluates_sl_tp_intrabar_and_live_edits(tmp_path: Path) ->
         assert paper_closed[0].trade.exit_price == pytest.approx(106.0)
         assert paper_closed[0].trade.r_multiple == pytest.approx(3.0)
         assert paper_closed[0].balance > 10_000.0
+
+
+def test_risk_advisor_recommendations_across_regimes_markets_and_mae_mfe_hook() -> None:
+    from trader.domain.journal.risk_advisor import (
+        HistoricalRiskHint,
+        recommend_trade_levels,
+    )
+
+    # 1) TRENDING + MTF a favor + volumen real (Cripto) -> 1.5x ATR y 1:2 (1:2.5 en tendencia_institucional)
+    rec_crypto = recommend_trade_levels(
+        side=Side.BUY,
+        entry_price=50_000.0,
+        atr=200.0,
+        regime="trending",
+        mtf_trend="alcista",
+        relative_volume=1.8,
+        has_real_volume=True,
+        strategy_group_id="impulso_rapido",
+        timeframe="5m",
+    )
+    assert rec_crypto.source == "contextual"
+    assert rec_crypto.sl_atr_mult == pytest.approx(1.5)
+    assert rec_crypto.rr_reward == pytest.approx(2.0)
+    assert rec_crypto.sl_price == pytest.approx(49_700.0)
+    assert rec_crypto.tp_price == pytest.approx(50_600.0)
+    assert "volumen real" in rec_crypto.reason.lower()
+
+    rec_inst = recommend_trade_levels(
+        side=Side.BUY,
+        entry_price=1.1000,
+        atr=0.0010,
+        regime="trending",
+        mtf_trend="alcista",
+        relative_volume=1.6,
+        has_real_volume=False,
+        strategy_group_id="tendencia_institucional",
+        timeframe="15m",
+    )
+    assert rec_inst.sl_atr_mult == pytest.approx(1.5)
+    assert rec_inst.rr_reward == pytest.approx(2.5)
+    assert "expansión relativa al atr" in rec_inst.reason.lower()
+
+    # 2) En contra de MTF -> SL 1.2x ATR y 1:1.5
+    rec_counter = recommend_trade_levels(
+        side=Side.BUY,
+        entry_price=1.1000,
+        atr=0.0010,
+        regime="trending",
+        mtf_trend="bajista",
+        relative_volume=1.5,
+        has_real_volume=False,
+        strategy_group_id="impulso_rapido",
+        timeframe="5m",
+    )
+    assert rec_counter.sl_atr_mult == pytest.approx(1.2)
+    assert rec_counter.rr_reward == pytest.approx(1.5)
+
+    # 3) RANGING general y cazador_rangos en rango estrecho
+    rec_range = recommend_trade_levels(
+        side=Side.SELL,
+        entry_price=100.0,
+        atr=0.5,
+        regime="ranging",
+        mtf_trend="neutral",
+        strategy_group_id="impulso_rapido",
+        timeframe="15m",
+    )
+    assert rec_range.sl_atr_mult == pytest.approx(1.0)
+    assert rec_range.rr_reward == pytest.approx(1.5)
+
+    rec_narrow_range = recommend_trade_levels(
+        side=Side.SELL,
+        entry_price=100.0,
+        atr=0.2,
+        regime="ranging",
+        mtf_trend="neutral",
+        strategy_group_id="cazador_rangos",
+        timeframe="15m",
+    )
+    assert rec_narrow_range.sl_atr_mult == pytest.approx(1.0)
+    assert rec_narrow_range.rr_reward == pytest.approx(1.0)
+
+    # 4) VOLATILE / ATR% elevado -> SL 1.8x-2.0x ATR y 1:1.5
+    rec_vol = recommend_trade_levels(
+        side=Side.BUY,
+        entry_price=100.0,
+        atr=2.5,
+        regime="volatile",
+        mtf_trend="alcista",
+        strategy_group_id="impulso_rapido",
+        timeframe="5m",
+    )
+    assert rec_vol.sl_atr_mult >= 1.8
+    assert rec_vol.rr_reward == pytest.approx(1.5)
+
+    # 5) Fallback sin ATR (atr=0.0): no lanza excepción y devuelve niveles válidos
+    rec_no_atr = recommend_trade_levels(
+        side=Side.BUY,
+        entry_price=100.0,
+        atr=0.0,
+        regime="unknown",
+    )
+    assert rec_no_atr.sl_price < 100.0 < rec_no_atr.tp_price
+    assert "calentamiento" in rec_no_atr.reason.lower()
+
+    # 6) Gancho Fase 3 MAE/MFE: al inyectar HistoricalRiskHint con >=15 muestras cambia source="mae_mfe"
+    rec_hist = recommend_trade_levels(
+        side=Side.BUY,
+        entry_price=100.0,
+        atr=1.0,
+        historical_hint=HistoricalRiskHint(sl_atr_mult=1.3, rr_reward=2.2, sample_size=40),
+    )
+    assert rec_hist.source == "mae_mfe"
+    assert rec_hist.sl_atr_mult == pytest.approx(1.3)
+    assert rec_hist.rr_reward == pytest.approx(2.2)
+
+
+def test_risk_advisor_soft_warnings_triggers_and_breakeven_exemption() -> None:
+    from trader.domain.journal.risk_advisor import evaluate_trade_levels_warnings
+
+    # SL < 0.75x ATR + TP >= 2.5R en RANGING -> ambos avisos caution
+    w_both = evaluate_trade_levels_warnings(
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=99.5,  # 0.5x ATR (< 0.75)
+        take_profit=102.0,  # 4R (>= 2.5)
+        atr=1.0,
+        regime="ranging",
+        mtf_trend="bajista",
+    )
+    codes = {w.code for w in w_both}
+    assert "tight_sl" in codes
+    assert "ambitious_tp" in codes
+    assert all(w.severity == "caution" for w in w_both)
+
+    # Relación invertida (1:0.5) -> aviso info
+    w_inv = evaluate_trade_levels_warnings(
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=98.0,
+        take_profit=101.0,
+        atr=1.0,
+        regime="trending",
+        mtf_trend="alcista",
+    )
+    assert [w.code for w in w_inv] == ["inverted_rr"]
+    assert w_inv[0].severity == "info"
+
+    # Temporalidad 1m con estrategia lenta -> aviso low_tf_noise
+    w_tf = evaluate_trade_levels_warnings(
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=98.5,
+        take_profit=103.0,
+        atr=1.0,
+        regime="trending",
+        mtf_trend="alcista",
+        strategy_group_id="tendencia_institucional",
+        timeframe="1m",
+    )
+    assert "low_tf_noise" in {w.code for w in w_tf}
+
+    # Operación abierta en Breakeven no dispara falso aviso de SL ajustado ni R:R invertido
+    w_be = evaluate_trade_levels_warnings(
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=100.0,
+        take_profit=104.0,
+        atr=1.0,
+        regime="trending",
+        mtf_trend="alcista",
+        is_open_trade=True,
+    )
+    assert w_be == ()

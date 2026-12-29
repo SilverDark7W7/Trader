@@ -37,6 +37,12 @@ from trader.domain.journal.levels import (
     summarize_levels,
     validate_sl_lock,
 )
+from trader.domain.journal.risk_advisor import (
+    RiskContext,
+    RiskRecommendation,
+    evaluate_trade_levels_warnings,
+    recommend_trade_levels,
+)
 from trader.domain.models import Side
 
 _RR_PRESETS: tuple[tuple[str, float, float], ...] = (
@@ -67,6 +73,7 @@ class TradeLevelsDialog(QDialog):
         suggested_sl: float | None = None,
         suggested_tp: float | None = None,
         original_sl: float | None = None,
+        risk_context: RiskContext | None = None,
         parent: object | None = None,
     ) -> None:
         super().__init__(parent)  # type: ignore[arg-type]
@@ -77,10 +84,24 @@ class TradeLevelsDialog(QDialog):
         self._is_open = is_open_trade
         self._current_price = float(current_price) if current_price > 0 else self._entry
         self._prefs = prefs.normalized()
+        self._risk_context: RiskContext = risk_context or RiskContext()
         self._lock_sl_widening: bool = self._prefs.lock_sl_widening
         self._sl_atr_mult: float = self._prefs.default_sl_atr_mult
         self._current_sl: float = float(stop_loss)
         self._original_sl = float(original_sl) if original_sl and original_sl > 0 else float(stop_loss)
+        self._recommendation: RiskRecommendation = recommend_trade_levels(
+            side=self._side,
+            entry_price=self._entry,
+            atr=self._atr,
+            atr_pct=self._risk_context.atr_pct,
+            regime=self._risk_context.regime,
+            mtf_trend=self._risk_context.mtf_trend,
+            relative_volume=self._risk_context.relative_volume,
+            has_real_volume=self._risk_context.has_real_volume,
+            strategy_group_id=self._risk_context.strategy_group_id,
+            timeframe=self._risk_context.timeframe,
+            historical_hint=self._risk_context.historical_hint,
+        )
         self._suggested_sl = (
             float(suggested_sl)
             if suggested_sl is not None and suggested_sl > 0
@@ -137,6 +158,42 @@ class TradeLevelsDialog(QDialog):
         h_lay.addStretch(1)
         h_lay.addWidget(lbl_entry)
         root.addWidget(hdr)
+
+        # Tarjeta compacta de recomendación contextual (bajo demanda, 0 costo en hot path)
+        self._rec_card = QFrame()
+        self._rec_card.setObjectName("Card")
+        self._rec_card.setStyleSheet(
+            f"QFrame#Card {{ background-color: rgba(56, 189, 248, 0.08); "
+            f"border: 1px solid {ACCENT_CYAN}; border-radius: 8px; }}"
+        )
+        rec_lay = QVBoxLayout(self._rec_card)
+        rec_lay.setContentsMargins(12, 8, 12, 8)
+        rec_lay.setSpacing(4)
+
+        rec_top = QHBoxLayout()
+        rec_top.setSpacing(8)
+        self._lbl_rec_title = QLabel(self._recommendation.badge)
+        self._lbl_rec_title.setStyleSheet(
+            f"color: {ACCENT_CYAN}; font-weight: 800; background: transparent;"
+        )
+        self._btn_apply_rec = QPushButton("Aplicar")
+        self._btn_apply_rec.setToolTip(
+            "Rellena SL, TP y R:R con la sugerencia actual (puedes seguir editándolos después)."
+        )
+        self._btn_apply_rec.setStyleSheet(
+            f"background-color: rgba(56, 189, 248, 0.18); color: {ACCENT_CYAN}; "
+            f"border: 1px solid {ACCENT_CYAN}; padding: 3px 12px; font-weight: 800;"
+        )
+        self._btn_apply_rec.clicked.connect(self._apply_recommendation)
+        rec_top.addWidget(self._lbl_rec_title, 1)
+        rec_top.addWidget(self._btn_apply_rec)
+
+        self._lbl_rec_reason = QLabel(self._recommendation.reason)
+        self._lbl_rec_reason.setWordWrap(True)
+        self._lbl_rec_reason.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent;")
+        rec_lay.addLayout(rec_top)
+        rec_lay.addWidget(self._lbl_rec_reason)
+        root.addWidget(self._rec_card)
 
         # Sección 1: Relación Riesgo : Beneficio (R:R)
         rr_card = QFrame()
@@ -295,6 +352,11 @@ class TradeLevelsDialog(QDialog):
         self._lbl_summary.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700; background: transparent;")
         s_lay.addWidget(self._lbl_summary)
 
+        self._lbl_warnings = QLabel("")
+        self._lbl_warnings.setWordWrap(True)
+        self._lbl_warnings.hide()
+        s_lay.addWidget(self._lbl_warnings)
+
         self._lbl_audit_hint = QLabel("")
         self._lbl_audit_hint.setWordWrap(True)
         self._lbl_audit_hint.hide()
@@ -451,6 +513,17 @@ class TradeLevelsDialog(QDialog):
         tp = self._spin_tp_price.value()
         self._set_prices_and_sync(self._entry, tp, sync_rr_from_prices=False)
 
+    def _apply_recommendation(self) -> None:
+        rec = self._recommendation
+        self._sl_atr_mult = rec.sl_atr_mult
+        self._syncing = True
+        try:
+            self._spin_rr_risk.setValue(rec.rr_risk)
+            self._spin_rr_reward.setValue(rec.rr_reward)
+        finally:
+            self._syncing = False
+        self._set_prices_and_sync(rec.sl_price, rec.tp_price, sync_rr_from_prices=False)
+
     def _reset_suggested(self) -> None:
         self._sl_atr_mult = self._prefs.default_sl_atr_mult
         self._syncing = True
@@ -482,6 +555,43 @@ class TradeLevelsDialog(QDialog):
             f"Objetivo TP: +{format_price_label(summary.tp_distance)} ({summary.tp_pct:.2f}%)   ·   "
             f"Relación final: {rr_txt}"
         )
+
+        # Avisos suaves de cautela (nunca bloquean Guardar; se ocultan cuando no hay avisos)
+        if summary.valid:
+            warnings = evaluate_trade_levels_warnings(
+                side=self._side,
+                entry_price=self._entry,
+                stop_loss=sl,
+                take_profit=tp,
+                atr=self._atr,
+                regime=self._risk_context.regime,
+                mtf_trend=self._risk_context.mtf_trend,
+                strategy_group_id=self._risk_context.strategy_group_id,
+                timeframe=self._risk_context.timeframe,
+                is_open_trade=self._is_open,
+            )
+            if warnings:
+                has_caution = any(w.severity == "caution" for w in warnings)
+                w_col = COLOR_AMBER if has_caution else ACCENT_CYAN
+                w_bg = (
+                    "rgba(245, 158, 11, 0.12)"
+                    if has_caution
+                    else "rgba(56, 189, 248, 0.10)"
+                )
+                lines = [
+                    f"{'⚠' if w.severity == 'caution' else 'ℹ'} {w.message}"
+                    for w in warnings
+                ]
+                self._lbl_warnings.setText("\n".join(lines))
+                self._lbl_warnings.setStyleSheet(
+                    f"color: {w_col}; background-color: {w_bg}; border: 1px solid {w_col}; "
+                    "border-radius: 6px; padding: 6px 8px; font-weight: 600;"
+                )
+                self._lbl_warnings.show()
+            else:
+                self._lbl_warnings.hide()
+        else:
+            self._lbl_warnings.hide()
 
         lock_error = ""
         if self._is_open and summary.valid:

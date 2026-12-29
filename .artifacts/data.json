@@ -3,12 +3,12 @@
   "mode": "checklist",
   "title": "Checklist Interactivo de Pruebas — Fase 2 + Modal SL/TP y Cierre Automático",
   "subtitle": "Verifica el Refactor de Concurrencia, los 5 playbooks, MTF 4h, Monitor de Operaciones, Modal SL/TP exclusivo (0% costo FPS), candado disciplinario y cierre automático en tiempo real.",
-  "updated_at": "2026-12-29 00:18",
+  "updated_at": "2026-12-29 14:15",
   "launch_cmd": "uv run trader ui",
   "badges": [
-    { "text": "Fase 2 + SL/TP Modal (0% FPS)", "tone": "cyan" },
-    { "text": "109 Tests · AST Blindado", "tone": "green" },
-    { "text": "Candado SL + Auto-Cierre", "tone": "amber" }
+    { "text": "Fase 2 + Asesor SL/TP (0% FPS)", "tone": "cyan" },
+    { "text": "112 Tests · AST Blindado", "tone": "green" },
+    { "text": "Candado SL + Cautelas + Auto-Cierre", "tone": "amber" }
   ],
   "map_zones": [
     { "label": "SL/TP, Candado & Auto-Cierre", "desc": "Modal, Breakeven y 0% costo FPS", "target": "sec-sl-tp", "tone": "green" },
@@ -29,6 +29,12 @@
           "title": "Ajustar SL/TP y R:R antes de operar (panel derecho)",
           "desc": "En '3 · TIEMPO Y ACCIÓN RÁPIDA' pulsa 'Ajustar SL/TP', prueba presets (0.5:1, 1:1.5, 1:2, 1:3), edición manual de TP, % y múltiplos de ATR, y guarda.",
           "expected": "Recalcula en vivo el resumen (%, precio, múltiplos de ATR y R:R), bloquea 'Guardar' si pones SL/TP del lado incorrecto y aplica esos niveles al pulsar Registrar Compra/Venta."
+        },
+        {
+          "id": "sltp-advisor",
+          "title": "Recomendación contextual ('Sugerido ahora') y avisos suaves de cautela",
+          "desc": "Al abrir el modal SL/TP revisa la tarjeta superior 'Sugerido ahora', pulsa 'Aplicar' y prueba poner un SL muy pegado (< 0.75× ATR) o un R:R 1:0.5 / 1:3 en rango.",
+          "expected": "'Aplicar' rellena SL/TP/R:R con la sugerencia explicada; los avisos suaves aparecen en bloque compacto debajo del resumen sin deshabilitar el botón 'Guardar niveles'."
         },
         {
           "id": "sltp-live-edit-be",

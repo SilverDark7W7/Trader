@@ -849,3 +849,92 @@ def test_trade_levels_dialog_rr_breakeven_lock_and_static_chart_lines() -> None:
     assert "Cerrada automáticamente" in dash._lbl_hit_msg.text()
     assert "+2.00R" in dash._lbl_hit_msg.text()
     dash.close()
+
+
+def test_trade_levels_dialog_contextual_recommendation_and_non_blocking_warnings() -> None:
+    from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
+    from trader.config import UiPreferences
+    from trader.domain.journal.risk_advisor import RiskContext
+
+    _ensure_app()
+    prefs = UiPreferences(default_rr_risk=1.0, default_rr_reward=2.0, lock_sl_widening=True)
+
+    # 1) Tarjeta 'Sugerido ahora' en tendencia_institucional + TRENDING + MTF a favor -> 1.5x ATR y 1:2.5
+    ctx_trend = RiskContext(
+        regime="trending",
+        mtf_trend="alcista",
+        relative_volume=1.8,
+        has_real_volume=True,
+        strategy_group_id="tendencia_institucional",
+        timeframe="15m",
+    )
+    dlg = TradeLevelsDialog(
+        symbol="BTCUSDT",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=99.0,
+        take_profit=102.0,
+        atr=1.0,
+        is_open_trade=False,
+        current_price=100.0,
+        prefs=prefs,
+        risk_context=ctx_trend,
+    )
+    assert "Sugerido ahora" in dlg._lbl_rec_title.text()
+    assert "1:2.5" in dlg._lbl_rec_title.text()
+
+    # Al pulsar 'Aplicar', actualiza SL, TP y R:R a la sugerencia (98.5 / 103.75 / 1:2.5)
+    dlg._btn_apply_rec.click()
+    sl, tp, r_in, r_out, atr_m, _auto_c = dlg.result_levels()
+    assert abs(sl - 98.5) < 1e-6
+    assert abs(tp - 103.75) < 1e-6
+    assert r_in == 1.0 and abs(r_out - 2.5) < 1e-6
+    assert atr_m == 1.5
+    assert dlg._lbl_warnings.isHidden()
+    assert dlg._btn_save.isEnabled()
+    dlg.close()
+
+    # 2) Avisos suaves en RANGING (SL < 0.75x ATR y TP >= 2.5R): visibles PERO NO bloquean Guardar
+    ctx_range = RiskContext(
+        regime="ranging",
+        mtf_trend="bajista",
+        relative_volume=1.0,
+        has_real_volume=True,
+        strategy_group_id="impulso_rapido",
+        timeframe="5m",
+    )
+    dlg_warn = TradeLevelsDialog(
+        symbol="BTCUSDT",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=99.5,  # 0.5x ATR -> tight_sl
+        take_profit=102.0,  # 4R en rango -> ambitious_tp
+        atr=1.0,
+        is_open_trade=False,
+        current_price=100.0,
+        prefs=prefs,
+        risk_context=ctx_range,
+    )
+    assert not dlg_warn._lbl_warnings.isHidden()
+    assert "SL muy ajustado" in dlg_warn._lbl_warnings.text()
+    assert "Objetivo ambicioso" in dlg_warn._lbl_warnings.text()
+    assert dlg_warn._btn_save.isEnabled()
+    dlg_warn.close()
+
+    # 3) Operación abierta con lock_sl_widening=True: si Aplicar ampliaría el SL, Guardar se bloquea
+    dlg_lock = TradeLevelsDialog(
+        symbol="BTCUSDT",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=99.2,  # SL actual más ceñido que el sugerido 98.5
+        take_profit=102.0,
+        atr=1.0,
+        is_open_trade=True,
+        current_price=100.5,
+        prefs=prefs,
+        risk_context=ctx_trend,
+    )
+    dlg_lock._btn_apply_rec.click()
+    assert not dlg_lock._btn_save.isEnabled()
+    assert "Candado disciplinario" in dlg_lock._lbl_error.text()
+    dlg_lock.close()
