@@ -35,6 +35,7 @@ from trader.domain.journal.levels import (
     compute_tp_from_pct,
     compute_tp_from_rr,
     summarize_levels,
+    validate_sl_lock,
 )
 from trader.domain.models import Side
 
@@ -76,7 +77,9 @@ class TradeLevelsDialog(QDialog):
         self._is_open = is_open_trade
         self._current_price = float(current_price) if current_price > 0 else self._entry
         self._prefs = prefs.normalized()
+        self._lock_sl_widening: bool = self._prefs.lock_sl_widening
         self._sl_atr_mult: float = self._prefs.default_sl_atr_mult
+        self._current_sl: float = float(stop_loss)
         self._original_sl = float(original_sl) if original_sl and original_sl > 0 else float(stop_loss)
         self._suggested_sl = (
             float(suggested_sl)
@@ -469,43 +472,71 @@ class TradeLevelsDialog(QDialog):
             allow_breakeven_or_profit_sl=self._is_open,
         )
         rr_txt = f"1:{summary.rr_ratio:.2f}" if summary.rr_ratio > 0 else "Breakeven (riesgo 0)"
+        atr_part = (
+            f" · {summary.sl_distance / self._atr:.2f}× ATR"
+            if self._atr > 0.0
+            else ""
+        )
         self._lbl_summary.setText(
-            f"Riesgo SL: -{format_price_label(summary.sl_distance)} ({summary.sl_pct:.2f}%)   ·   "
+            f"Riesgo SL: -{format_price_label(summary.sl_distance)} ({summary.sl_pct:.2f}%{atr_part})   ·   "
             f"Objetivo TP: +{format_price_label(summary.tp_distance)} ({summary.tp_pct:.2f}%)   ·   "
             f"Relación final: {rr_txt}"
         )
 
+        lock_error = ""
         if self._is_open and summary.valid:
-            audit = audit_sl_adjustment(self._side, self._entry, self._original_sl, sl)
-            if audit.kind is SlAdjustmentKind.WIDENED:
-                self._lbl_audit_hint.setText(
-                    "⚠ Estás ampliando tu Stop Loss en contra del plan original. "
-                    "Se añadirá automáticamente la etiqueta 'Moví el SL' en tu Diario."
-                )
-                self._lbl_audit_hint.setStyleSheet(
-                    f"color: {COLOR_AMBER}; background: rgba(245, 158, 11, 0.14); "
-                    f"border: 1px solid {COLOR_AMBER}; border-radius: 6px; padding: 6px 8px; font-weight: 700;"
-                )
-                self._lbl_audit_hint.show()
-            elif audit.kind in (SlAdjustmentKind.BREAKEVEN, SlAdjustmentKind.PROTECTED):
-                self._lbl_audit_hint.setText(f"✓ {audit.note} (sin penalización de disciplina).")
-                self._lbl_audit_hint.setStyleSheet(
-                    f"color: {COLOR_GREEN}; background: rgba(16, 185, 129, 0.14); "
-                    f"border: 1px solid {COLOR_GREEN}; border-radius: 6px; padding: 6px 8px; font-weight: 700;"
-                )
-                self._lbl_audit_hint.show()
-            else:
+            lock_check = validate_sl_lock(
+                self._side,
+                self._entry,
+                self._original_sl,
+                sl,
+                current_sl=self._current_sl,
+                lock_sl_widening=self._lock_sl_widening,
+            )
+            if not lock_check.valid:
+                lock_error = lock_check.reason
                 self._lbl_audit_hint.hide()
+            else:
+                audit = audit_sl_adjustment(
+                    self._side,
+                    self._entry,
+                    self._original_sl,
+                    sl,
+                    current_sl=self._current_sl,
+                )
+                if audit.kind is SlAdjustmentKind.WIDENED:
+                    self._lbl_audit_hint.setText(
+                        "⚠ Estás ampliando tu Stop Loss en contra del plan original. "
+                        "Se añadirá automáticamente la etiqueta 'Moví el SL' en tu Diario."
+                    )
+                    self._lbl_audit_hint.setStyleSheet(
+                        f"color: {COLOR_AMBER}; background: rgba(245, 158, 11, 0.14); "
+                        f"border: 1px solid {COLOR_AMBER}; border-radius: 6px; padding: 6px 8px; font-weight: 700;"
+                    )
+                    self._lbl_audit_hint.show()
+                elif audit.kind in (SlAdjustmentKind.BREAKEVEN, SlAdjustmentKind.PROTECTED):
+                    self._lbl_audit_hint.setText(f"✓ {audit.note} (sin penalización de disciplina).")
+                    self._lbl_audit_hint.setStyleSheet(
+                        f"color: {COLOR_GREEN}; background: rgba(16, 185, 129, 0.14); "
+                        f"border: 1px solid {COLOR_GREEN}; border-radius: 6px; padding: 6px 8px; font-weight: 700;"
+                    )
+                    self._lbl_audit_hint.show()
+                else:
+                    self._lbl_audit_hint.hide()
         else:
             self._lbl_audit_hint.hide()
 
-        if summary.valid:
-            self._lbl_error.hide()
-            self._btn_save.setEnabled(True)
-        else:
+        if not summary.valid:
             self._lbl_error.setText(f"✕ {summary.error}")
             self._lbl_error.show()
             self._btn_save.setEnabled(False)
+        elif lock_error:
+            self._lbl_error.setText(f"✕ {lock_error}")
+            self._lbl_error.show()
+            self._btn_save.setEnabled(False)
+        else:
+            self._lbl_error.hide()
+            self._btn_save.setEnabled(True)
 
     def result_levels(self) -> tuple[float, float, float, float, float, bool]:
         """Devuelve (stop_loss, take_profit, rr_risk, rr_reward, sl_atr_mult, auto_close)."""

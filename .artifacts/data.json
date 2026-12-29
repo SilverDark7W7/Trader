@@ -2,16 +2,16 @@
   "id": "trader_fase2_sl_tp_checklist_v2",
   "mode": "checklist",
   "title": "Checklist Interactivo de Pruebas — Fase 2 + Modal SL/TP y Cierre Automático",
-  "subtitle": "Verifica el Refactor de Concurrencia, los 5 playbooks, MTF 4h, Monitor de Operaciones, Modal SL/TP con R:R flexible, arrastre en gráfico y cierre automático en tiempo real.",
-  "updated_at": "2026-12-29 00:25",
+  "subtitle": "Verifica el Refactor de Concurrencia, los 5 playbooks, MTF 4h, Monitor de Operaciones, Modal SL/TP exclusivo (0% costo FPS), candado disciplinario y cierre automático en tiempo real.",
+  "updated_at": "2026-12-29 00:18",
   "launch_cmd": "uv run trader ui",
   "badges": [
-    { "text": "Fase 2 + SL/TP en Vivo", "tone": "cyan" },
+    { "text": "Fase 2 + SL/TP Modal (0% FPS)", "tone": "cyan" },
     { "text": "109 Tests · AST Blindado", "tone": "green" },
-    { "text": "Cierre Auto + Arrastre SL/TP", "tone": "amber" }
+    { "text": "Candado SL + Auto-Cierre", "tone": "amber" }
   ],
   "map_zones": [
-    { "label": "SL/TP, R:R & Auto-Cierre", "desc": "Modal, Breakeven y arrastre", "target": "sec-sl-tp", "tone": "green" },
+    { "label": "SL/TP, Candado & Auto-Cierre", "desc": "Modal, Breakeven y 0% costo FPS", "target": "sec-sl-tp", "tone": "green" },
     { "label": "Concurrencia & Paper", "desc": "SqliteWriter sin 'Sin conexión'", "target": "sec-concurrency", "tone": "cyan" },
     { "label": "5 Playbooks & Guía", "desc": "Tarjetas didácticas en Estrategia", "target": "sec-playbooks", "tone": "cyan" },
     { "label": "Cripto ↔ Forex Auto", "desc": "Bloqueo VWAP + fallback ATR", "target": "sec-markets", "tone": "amber" },
@@ -21,26 +21,26 @@
   "sections": [
     {
       "id": "sec-sl-tp",
-      "title": "Nuevo — Modal SL/TP con R:R Flexible, Arrastre en Gráfico y Cierre Automático",
+      "title": "Nuevo — Modal SL/TP Exclusivo (0% Costo FPS), Candado Disciplinario y Cierre Automático",
       "kind": "checklist",
       "items": [
         {
           "id": "sltp-pre-modal",
           "title": "Ajustar SL/TP y R:R antes de operar (panel derecho)",
           "desc": "En '3 · TIEMPO Y ACCIÓN RÁPIDA' pulsa 'Ajustar SL/TP', prueba presets (0.5:1, 1:1.5, 1:2, 1:3), edición manual de TP, % y múltiplos de ATR, y guarda.",
-          "expected": "Recalcula en vivo el resumen (%, diferencia, R:R), bloquea 'Guardar' si pones SL/TP del lado incorrecto y aplica esos niveles al pulsar Registrar Compra/Venta."
+          "expected": "Recalcula en vivo el resumen (%, precio, múltiplos de ATR y R:R), bloquea 'Guardar' si pones SL/TP del lado incorrecto y aplica esos niveles al pulsar Registrar Compra/Venta."
         },
         {
           "id": "sltp-live-edit-be",
           "title": "Editar SL/TP en vivo, Breakeven y auditoría de disciplina",
-          "desc": "Con una operación abierta, pulsa 'Editar SL/TP' desde el banner inferior (o desde la ventana Monitor). Prueba 'Mover SL a Breakeven' en ganancia y prueba ampliar el SL en contra.",
-          "expected": "Actualiza inmediatamente las líneas en el gráfico y SQLite; ampliar el SL agrega la etiqueta 'Moví el SL' en el Diario, mientras que Breakeven/proteger anota 'Gestión: SL protegido' sin penalizar."
+          "desc": "Con una operación abierta, pulsa 'Editar SL/TP' desde el banner inferior (o desde la ventana Monitor). Prueba 'Mover SL a Breakeven' en ganancia y ampliar el SL con el candado desactivado.",
+          "expected": "Actualiza las líneas estáticas en el gráfico (sin arrastre, 0% impacto FPS) y SQLite; ampliar el SL agrega 'Moví el SL' en el Diario, mientras Breakeven/proteger anota 'Gestión: SL protegido' sin penalizar."
         },
         {
-          "id": "sltp-drag",
-          "title": "Arrastre sincronizado de líneas MI SL y MI TP en el gráfico",
-          "desc": "Con una operación abierta, arrastra con el ratón la línea roja 'MI SL' o verde 'MI TP' y suelta. Prueba también arrastrar al lado inválido.",
-          "expected": "Al soltar en zona válida guarda en SQLite y refresca el banner; al soltar del lado inválido revierte suavemente con aviso en la barra inferior."
+          "id": "sltp-lock",
+          "title": "Candado disciplinario contra ampliación de SL (Configuración)",
+          "desc": "En 'Configuración' activa 'Bloquear ampliación de SL en operaciones abiertas', guarda y vuelve al modal 'Editar SL/TP' de una operación abierta intentando alejar el SL en contra.",
+          "expected": "Muestra alerta roja de candado disciplinario, deshabilita 'Guardar' al ampliar SL, pero sigue permitiendo protegerlo o moverlo a Breakeven."
         },
         {
           "id": "sltp-auto-close",

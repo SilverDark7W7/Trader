@@ -147,6 +147,7 @@ class UiPreferences:
     default_rr_reward: float = 2.0
     default_sl_atr_mult: float = 1.5
     auto_close_manual_sl_tp: bool = True
+    lock_sl_widening: bool = False
 
     def active_group_for(self, market_value: str) -> str:
         return (
@@ -169,6 +170,7 @@ class UiPreferences:
         rr_reward: float,
         sl_atr_mult: float,
         auto_close_manual_sl_tp: bool,
+        lock_sl_widening: bool | None = None,
     ) -> UiPreferences:
         from dataclasses import replace
 
@@ -178,6 +180,9 @@ class UiPreferences:
             default_rr_reward=rr_reward,
             default_sl_atr_mult=sl_atr_mult,
             auto_close_manual_sl_tp=auto_close_manual_sl_tp,
+            lock_sl_widening=(
+                self.lock_sl_widening if lock_sl_widening is None else bool(lock_sl_widening)
+            ),
         ).normalized()
 
     def normalized(self) -> UiPreferences:
@@ -201,6 +206,7 @@ class UiPreferences:
             default_rr_reward=max(0.1, min(20.0, float(self.default_rr_reward))),
             default_sl_atr_mult=max(0.2, min(10.0, float(self.default_sl_atr_mult))),
             auto_close_manual_sl_tp=bool(self.auto_close_manual_sl_tp),
+            lock_sl_widening=bool(self.lock_sl_widening),
         )
 
 
@@ -256,6 +262,9 @@ def load_ui_preferences(path: Path) -> UiPreferences:
             ),
             auto_close_manual_sl_tp=bool(
                 raw.get("auto_close_manual_sl_tp", defaults.auto_close_manual_sl_tp)
+            ),
+            lock_sl_widening=bool(
+                raw.get("lock_sl_widening", defaults.lock_sl_widening)
             ),
         ).normalized()
     except (OSError, ValueError, TypeError):

@@ -473,21 +473,25 @@ def run_desktop_ui(
                 original_sl=orig_sl,
                 parent=dashboard,
             )
-            if dlg.exec():
-                new_sl, new_tp, r_in, r_out, atr_m, auto_c = dlg.result_levels()
-                _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c)
-                try:
-                    updated, audit_note = journal_service.update_trade_levels(
-                        target_trade.trade_id,
-                        stop_loss=new_sl,
-                        take_profit=new_tp,
-                    )
-                    extra = f" · {audit_note}" if audit_note else ""
-                    vm.status_message.emit(
-                        f"SL/TP actualizados para {updated.symbol}{extra}"
-                    )
-                except ValueError as exc:
-                    vm.status_message.emit(f"No se pudieron guardar los niveles: {exc}")
+            try:
+                if dlg.exec():
+                    new_sl, new_tp, r_in, r_out, atr_m, auto_c = dlg.result_levels()
+                    _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c)
+                    try:
+                        updated, audit_note = journal_service.update_trade_levels(
+                            target_trade.trade_id,
+                            stop_loss=new_sl,
+                            take_profit=new_tp,
+                            lock_sl_widening=cur_prefs.lock_sl_widening,
+                        )
+                        extra = f" · {audit_note}" if audit_note else ""
+                        vm.status_message.emit(
+                            f"SL/TP actualizados para {updated.symbol}{extra}"
+                        )
+                    except ValueError as exc:
+                        vm.status_message.emit(f"No se pudieron guardar los niveles: {exc}")
+            finally:
+                dlg.deleteLater()
             return
 
         # Pre-operación: configurar SL/TP y R:R antes de registrar Compra/Venta
@@ -522,31 +526,16 @@ def run_desktop_ui(
             suggested_tp=sug_tp,
             parent=dashboard,
         )
-        if dlg.exec():
-            new_sl, new_tp, r_in, r_out, atr_m, auto_c = dlg.result_levels()
-            _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c)
-            vm.set_planned_levels(vm.active_symbol, side, new_sl, new_tp)
-            vm.status_message.emit(
-                f"Niveles pre-operación listos para {vm.active_symbol} ({r_in:g}:{r_out:g})."
-            )
-
-    def handle_drag_levels(new_sl: float, new_tp: float) -> None:
-        pos = vm.active_position
-        if pos is None:
-            return
         try:
-            updated, audit_note = journal_service.update_trade_levels(
-                pos.trade_id,
-                stop_loss=new_sl,
-                take_profit=new_tp,
-            )
-            extra = f" · {audit_note}" if audit_note else ""
-            vm.status_message.emit(
-                f"Niveles actualizados desde gráfico para {updated.symbol}{extra}"
-            )
-        except ValueError as exc:
-            dashboard.refresh_chart()
-            vm.status_message.emit(f"Arrastre revertido: {exc}")
+            if dlg.exec():
+                new_sl, new_tp, r_in, r_out, atr_m, auto_c = dlg.result_levels()
+                _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c)
+                vm.set_planned_levels(vm.active_symbol, side, new_sl, new_tp)
+                vm.status_message.emit(
+                    f"Niveles pre-operación listos para {vm.active_symbol} ({r_in:g}:{r_out:g})."
+                )
+        finally:
+            dlg.deleteLater()
 
     def test_sound() -> None:
         prev = sound.enabled
@@ -586,7 +575,6 @@ def run_desktop_ui(
     dashboard.request_close_active_trade.connect(close_active_trade)
     dashboard.request_open_position_monitor.connect(open_position_monitor)
     dashboard.request_open_levels_dialog.connect(lambda edit_open: open_levels_dialog(edit_open))
-    dashboard.request_drag_levels.connect(handle_drag_levels)
     dashboard.request_preferences_changed.connect(apply_live_preferences)
     dashboard.request_save_preferences.connect(persist_preferences)
     dashboard.request_test_sound.connect(test_sound)

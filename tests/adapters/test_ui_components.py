@@ -734,7 +734,7 @@ def test_position_monitor_window_tracks_live_trades_and_dashboard_keeps_compact_
     dash.close()
 
 
-def test_trade_levels_dialog_rr_breakeven_validation_and_movable_chart_lines() -> None:
+def test_trade_levels_dialog_rr_breakeven_lock_and_static_chart_lines() -> None:
     from datetime import UTC, datetime
 
     from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
@@ -743,7 +743,12 @@ def test_trade_levels_dialog_rr_breakeven_validation_and_movable_chart_lines() -
     from trader.domain.models import TradeRecord
 
     _ensure_app()
-    prefs = UiPreferences(default_rr_risk=1.0, default_rr_reward=2.0, auto_close_manual_sl_tp=True)
+    prefs = UiPreferences(
+        default_rr_risk=1.0,
+        default_rr_reward=2.0,
+        auto_close_manual_sl_tp=True,
+        lock_sl_widening=True,
+    )
 
     # 1) Modal pre-operación: preset 0.5:1 -> TP = 2x distancia SL
     dlg_pre = TradeLevelsDialog(
@@ -763,6 +768,7 @@ def test_trade_levels_dialog_rr_breakeven_validation_and_movable_chart_lines() -
     assert abs(tp - 104.0) < 1e-6
     assert r_in == 0.5 and r_out == 1.0
     assert auto_c is True
+    assert "ATR" in dlg_pre._lbl_summary.text()
 
     # Editar TP manualmente recalcula R:R mostrado
     dlg_pre._spin_tp_price.setValue(106.0)
@@ -774,7 +780,8 @@ def test_trade_levels_dialog_rr_breakeven_validation_and_movable_chart_lines() -
     assert not dlg_pre._lbl_error.isHidden()
     dlg_pre.close()
 
-    # 2) Modal operación abierta en ganancia: botón Breakeven habilitado y coloca SL == entrada
+    # 2) Modal operación abierta en ganancia con candado lock_sl_widening=True:
+    #    ampliar SL deshabilita Guardar; mover a Breakeven sí está permitido
     dlg_open = TradeLevelsDialog(
         symbol="BTCUSDT",
         side=Side.BUY,
@@ -786,6 +793,10 @@ def test_trade_levels_dialog_rr_breakeven_validation_and_movable_chart_lines() -
         current_price=102.0,
         prefs=prefs,
     )
+    dlg_open._spin_sl_price.setValue(96.0)
+    assert not dlg_open._btn_save.isEnabled()
+    assert "Candado disciplinario" in dlg_open._lbl_error.text()
+
     assert dlg_open._btn_breakeven.isEnabled()
     dlg_open._btn_breakeven.click()
     sl_be, _tp, _ri, _ro, _am, _ac = dlg_open.result_levels()
@@ -794,14 +805,19 @@ def test_trade_levels_dialog_rr_breakeven_validation_and_movable_chart_lines() -
     assert "protegido" in dlg_open._lbl_audit_hint.text().lower()
     dlg_open.close()
 
-    # 3) Líneas movibles en PyQtGraph solo cuando hay posición abierta + banner de toque SL/TP
+    # 3) Líneas MI SL / MI TP estrictamente estáticas (movable=False) para 0% costo en FPS
     vm = MarketViewModel("BTCUSDT", "1m")
-    dash = DashboardWindow(vm, ["BTCUSDT"], ["1m", "5m"])
+    dash = DashboardWindow(vm, ["BTCUSDT"], ["1m", "5m"], preferences=prefs)
     dash._chart.set_price_levels(100.0, 98.0, 104.0, is_position=False)
     assert not dash._chart._sl_line.movable
+    assert not dash._chart._tp_line.movable
     dash._chart.set_price_levels(100.0, 98.0, 104.0, is_position=True)
-    assert dash._chart._sl_line.movable
-    assert dash._chart._tp_line.movable
+    assert not dash._chart._sl_line.movable
+    assert not dash._chart._tp_line.movable
+
+    # Casilla de candado sincronizada en Configuración
+    assert dash._settings_widget._chk_lock_sl_widening.isChecked()
+    assert dash._settings_widget.current_preferences().lock_sl_widening is True
 
     # Botón Ajustar SL/TP emite señal
     opened: list[bool] = []

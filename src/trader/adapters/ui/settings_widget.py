@@ -250,6 +250,12 @@ class SettingsWidget(QWidget):
         )
         self._chk_auto_close.toggled.connect(self._emit_live)
         sec_ov_lay.addWidget(self._chk_auto_close)
+
+        self._chk_lock_sl_widening = QCheckBox(
+            "Bloquear ampliación de SL en operaciones abiertas (candado disciplinario: solo permite proteger o mover a Breakeven)"
+        )
+        self._chk_lock_sl_widening.toggled.connect(self._emit_live)
+        sec_ov_lay.addWidget(self._chk_lock_sl_widening)
         lay.addWidget(sec_ov)
 
         # Sección 4: Estado de Conexión y Rutas (solo lectura)
@@ -327,6 +333,7 @@ class SettingsWidget(QWidget):
             self._chk_show_overlay.setChecked(clean.show_overlay_on_start)
             self._chk_sound.setChecked(clean.sound_enabled)
             self._chk_auto_close.setChecked(clean.auto_close_manual_sl_tp)
+            self._chk_lock_sl_widening.setChecked(clean.lock_sl_widening)
             self._update_preset_checks(clean.font_size)
         finally:
             self._building = prev_building
@@ -347,6 +354,7 @@ class SettingsWidget(QWidget):
             ghost_opacity=self._slider_ghost_opacity.value() / 100.0,
             sound_enabled=self._chk_sound.isChecked(),
             auto_close_manual_sl_tp=self._chk_auto_close.isChecked(),
+            lock_sl_widening=self._chk_lock_sl_widening.isChecked(),
         ).normalized()
 
     def _update_preset_checks(self, px: int) -> None:

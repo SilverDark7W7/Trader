@@ -187,18 +187,20 @@ def audit_sl_adjustment(
     original_sl: float,
     new_sl: float,
     *,
+    current_sl: float | None = None,
     tol_ratio: float = 1e-6,
 ) -> SlAdjustmentAudit:
     """Evalúa si mover el SL amplió la pérdida potencial o protegió la operación."""
     tol = max(abs(entry_price) * tol_ratio, 1e-9)
-    if abs(new_sl - original_sl) <= tol:
+    ref_sl = original_sl if current_sl is None else current_sl
+    if abs(new_sl - ref_sl) <= tol and abs(new_sl - original_sl) <= tol:
         return SlAdjustmentAudit(SlAdjustmentKind.UNCHANGED, "")
 
     if side is Side.BUY:
-        widened = new_sl < original_sl - tol
+        widened = (new_sl < original_sl - tol) or (new_sl < ref_sl - tol)
         is_be = abs(new_sl - entry_price) <= tol or new_sl > entry_price
     else:
-        widened = new_sl > original_sl + tol
+        widened = (new_sl > original_sl + tol) or (new_sl > ref_sl + tol)
         is_be = abs(new_sl - entry_price) <= tol or new_sl < entry_price
 
     if widened:
@@ -218,6 +220,34 @@ def audit_sl_adjustment(
         note="Gestión: SL protegido (riesgo reducido).",
         suggest_error_tag=None,
     )
+
+
+def validate_sl_lock(
+    side: Side,
+    entry_price: float,
+    original_sl: float,
+    new_sl: float,
+    *,
+    current_sl: float | None = None,
+    lock_sl_widening: bool = False,
+) -> LevelsValidation:
+    """Si `lock_sl_widening` está activo, rechaza cualquier ampliación de SL."""
+    if not lock_sl_widening:
+        return LevelsValidation(True)
+    audit = audit_sl_adjustment(
+        side,
+        entry_price,
+        original_sl,
+        new_sl,
+        current_sl=current_sl,
+    )
+    if audit.kind is SlAdjustmentKind.WIDENED:
+        return LevelsValidation(
+            False,
+            "Candado disciplinario activo: no puedes ampliar el Stop Loss en contra "
+            "(solo se permite protegerlo o moverlo a Breakeven).",
+        )
+    return LevelsValidation(True)
 
 
 def check_sl_tp_hit(

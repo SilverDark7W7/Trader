@@ -147,7 +147,6 @@ class DashboardWindow(QMainWindow):
     request_close_active_trade = Signal(str)
     request_open_position_monitor = Signal()
     request_open_levels_dialog = Signal(bool)
-    request_drag_levels = Signal(float, float)
     request_change_group = Signal(str)
     request_preferences_changed = Signal(object)
     request_save_preferences = Signal(object)
@@ -614,7 +613,6 @@ class DashboardWindow(QMainWindow):
         self._regime_banner.hide()
 
         self._chart = LiveChartWidget()
-        self._chart.levels_dragged.connect(self.request_drag_levels.emit)
         c_lay.addWidget(self._chart, 1)
         # Banners debajo del gráfico con ancho mínimo 0 para nunca bloquear pantalla completa
         c_lay.addWidget(self._regime_banner)
@@ -676,7 +674,7 @@ class DashboardWindow(QMainWindow):
 
         self._btn_pos_edit_levels = QPushButton("Editar SL/TP")
         self._btn_pos_edit_levels.setIcon(app_icon("shield", ACCENT_CYAN))
-        self._btn_pos_edit_levels.setToolTip("Abre el editor en vivo de SL, TP, R:R y Breakeven (también puedes arrastrar las líneas en el gráfico).")
+        self._btn_pos_edit_levels.setToolTip("Abre el editor en vivo de SL, TP, R:R y Breakeven.")
         self._btn_pos_edit_levels.clicked.connect(lambda: self.request_open_levels_dialog.emit(True))
 
         self._btn_pos_popout = QPushButton("Ventana")

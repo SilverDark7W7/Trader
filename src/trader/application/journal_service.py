@@ -12,6 +12,7 @@ from trader.domain.events import AntiTiltAlert, TradeClosed, TradeLevelsUpdated,
 from trader.domain.journal.levels import (
     SlAdjustmentKind,
     audit_sl_adjustment,
+    validate_sl_lock,
     validate_sl_tp,
 )
 from trader.domain.journal.metrics import (
@@ -117,8 +118,9 @@ class JournalService:
         *,
         stop_loss: float,
         take_profit: float,
+        lock_sl_widening: bool = False,
     ) -> tuple[TradeRecord, str]:
-        """Actualiza SL y TP de una operación abierta con validación y auditoría de disciplina."""
+        """Actualiza SL y TP de una operación abierta con validación, candado y auditoría."""
         existing = self._repo.get_trade(trade_id)
         if existing is None:
             raise KeyError(f"Operación no encontrada: {trade_id}")
@@ -136,11 +138,23 @@ class JournalService:
         original_sl = float(ind.get("original_sl", existing.stop_loss))
         ind.setdefault("original_sl", original_sl)
 
+        lock_val = validate_sl_lock(
+            existing.side,
+            existing.entry_price,
+            original_sl,
+            stop_loss,
+            current_sl=existing.stop_loss,
+            lock_sl_widening=lock_sl_widening,
+        )
+        if not lock_val.valid:
+            raise ValueError(lock_val.reason)
+
         audit = audit_sl_adjustment(
             existing.side,
             existing.entry_price,
             original_sl,
             stop_loss,
+            current_sl=existing.stop_loss,
         )
         tags = list(existing.error_tags)
         notes = existing.notes.strip()

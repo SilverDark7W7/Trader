@@ -130,11 +130,12 @@ def test_audit_sl_adjustment_and_journal_persistence(tmp_path: Path) -> None:
             origin="manual",
         )
 
-        # Mover SL a Breakeven: sin penalización de etiqueta
+        # Mover SL a Breakeven: permitido incluso con candado disciplinario activo
         updated_be, note_be = svc.update_trade_levels(
             trade.trade_id,
             stop_loss=50_000.0,
             take_profit=51_200.0,
+            lock_sl_widening=True,
         )
         assert updated_be.stop_loss == 50_000.0
         assert updated_be.take_profit == 51_200.0
@@ -142,11 +143,21 @@ def test_audit_sl_adjustment_and_journal_persistence(tmp_path: Path) -> None:
         assert "Gestión: SL protegido" in updated_be.notes
         assert note_be
 
-        # Ampliar SL por debajo del original (49,500 -> 49,000): añade 'Moví el SL'
+        # Con candado disciplinario activo, ampliar SL es rechazado con ValueError
+        with pytest.raises(ValueError, match="Candado disciplinario"):
+            svc.update_trade_levels(
+                trade.trade_id,
+                stop_loss=49_000.0,
+                take_profit=51_200.0,
+                lock_sl_widening=True,
+            )
+
+        # Sin candado disciplinario, ampliar SL (49,500 -> 49,000) añade 'Moví el SL'
         updated_wide, _ = svc.update_trade_levels(
             trade.trade_id,
             stop_loss=49_000.0,
             take_profit=51_200.0,
+            lock_sl_widening=False,
         )
         assert "Moví el SL" in updated_wide.error_tags
         assert any(isinstance(e, TradeLevelsUpdated) for e in events)
