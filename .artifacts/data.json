@@ -2,13 +2,13 @@
   "id": "trader_fase2_sl_tp_checklist_v2",
   "mode": "checklist",
   "title": "Checklist Interactivo de Pruebas — Fase 2 + Modal SL/TP y Cierre Automático",
-  "subtitle": "Verifica el Refactor de Concurrencia, los 5 playbooks, MTF 4h, Monitor de Operaciones, Modal SL/TP exclusivo (0% costo FPS), candado disciplinario y cierre automático en tiempo real.",
-  "updated_at": "2026-12-29 14:15",
+  "subtitle": "Verifica el selector estilo broker (1m a 12h sin días), Modal SL/TP exclusivo (0% costo FPS) con asesor contextual, candado disciplinario, cierre automático, concurrencia y los 5 playbooks.",
+  "updated_at": "2026-12-29 16:38",
   "launch_cmd": "uv run trader ui",
   "badges": [
     { "text": "Fase 2 + Asesor SL/TP (0% FPS)", "tone": "cyan" },
-    { "text": "112 Tests · AST Blindado", "tone": "green" },
-    { "text": "Candado SL + Cautelas + Auto-Cierre", "tone": "amber" }
+    { "text": "113 Tests · AST Blindado", "tone": "green" },
+    { "text": "Velas 1m–12h · Candado · Auto-Cierre", "tone": "amber" }
   ],
   "map_zones": [
     { "label": "SL/TP, Candado & Auto-Cierre", "desc": "Modal, Breakeven y 0% costo FPS", "target": "sec-sl-tp", "tone": "green" },
@@ -21,9 +21,15 @@
   "sections": [
     {
       "id": "sec-sl-tp",
-      "title": "Nuevo — Modal SL/TP Exclusivo (0% Costo FPS), Candado Disciplinario y Cierre Automático",
+      "title": "Nuevo — Selector de Velas (1m–12h), Modal SL/TP, Candado Disciplinario y Cierre Automático",
       "kind": "checklist",
       "items": [
+        {
+          "id": "tf-broker-selector",
+          "title": "Selector desplegable estilo broker (1m a 12h, sin días) + accesos rápidos",
+          "desc": "En 'En Vivo' abre el desplegable 'Velas' (separado en Minutos 1m–45m y Horas 1h–12h), prueba 2h, 4h, 6h y 12h en Cripto y Forex, y prueba los 5 botones rápidos (1m, 5m, 15m, 1h, 4h).",
+          "expected": "Carga velas horarias hasta 12h sin mostrar días, sincroniza selector y botones rápidos, y muestra la cuenta regresiva en formato HH:MM:SS para velas de 2h–12h."
+        },
         {
           "id": "sltp-pre-modal",
           "title": "Ajustar SL/TP y R:R antes de operar (panel derecho)",
@@ -189,9 +195,9 @@
         },
         {
           "id": "bt-gate",
-          "title": "Puerta de calidad completa (102 tests, AST, bench y profile)",
+          "title": "Puerta de calidad completa (113 tests, AST, bench y profile)",
           "desc": "Opcional: re-confirmar todas las pruebas automatizadas y latencias.",
-          "expected": "102 passed (0 warnings), bench ~7.3 µs, profile ~69.2 µs/tick local y SQLite ~7.7 µs.",
+          "expected": "113 passed (0 warnings), bench ~7.5 µs, profile ~67.6 µs/tick local y SQLite ~9.5 µs.",
           "cmd": "uv run pytest -v && uv run trader bench --candles 20000 && uv run trader profile --iterations 5000"
         }
       ]
