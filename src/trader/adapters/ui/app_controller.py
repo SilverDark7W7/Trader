@@ -129,7 +129,8 @@ def run_desktop_ui(
         market=market,
     )
     paper_trader.enabled = enable_paper
-    bus.subscribe(object, paper_trader.handle)
+    # Ejecutar PaperTrader en el hilo principal Qt (evita contención/cruce de hilo SQLite)
+    bridge.event_received.connect(paper_trader.handle, Qt.ConnectionType.QueuedConnection)
 
     overlay = OverlayWindow(vm)
     overlay.apply_preferences(ui_prefs)
@@ -303,6 +304,13 @@ def run_desktop_ui(
         sound.enabled = prev
         vm.status_message.emit("Sonido de prueba reproducido.")
 
+    def close_active_trade(trade_id: str) -> None:
+        closed = journal_widget.close_trade_with_confirmation(trade_id, confirm=True)
+        if closed is not None:
+            vm.status_message.emit(
+                f"Operación {closed.symbol} cerrada ({closed.r_multiple or 0.0:+.2f}R)."
+            )
+
     dashboard.request_toggle_overlay.connect(toggle_overlay)
     dashboard.request_toggle_ghost.connect(vm.set_ghost_mode)
     dashboard.request_select_region.connect(open_region_selector)
@@ -312,6 +320,7 @@ def run_desktop_ui(
     dashboard.request_switch_market.connect(switch_market)
     dashboard.request_toggle_paper.connect(toggle_paper)
     dashboard.request_quick_trade.connect(handle_hotkey_action)
+    dashboard.request_close_active_trade.connect(close_active_trade)
     dashboard.request_preferences_changed.connect(apply_live_preferences)
     dashboard.request_save_preferences.connect(persist_preferences)
     dashboard.request_test_sound.connect(test_sound)

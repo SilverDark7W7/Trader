@@ -89,3 +89,40 @@ def test_sqlite_journal_persists_trades_tags_screenshots_and_reviews(tmp_path: P
 
         saved_review = reopened.get_daily_review(day2)
         assert saved_review == review
+
+
+def test_sqlite_storage_allows_safe_cross_thread_writes(tmp_path: Path) -> None:
+    import threading
+    from datetime import UTC, datetime
+
+    from trader.adapters.storage.sqlite import SqliteStorageRepository
+    from trader.domain.models import MarketType, Side, TradeRecord
+
+    db_path = tmp_path / "cross_thread.db"
+    errors: list[Exception] = []
+
+    with SqliteStorageRepository(db_path) as repo:
+        def worker() -> None:
+            try:
+                repo.save_trade(
+                    TradeRecord(
+                        trade_id="thr_001",
+                        market=MarketType.FOREX,
+                        symbol="EURUSD",
+                        timeframe="1m",
+                        side=Side.SELL,
+                        origin="paper",
+                        opened_at=datetime.now(UTC),
+                        entry_price=1.0666,
+                        stop_loss=1.0672,
+                        take_profit=1.0654,
+                    )
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=3.0)
+        assert not errors, f"Error de hilo en SQLite: {errors}"
+        assert repo.get_trade("thr_001") is not None

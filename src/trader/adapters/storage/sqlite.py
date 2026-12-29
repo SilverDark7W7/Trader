@@ -81,19 +81,20 @@ class SqliteStorageRepository(SqliteCandleCache):
         cleaned = [(t.strip(),) for t in tags if t.strip()]
         if not cleaned:
             return
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.executemany(
                 "INSERT OR IGNORE INTO error_tags (name) VALUES (?)",
                 cleaned,
             )
 
     def list_error_tags(self) -> list[str]:
-        rows = self._conn.execute("SELECT name FROM error_tags ORDER BY name ASC").fetchall()
+        with self._lock:
+            rows = self._conn.execute("SELECT name FROM error_tags ORDER BY name ASC").fetchall()
         return [str(r[0]) for r in rows]
 
     def save_trade(self, trade: TradeRecord) -> None:
         indicators_json = orjson.dumps(trade.indicators_snapshot).decode("utf-8")
-        with self._conn:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO trades (

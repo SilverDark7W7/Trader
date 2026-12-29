@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -102,6 +102,16 @@ class SettingsWidget(QWidget):
         hdr_lay.addWidget(self._btn_reset)
         hdr_lay.addWidget(self._btn_save)
         lay.addWidget(hdr_card)
+
+        # Banner visible arriba para confirmar al instante cada acción de Guardar/Restablecer
+        self._lbl_feedback = QLabel("")
+        self._lbl_feedback.setWordWrap(True)
+        self._lbl_feedback.setStyleSheet(
+            f"background-color: rgba(16, 185, 129, 0.16); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; border-radius: 8px; padding: 8px 12px; font-weight: 700;"
+        )
+        self._lbl_feedback.hide()
+        lay.addWidget(self._lbl_feedback)
 
         # Sección 1: Apariencia y Legibilidad
         sec_ui, sec_ui_lay = self._make_section("Apariencia y Tamaño de Fuente", "font", ACCENT_CYAN)
@@ -244,10 +254,6 @@ class SettingsWidget(QWidget):
         )
         sec_diag_lay.addWidget(self._lbl_diag)
         lay.addWidget(sec_diag)
-
-        self._lbl_feedback = QLabel("")
-        self._lbl_feedback.setStyleSheet(f"color: {COLOR_GREEN}; font-weight: 700;")
-        lay.addWidget(self._lbl_feedback)
         lay.addStretch(1)
 
         scroll.setWidget(content)
@@ -342,22 +348,47 @@ class SettingsWidget(QWidget):
         self._lbl_ghost_pct.setText(f"{self._slider_ghost_opacity.value()}%")
         self._emit_live()
 
+    def _show_feedback(self, message: str, *, color: str = COLOR_GREEN) -> None:
+        self._lbl_feedback.setText(message)
+        self._lbl_feedback.setStyleSheet(
+            f"background-color: rgba(15, 23, 42, 230); color: {color}; "
+            f"border: 1px solid {color}; border-radius: 8px; padding: 8px 12px; font-weight: 700;"
+        )
+        self._lbl_feedback.show()
+
+    def _flash_button(self, button: QPushButton, temp_text: str, normal_text: str) -> None:
+        button.setText(temp_text)
+        QTimer.singleShot(1800, lambda: button.setText(normal_text))
+
     def _emit_live(self, *_args: object) -> None:
         if self._building:
             return
         prefs = self.current_preferences()
         self._update_preset_checks(prefs.font_size)
-        self._lbl_feedback.setText("Vista previa aplicada (pulsa Guardar para recordarla al reiniciar).")
+        self._btn_save.setText(" Guardar *")
+        self._show_feedback(
+            "Cambios aplicados en vista previa — pulsa 'Guardar' arriba para conservarlos al reiniciar.",
+            color=COLOR_AMBER,
+        )
         self.preferences_changed.emit(prefs)
 
     def _on_save_clicked(self) -> None:
         prefs = self.current_preferences()
         self.save_requested.emit(prefs)
-        self._lbl_feedback.setText("Preferencias guardadas correctamente.")
+        self._flash_button(self._btn_save, " ✓ ¡Guardado!", " Guardar")
+        self._show_feedback(
+            "✓ Preferencias guardadas correctamente en data/ui_preferences.json.",
+            color=COLOR_GREEN,
+        )
 
     def _on_reset(self) -> None:
         defaults = UiPreferences()
         self.load_preferences(defaults)
         self.preferences_changed.emit(defaults)
         self.save_requested.emit(defaults)
-        self._lbl_feedback.setText("Valores por defecto restablecidos y guardados.")
+        self._flash_button(self._btn_reset, " ✓ Restablecido", " Restablecer")
+        self._btn_save.setText(" Guardar")
+        self._show_feedback(
+            "✓ Valores por defecto restablecidos y guardados.",
+            color=COLOR_AMBER,
+        )

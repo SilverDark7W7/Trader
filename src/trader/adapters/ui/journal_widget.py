@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QSpinBox,
@@ -344,7 +345,12 @@ class JournalWidget(QWidget):
         sl = price * (0.995 if side is Side.BUY else 1.005)
         tp = price * (1.01 if side is Side.BUY else 0.99)
         indicators = dict(sig.indicators) if sig is not None else {}
-        if sig is not None and "stop_suggest" in sig.indicators and "target_suggest" in sig.indicators:
+        if (
+            sig is not None
+            and sig.side is side
+            and "stop_suggest" in sig.indicators
+            and "target_suggest" in sig.indicators
+        ):
             sl = sig.indicators["stop_suggest"]
             tp = sig.indicators["target_suggest"]
         trade = self._service.open_trade(
@@ -390,19 +396,78 @@ class JournalWidget(QWidget):
         self._selected_trade_id = trade.trade_id
         self.refresh()
 
+    def close_trade_with_confirmation(
+        self,
+        trade_id: str,
+        *,
+        exit_price: float | None = None,
+        confirm: bool = True,
+    ) -> TradeRecord | None:
+        """Cierra una operación mostrando un modal claro de confirmación y consecuencias."""
+        trade = next((t for t in self._trades if t.trade_id == trade_id), None)
+        if trade is None:
+            self.refresh()
+            trade = next((t for t in self._trades if t.trade_id == trade_id), None)
+        if trade is None:
+            return None
+
+        resolved_exit = (
+            exit_price
+            if exit_price is not None and exit_price > 0.0
+            else self._vm.watchlist_prices.get(trade.symbol, trade.entry_price)
+        )
+        if resolved_exit <= 0.0:
+            resolved_exit = trade.entry_price
+
+        if confirm:
+            from trader.domain.journal.metrics import calculate_trade_outcome
+
+            est_pnl, est_r = calculate_trade_outcome(
+                side=trade.side,
+                entry_price=trade.entry_price,
+                stop_loss=trade.stop_loss,
+                exit_price=resolved_exit,
+                risk_amount=100.0,
+            )
+            side_txt = "COMPRA" if trade.side is Side.BUY else "VENTA"
+            verdict_txt = "GANANCIA" if est_pnl >= 0 else "PÉRDIDA"
+            msg = QMessageBox(self)
+            msg.setWindowTitle("Confirmar cierre de operación")
+            msg.setIcon(QMessageBox.Icon.Question)
+            msg.setText(f"¿Deseas cerrar tu operación de {side_txt} en {trade.symbol}?")
+            msg.setInformativeText(
+                f"Entrada: {trade.entry_price:,.5f}  →  Cierre: {resolved_exit:,.5f}\n"
+                f"Resultado estimado ({verdict_txt}): {est_pnl:+.2f} ({est_r:+.2f}R)\n\n"
+                "Qué pasará al confirmar:\n"
+                "• Se guardará el resultado definitivo en tu Diario.\n"
+                "• Se tomará la captura 'Después' (si tienes región configurada).\n"
+                "• Se quitarán tus líneas de posición abierta (MI ENTRADA / MI SL / MI TP) del gráfico.\n"
+                "  (Nota: si el motor tiene una señal en vivo activa, seguirás viendo las líneas punteadas de sugerencia)."
+            )
+            btn_yes = msg.addButton("Sí, cerrar operación", QMessageBox.ButtonRole.AcceptRole)
+            msg.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+            msg.exec()
+            if msg.clickedButton() is not btn_yes:
+                return None
+
+        after_path = self._capture_cb("despues") if self._capture_cb is not None else None
+        closed = self._service.close_trade(
+            trade_id,
+            exit_price=resolved_exit,
+            after_screenshot=after_path,
+        )
+        self.refresh()
+        return closed
+
     def _on_close_selected_trade(self) -> None:
         if self._selected_trade_id is None:
             return
         exit_p = self._spin_exit.value()
-        if exit_p <= 0.0:
-            exit_p = self._vm.watchlist_prices.get(self._vm.active_symbol, 0.0)
-        after_path = self._capture_cb("despues") if self._capture_cb is not None else None
-        self._service.close_trade(
+        self.close_trade_with_confirmation(
             self._selected_trade_id,
-            exit_price=exit_p,
-            after_screenshot=after_path,
+            exit_price=exit_p if exit_p > 0.0 else None,
+            confirm=True,
         )
-        self.refresh()
 
     def _set_star_score(self, score: int) -> None:
         self._selected_score = max(1, min(5, score))

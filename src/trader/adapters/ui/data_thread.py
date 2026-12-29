@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -66,6 +67,7 @@ class DataWorkerThread:
         try:
             run_async(self._async_main())
         except Exception as exc:
+            logging.getLogger("trader").exception("Error en hilo de datos (%s): %s", self._symbol, exc)
             self._bus.publish(FeedStatusChanged(status=FeedStatus.DISCONNECTED, detail=str(exc)))
 
     async def _async_main(self) -> None:

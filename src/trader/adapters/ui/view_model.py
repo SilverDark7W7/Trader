@@ -134,17 +134,41 @@ class MarketViewModel(QObject):
         self.candles_changed.emit()
         self.state_changed.emit()
 
-    def active_price_levels(self) -> tuple[float | None, float | None, float | None]:
-        """Devuelve (entry, stop_loss, take_profit) de posición abierta o señal activa."""
+    def active_levels_info(self) -> tuple[float | None, float | None, float | None, bool]:
+        """Devuelve (entry, sl, tp, is_open_position) priorizando posición abierta."""
         pos = self._open_positions.get(self.active_symbol)
         if pos is not None:
-            return pos.entry_price, pos.stop_loss, pos.take_profit
+            return pos.entry_price, pos.stop_loss, pos.take_profit, True
         sig = self.signal
         if sig is not None and sig.stage in {SignalStage.PREPARING, SignalStage.CONFIRMED}:
             sl = sig.indicators.get("stop_suggest")
             tp = sig.indicators.get("target_suggest")
-            return sig.price, sl, tp
-        return None, None, None
+            return sig.price, sl, tp, False
+        return None, None, None, False
+
+    def active_price_levels(self) -> tuple[float | None, float | None, float | None]:
+        """Devuelve (entry, stop_loss, take_profit) de posición abierta o señal activa."""
+        entry, sl, tp, _is_pos = self.active_levels_info()
+        return entry, sl, tp
+
+    def floating_position_metrics(self) -> tuple[float, float, int] | None:
+        """Calcula (pct_change, r_multiple, progress_0_100) en vivo para la posición abierta."""
+        pos = self._open_positions.get(self.active_symbol)
+        if pos is None or pos.entry_price <= 0:
+            return None
+        current = self.watchlist_prices.get(self.active_symbol, pos.entry_price)
+        direction = 1.0 if pos.side is Side.BUY else -1.0
+        diff = (current - pos.entry_price) * direction
+        pct = (diff / pos.entry_price) * 100.0
+        risk = abs(pos.entry_price - pos.stop_loss)
+        r_mult = (diff / risk) if risk > 0 else 0.0
+        total_span = abs(pos.take_profit - pos.stop_loss)
+        if total_span > 0:
+            raw_prog = ((current - pos.stop_loss) / (pos.take_profit - pos.stop_loss)) * 100.0
+            progress = max(0, min(100, int(round(raw_prog))))
+        else:
+            progress = 50
+        return pct, r_mult, progress
 
     def set_ghost_mode(self, enabled: bool) -> None:
         if self.ghost_mode != enabled:

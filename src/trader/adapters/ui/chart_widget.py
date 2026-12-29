@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
+import math
 
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -38,6 +39,34 @@ class CandleTimeAxis(pg.AxisItem):
 
     def set_timestamps(self, timestamps_ms: Sequence[int]) -> None:
         self._timestamps_ms = list(timestamps_ms)
+
+    def tickValues(
+        self,
+        minVal: float,
+        maxVal: float,
+        size: float,
+    ) -> list[tuple[float, list[float]]]:
+        """Espacia las etiquetas horarias según ancho en píxeles para que nunca se encimen."""
+        n = len(self._timestamps_ms)
+        if n == 0 or size <= 0:
+            return []
+        lo = max(0, int(math.ceil(minVal)))
+        hi = min(n - 1, int(math.floor(maxVal)))
+        if hi < lo:
+            return []
+        span = max(1, hi - lo)
+        max_labels = max(2, int(size / 88.0))
+        step = max(1, int(math.ceil(span / max_labels)))
+        # Redondear paso a múltiplos legibles (1, 2, 5, 10, 15, 30, 60...)
+        for nice in (1, 2, 3, 5, 10, 15, 20, 30, 60, 120):
+            if step <= nice:
+                step = nice
+                break
+        first = ((lo + step - 1) // step) * step
+        ticks = [float(i) for i in range(first, hi + 1, step)]
+        if not ticks:
+            ticks = [float(lo)]
+        return [(float(step), ticks)]
 
     def tickStrings(self, values: list[float], scale: float, spacing: float) -> list[str]:
         _ = scale, spacing
@@ -85,13 +114,21 @@ class CandlestickItem(pg.GraphicsObject):
 
         for idx, c in enumerate(self._candles):
             bullish = c.close >= c.open
-            painter.setPen(pen_up if bullish else pen_down)
-            painter.setBrush(brush_up if bullish else brush_down)
-            painter.drawLine(QPointF(idx, c.low), QPointF(idx, c.high))
+            pen = pen_up if bullish else pen_down
+            brush = brush_up if bullish else brush_down
+            # Evitar drawLine de longitud cero (bug de QPicture en Qt6 con escala Y alta en Forex)
+            if c.high > c.low:
+                painter.setPen(pen)
+                painter.drawLine(QPointF(idx, c.low), QPointF(idx, c.high))
             top = max(c.open, c.close)
             bottom = min(c.open, c.close)
-            height = max(top - bottom, (c.high - c.low) * 0.04 or 0.00001)
-            painter.drawRect(QRectF(idx - half_w, bottom, half_w * 2.0, height))
+            body_h = top - bottom
+            if body_h > 0.0:
+                painter.fillRect(QRectF(idx - half_w, bottom, half_w * 2.0, body_h), brush)
+            else:
+                # Vela doji/plana: trazo horizontal limpio sin explotar verticalmente
+                painter.setPen(pen)
+                painter.drawLine(QPointF(idx - half_w, bottom), QPointF(idx + half_w, bottom))
         painter.end()
 
     def paint(self, painter: QPainter, *args: object) -> None:
@@ -112,6 +149,7 @@ class LiveChartWidget(QWidget):
         self._last_series_key: tuple[str, str] | None = None
         self._candles: list[Candle] = []
         self._levels: tuple[float | None, float | None, float | None] = (None, None, None)
+        self._levels_is_position: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -193,7 +231,7 @@ class LiveChartWidget(QWidget):
         self._plot.showGrid(x=show_grid, y=show_grid, alpha=0.16 if show_grid else 0.0)
         self._visible_bars = max(30, min(200, int(visible_bars)))
         self._show_levels = bool(show_levels)
-        self.set_price_levels(*self._levels)
+        self.set_price_levels(*self._levels, is_position=self._levels_is_position)
         if self._candles:
             self.fit_to_candles()
 
@@ -202,30 +240,43 @@ class LiveChartWidget(QWidget):
         entry: float | None,
         stop_loss: float | None,
         take_profit: float | None,
+        *,
+        is_position: bool = False,
     ) -> None:
         """Muestra u oculta las líneas visuales de Entrada, SL (rojo) y TP (verde)."""
         self._levels = (entry, stop_loss, take_profit)
+        self._levels_is_position = is_position
         if not self._show_levels:
             for line in (self._entry_line, self._sl_line, self._tp_line):
                 line.hide()
             return
+
+        prefix_entry = "MI ENTRADA" if is_position else "Señal"
+        prefix_sl = "MI SL" if is_position else "Sug. SL"
+        prefix_tp = "MI TP" if is_position else "Sug. TP"
+        style_sl_tp = Qt.PenStyle.SolidLine if is_position else Qt.PenStyle.DashLine
+        width_sl_tp = 1.8 if is_position else 1.2
+
+        self._sl_line.setPen(pg.mkPen(COLOR_RED, width=width_sl_tp, style=style_sl_tp))
+        self._tp_line.setPen(pg.mkPen(COLOR_GREEN, width=width_sl_tp, style=style_sl_tp))
+
         if entry is not None and entry > 0:
             self._entry_line.setValue(entry)
-            self._entry_line.label.setFormat(f"Entrada {format_price_label(entry)}")
+            self._entry_line.label.setFormat(f"{prefix_entry} {format_price_label(entry)}")
             self._entry_line.show()
         else:
             self._entry_line.hide()
 
         if stop_loss is not None and stop_loss > 0:
             self._sl_line.setValue(stop_loss)
-            self._sl_line.label.setFormat(f"SL {format_price_label(stop_loss)}")
+            self._sl_line.label.setFormat(f"{prefix_sl} {format_price_label(stop_loss)}")
             self._sl_line.show()
         else:
             self._sl_line.hide()
 
         if take_profit is not None and take_profit > 0:
             self._tp_line.setValue(take_profit)
-            self._tp_line.label.setFormat(f"TP {format_price_label(take_profit)}")
+            self._tp_line.label.setFormat(f"{prefix_tp} {format_price_label(take_profit)}")
             self._tp_line.show()
         else:
             self._tp_line.hide()

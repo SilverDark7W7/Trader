@@ -97,6 +97,49 @@ class StrategyOverviewWidget(QWidget):
         h_lay.addWidget(self._lbl_live_strip)
         lay.addWidget(hero)
 
+        # 1.5 Guía clara de qué significa cada indicación en pantalla
+        stages_title = QLabel("Qué significa cada aviso del panel derecho (Cuándo entrar y cuándo esperar)")
+        stages_title.setObjectName("Title")
+        lay.addWidget(stages_title)
+
+        stages_row = QHBoxLayout()
+        stages_row.setSpacing(10)
+        for st_title, st_color, st_body in (
+            (
+                "1. ESPERA (Gris)",
+                TEXT_MUTED,
+                "Menos de 3 condiciones alineadas. El mercado aún no da ventaja clara: solo observa y NO entres.",
+            ),
+            (
+                "2. CASI LISTO · COMPRA / VENTA (Ámbar)",
+                COLOR_AMBER,
+                "3/4 condiciones (o 4/4 con la vela todavía abierta). Prepárate y revisa SL/TP, pero ESPERA a que el reloj llegue a 00:00 para evitar mechas falsas.",
+            ),
+            (
+                "3. COMPRAR / VENDER AHORA (Verde / Rojo)",
+                COLOR_GREEN,
+                "La vela cerró oficialmente con 4/4 condiciones confirmadas (sin repaint). Aquí es la entrada según el plan, respetando siempre tu Stop Loss.",
+            ),
+        ):
+            st_card = QFrame()
+            st_card.setObjectName("Card")
+            st_card.setStyleSheet(
+                f"QFrame#Card {{ background-color: #192231; border: 1px solid #263244; "
+                f"border-top: 3px solid {st_color}; border-radius: 8px; }}"
+            )
+            st_lay = QVBoxLayout(st_card)
+            st_lay.setContentsMargins(12, 10, 12, 10)
+            st_lay.setSpacing(5)
+            lbl_h = QLabel(st_title)
+            lbl_h.setStyleSheet(f"color: {st_color}; font-weight: 800; background: transparent;")
+            lbl_b = QLabel(st_body)
+            lbl_b.setWordWrap(True)
+            lbl_b.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
+            st_lay.addWidget(lbl_h)
+            st_lay.addWidget(lbl_b)
+            stages_row.addWidget(st_card, 1)
+        lay.addLayout(stages_row)
+
         # 2. Cuadrícula de los 4 indicadores activos
         sec_title = QLabel("Indicadores que está usando el sistema (en tiempo real)")
         sec_title.setObjectName("Title")

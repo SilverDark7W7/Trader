@@ -497,3 +497,119 @@ def test_settings_widget_font_scaling_and_preferences_persistence(tmp_path: Path
 
     overlay.close()
     dash.close()
+
+
+def test_flat_forex_candle_does_not_explode_vertically_and_time_axis_never_overlaps() -> None:
+    from PySide6.QtGui import QImage, QPainter, QTransform
+
+    from trader.adapters.ui.chart_widget import CandleTimeAxis, CandlestickItem
+
+    _ensure_app()
+    # Regresión: vela plana Forex (open==high==low==close) no debe pintar franja verde gigante
+    candles = [
+        Candle(
+            market=MarketType.FOREX,
+            symbol="EURUSD",
+            timeframe="15m",
+            open_time_ms=1_700_000_000_000,
+            close_time_ms=1_700_000_899_999,
+            open=1.0666,
+            high=1.0670,
+            low=1.0665,
+            close=1.0669,
+            volume=10.0,
+            is_closed=True,
+        ),
+        Candle(
+            market=MarketType.FOREX,
+            symbol="EURUSD",
+            timeframe="15m",
+            open_time_ms=1_700_000_900_000,
+            close_time_ms=1_700_001_799_999,
+            open=1.06655,
+            high=1.06655,
+            low=1.06655,
+            close=1.06655,
+            volume=1.0,
+            is_closed=False,
+        ),
+    ]
+    item = CandlestickItem()
+    item.set_candles(candles)
+
+    img = QImage(400, 300, QImage.Format.Format_ARGB32)
+    img.fill(0xFF000000)
+    painter = QPainter(img)
+    t = QTransform()
+    t.scale(100.0, -150_000.0)
+    t.translate(1.0, -1.0680)
+    painter.setTransform(t)
+    item.paint(painter)
+    painter.end()
+
+    greens_flat = [y for y in range(300) if (img.pixel(200, y) & 0x00FF00) > 0x8000]
+    assert len(greens_flat) <= 10, f"La vela plana pintó {len(greens_flat)} píxeles verticales!"
+
+    # Regresión: eje horario espacia etiquetas en zoom 1m para que nunca se encimen
+    axis = CandleTimeAxis()
+    axis.set_timestamps([1_700_000_000_000 + i * 60_000 for i in range(20)])
+    tv = axis.tickValues(0.0, 12.0, 400.0)
+    assert tv and len(tv[0][1]) <= 6
+
+
+def test_live_position_banner_button_feedback_and_settings_banner() -> None:
+    from datetime import UTC, datetime
+
+    from trader.domain.events import TradeClosed, TradeRecorded
+    from trader.domain.models import TradeRecord
+
+    _ensure_app()
+    vm = MarketViewModel("EURUSD", "5m")
+    vm.watchlist_prices["EURUSD"] = 1.0670
+    dash = DashboardWindow(vm, ["EURUSD"], ["1m", "5m"])
+
+    # Botón Registrar Compra muestra confirmación inmediata
+    dash._btn_quick_buy.click()
+    assert "Compra registrada" in dash._btn_quick_buy.text()
+
+    # Al abrir posición aparece el banner en vivo con PnL flotante
+    trade = TradeRecord(
+        trade_id="pos-1",
+        market=MarketType.FOREX,
+        symbol="EURUSD",
+        timeframe="5m",
+        side=Side.BUY,
+        origin="manual",
+        opened_at=datetime.now(UTC),
+        entry_price=1.0660,
+        stop_loss=1.0650,
+        take_profit=1.0680,
+    )
+    vm.on_event(TradeRecorded(trade=trade))
+    assert not dash._position_banner.isHidden()
+    assert "GANANDO" in dash._lbl_pos_pnl.text()
+    assert "+1.00R" in dash._lbl_pos_pnl.text()
+
+    # Al cerrar desaparece el banner
+    closed = TradeRecord(
+        trade_id="pos-1",
+        market=MarketType.FOREX,
+        symbol="EURUSD",
+        timeframe="5m",
+        side=Side.BUY,
+        origin="manual",
+        opened_at=trade.opened_at,
+        entry_price=1.0660,
+        stop_loss=1.0650,
+        take_profit=1.0680,
+        closed_at=datetime.now(UTC),
+        exit_price=1.0670,
+    )
+    vm.on_event(TradeClosed(trade=closed))
+    assert dash._position_banner.isHidden()
+
+    # Configuración muestra banner visible arriba al guardar
+    dash._settings_widget._btn_save.click()
+    assert not dash._settings_widget._lbl_feedback.isHidden()
+    assert "Guardado" in dash._settings_widget._btn_save.text()
+    dash.close()

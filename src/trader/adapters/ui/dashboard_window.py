@@ -139,6 +139,7 @@ class DashboardWindow(QMainWindow):
     request_toggle_paper = Signal(bool)
     request_toggle_favorite = Signal(str, str)
     request_quick_trade = Signal(str)
+    request_close_active_trade = Signal(str)
     request_preferences_changed = Signal(object)
     request_save_preferences = Signal(object)
     request_test_sound = Signal()
@@ -526,6 +527,54 @@ class DashboardWindow(QMainWindow):
         tf_strip.addStretch(1)
         c_lay.addLayout(tf_strip)
 
+        # Banner de Posición Abierta en Vivo (aparece automáticamente al registrar compra/venta)
+        self._position_banner = QFrame()
+        self._position_banner.setObjectName("Card")
+        self._position_banner.setStyleSheet(
+            f"QFrame#Card {{ background-color: rgba(16, 185, 129, 0.12); "
+            f"border: 1px solid {COLOR_GREEN}; border-radius: 8px; }}"
+        )
+        pb_lay = QHBoxLayout(self._position_banner)
+        pb_lay.setContentsMargins(12, 8, 12, 8)
+        pb_lay.setSpacing(10)
+
+        self._lbl_pos_title = QLabel("OPERACIÓN ABIERTA")
+        self._lbl_pos_title.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-weight: 800; background: transparent;"
+        )
+        self._lbl_pos_pnl = QLabel("+0.00R (0.00%)")
+        self._lbl_pos_pnl.setStyleSheet(
+            f"color: {COLOR_GREEN}; font-weight: 900; background: transparent;"
+        )
+        self._pos_progress = QProgressBar()
+        self._pos_progress.setRange(0, 100)
+        self._pos_progress.setValue(50)
+        self._pos_progress.setFixedWidth(130)
+        self._pos_progress.setFixedHeight(10)
+        self._pos_progress.setTextVisible(False)
+        self._pos_progress.setToolTip("Progreso en vivo desde tu Stop Loss (0%) hasta tu Take Profit (100%).")
+
+        self._btn_pos_journal = QPushButton("Ver Diario")
+        self._btn_pos_journal.setIcon(app_icon("journal", TEXT_PRIMARY))
+        self._btn_pos_journal.clicked.connect(lambda: self._select_page(4))
+
+        self._btn_pos_close = QPushButton("Cerrar operación")
+        self._btn_pos_close.setIcon(app_icon("close", COLOR_RED))
+        self._btn_pos_close.setStyleSheet(
+            f"background-color: rgba(239, 68, 68, 0.20); color: {COLOR_RED}; "
+            f"border: 1px solid {COLOR_RED}; font-weight: 800;"
+        )
+        self._btn_pos_close.clicked.connect(self._on_close_active_position_clicked)
+
+        pb_lay.addWidget(self._lbl_pos_title)
+        pb_lay.addWidget(self._lbl_pos_pnl)
+        pb_lay.addWidget(self._pos_progress)
+        pb_lay.addStretch(1)
+        pb_lay.addWidget(self._btn_pos_journal)
+        pb_lay.addWidget(self._btn_pos_close)
+        self._position_banner.hide()
+        c_lay.addWidget(self._position_banner)
+
         self._chart = LiveChartWidget()
         c_lay.addWidget(self._chart, 1)
         layout.addWidget(chart_panel, 1)
@@ -637,7 +686,7 @@ class DashboardWindow(QMainWindow):
             f"border: 1px solid {COLOR_GREEN}; padding: 10px; font-size: 13px; font-weight: 800;"
         )
         self._btn_quick_buy.setToolTip("Registra una compra en tu Diario con captura automática Antes.")
-        self._btn_quick_buy.clicked.connect(lambda: self.request_quick_trade.emit("buy"))
+        self._btn_quick_buy.clicked.connect(lambda: self._on_quick_trade_clicked("buy"))
 
         self._btn_quick_sell = QPushButton(" Registrar Venta")
         self._btn_quick_sell.setIcon(app_icon("sell", COLOR_RED))
@@ -647,7 +696,7 @@ class DashboardWindow(QMainWindow):
             f"border: 1px solid {COLOR_RED}; padding: 10px; font-size: 13px; font-weight: 800;"
         )
         self._btn_quick_sell.setToolTip("Registra una venta en tu Diario con captura automática Antes.")
-        self._btn_quick_sell.clicked.connect(lambda: self.request_quick_trade.emit("sell"))
+        self._btn_quick_sell.clicked.connect(lambda: self._on_quick_trade_clicked("sell"))
 
         i_lay.addWidget(self._btn_quick_buy)
         i_lay.addWidget(self._btn_quick_sell)
@@ -797,6 +846,50 @@ class DashboardWindow(QMainWindow):
     def _on_fav_clicked(self) -> None:
         self.request_toggle_favorite.emit(self._active_market.value, self._vm.active_symbol)
 
+    def _on_quick_trade_clicked(self, action: str) -> None:
+        """Da confirmación visual inmediata en el botón y emite el registro de operación."""
+        if action == "buy":
+            self._btn_quick_buy.setText(" ✓ ¡Compra registrada!")
+            QTimer.singleShot(1800, lambda: self._btn_quick_buy.setText(" Registrar Compra"))
+        else:
+            self._btn_quick_sell.setText(" ✓ ¡Venta registrada!")
+            QTimer.singleShot(1800, lambda: self._btn_quick_sell.setText(" Registrar Venta"))
+        self.request_quick_trade.emit(action)
+
+    def _on_close_active_position_clicked(self) -> None:
+        pos = self._vm.active_position
+        if pos is not None:
+            self.request_close_active_trade.emit(pos.trade_id)
+
+    def _refresh_position_banner(self) -> None:
+        pos = self._vm.active_position
+        if pos is None:
+            self._position_banner.hide()
+            return
+        side_txt = "COMPRA" if pos.side is Side.BUY else "VENTA"
+        self._lbl_pos_title.setText(
+            f"OPERACIÓN ABIERTA: {side_txt} {pos.symbol} @ {format_price_label(pos.entry_price)}"
+        )
+        metrics = self._vm.floating_position_metrics()
+        if metrics is not None:
+            pct, r_mult, prog = metrics
+            winning = r_mult >= 0.0
+            color = COLOR_GREEN if winning else COLOR_RED
+            tag = "GANANDO" if winning else "PERDIENDO"
+            self._lbl_pos_pnl.setText(f"{tag} {r_mult:+.2f}R ({pct:+.2f}%)")
+            self._lbl_pos_pnl.setStyleSheet(
+                f"color: {color}; font-weight: 900; background: transparent;"
+            )
+            self._pos_progress.setValue(prog)
+            self._pos_progress.setStyleSheet(
+                f"QProgressBar::chunk {{ background-color: {color}; border-radius: 4px; }}"
+            )
+            bg_rgba = "rgba(16, 185, 129, 0.14)" if winning else "rgba(239, 68, 68, 0.14)"
+            self._position_banner.setStyleSheet(
+                f"QFrame#Card {{ background-color: {bg_rgba}; border: 1px solid {color}; border-radius: 8px; }}"
+            )
+        self._position_banner.show()
+
     # --- Eventos y refresco ---
 
     def _on_paper_toggled(self, checked: bool) -> None:
@@ -854,9 +947,10 @@ class DashboardWindow(QMainWindow):
             )
         ema_f, ema_s = self._vm.active_emas()
         markers = self._vm.active_markers()
-        entry, sl, tp = self._vm.active_price_levels()
-        self._chart.set_price_levels(entry, sl, tp)
+        entry, sl, tp, is_pos = self._vm.active_levels_info()
+        self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
         self._chart.update_chart(candles, ema_f, ema_s, markers)
+        self._refresh_position_banner()
 
     def refresh_state(self) -> None:
         self._lbl_chart_title.setText(f"{self._vm.active_symbol}")
@@ -903,9 +997,10 @@ class DashboardWindow(QMainWindow):
             f"border: 1px solid {lcolor}; border-radius: 8px; padding: 4px 10px; font-weight: 700;"
         )
 
-        # Actualizar líneas SL/TP en el gráfico
-        entry, sl, tp = self._vm.active_price_levels()
-        self._chart.set_price_levels(entry, sl, tp)
+        # Actualizar líneas SL/TP en el gráfico y banner de posición activa
+        entry, sl, tp, is_pos = self._vm.active_levels_info()
+        self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
+        self._refresh_position_banner()
 
         # Panel derecho cognitivo
         sig = self._vm.signal

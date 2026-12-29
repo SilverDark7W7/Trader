@@ -75,6 +75,12 @@ QPushButton:hover {{
     border-color: {ACCENT_CYAN};
     background-color: #1e293b;
 }}
+QPushButton:pressed {{
+    background-color: rgba(56, 189, 248, 0.30);
+    border-color: {ACCENT_CYAN};
+    padding-top: {pad_v + 1}px;
+    padding-bottom: {max(3, pad_v - 1)}px;
+}}
 QPushButton:checked {{
     background-color: rgba(56, 189, 248, 0.20);
     border-color: {ACCENT_CYAN};
