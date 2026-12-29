@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from trader.adapters.ui.icons import app_icon
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
     BORDER_SUBTLE,
@@ -33,6 +34,7 @@ from trader.adapters.ui.theme import (
     COLOR_NEUTRAL,
     COLOR_RED,
     TEXT_MUTED,
+    TEXT_PRIMARY,
 )
 from trader.adapters.ui.view_model import MarketViewModel
 from trader.application.journal_service import JournalService
@@ -174,15 +176,18 @@ class JournalWidget(QWidget):
             lay.addWidget(sp)
 
         btn_prefill = QPushButton("Usar precio actual")
+        btn_prefill.setIcon(app_icon("center", ACCENT_CYAN))
         btn_prefill.clicked.connect(self._prefill_from_market)
         lay.addWidget(btn_prefill)
 
         btn_open = QPushButton("1. Registrar (Antes)")
+        btn_open.setIcon(app_icon("capture", COLOR_GREEN))
         btn_open.clicked.connect(self._on_open_trade)
         lay.addWidget(btn_open)
 
         lay.addWidget(self._spin_exit)
         btn_close = QPushButton("2. Cerrar (Después)")
+        btn_close.setIcon(app_icon("confirm", COLOR_AMBER))
         btn_close.clicked.connect(self._on_close_selected_trade)
         lay.addWidget(btn_close)
 
@@ -259,6 +264,7 @@ class JournalWidget(QWidget):
         self._set_star_score(4)
         score_row.addStretch(1)
         btn_save_audit = QPushButton("Guardar auditoría")
+        btn_save_audit.setIcon(app_icon("save", ACCENT_CYAN))
         btn_save_audit.clicked.connect(self._on_save_audit)
         score_row.addWidget(btn_save_audit)
         lay.addLayout(score_row)
@@ -304,6 +310,7 @@ class JournalWidget(QWidget):
         lay.addWidget(self._txt_reflection)
 
         btn_save_day = QPushButton("Guardar evaluación del día")
+        btn_save_day.setIcon(app_icon("save", COLOR_GREEN))
         btn_save_day.clicked.connect(self._on_save_daily_review)
         lay.addWidget(btn_save_day)
         return panel

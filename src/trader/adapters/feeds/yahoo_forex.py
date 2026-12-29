@@ -19,17 +19,25 @@ from trader.adapters.feeds.binance import (
     StatusCallback,
     wall_clock_ms,
 )
+from trader.adapters.feeds.resampling import resample_candles
 from trader.adapters.feeds.twelvedata import compact_symbol
 from trader.domain.events import FeedStatusChanged
 from trader.domain.models import Candle, FeedStatus, MarketTick, MarketType
 
 YAHOO_INTERVALS: dict[str, tuple[str, str, int]] = {
     "1m": ("1m", "1d", 60_000),
+    "2m": ("2m", "5d", 120_000),
     "5m": ("5m", "5d", 300_000),
     "15m": ("15m", "5d", 900_000),
     "30m": ("30m", "1mo", 1_800_000),
     "1h": ("60m", "1mo", 3_600_000),
     "1d": ("1d", "1y", 86_400_000),
+}
+
+_YAHOO_RESAMPLED: dict[str, tuple[str, int, int]] = {
+    "3m": ("1m", 3, 180_000),
+    "10m": ("5m", 2, 600_000),
+    "45m": ("15m", 3, 2_700_000),
 }
 
 
@@ -153,6 +161,15 @@ class YahooForexFeed:
         timeframe: str,
         limit: int,
     ) -> list[Candle]:
+        if timeframe in _YAHOO_RESAMPLED:
+            base_tf, factor, target_ms = _YAHOO_RESAMPLED[timeframe]
+            base_candles = await self.fetch_historical(
+                symbol,
+                base_tf,
+                max(1, limit) * factor if limit > 0 else 0,
+            )
+            resampled = resample_candles(base_candles, timeframe, target_ms)
+            return resampled[-limit:] if limit > 0 else resampled
         if timeframe not in YAHOO_INTERVALS:
             raise ValueError(f"Timeframe Forex no soportado: {timeframe}")
         interval, range_str, interval_ms = YAHOO_INTERVALS[timeframe]

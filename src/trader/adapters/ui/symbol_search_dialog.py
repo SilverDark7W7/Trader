@@ -22,7 +22,8 @@ from trader.adapters.feeds.catalog import (
     search_assets,
 )
 from trader.adapters.ui.chart_widget import format_price_label
-from trader.adapters.ui.theme import ACCENT_CYAN, APP_QSS, TEXT_MUTED
+from trader.adapters.ui.icons import app_icon, app_pixmap
+from trader.adapters.ui.theme import ACCENT_CYAN, APP_QSS, COLOR_AMBER, TEXT_MUTED, TEXT_PRIMARY
 from trader.domain.models import MarketType
 
 
@@ -57,10 +58,14 @@ class SymbolSearchDialog(QDialog):
 
         # Cabecera
         hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(8)
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(app_pixmap("search", ACCENT_CYAN, 20))
         title = QLabel("Buscar activo (Cripto y Forex)")
         title.setObjectName("Title")
         self._lbl_count = QLabel("")
         self._lbl_count.setObjectName("Muted")
+        hdr_row.addWidget(icon_lbl)
         hdr_row.addWidget(title)
         hdr_row.addStretch(1)
         hdr_row.addWidget(self._lbl_count)
@@ -77,13 +82,17 @@ class SymbolSearchDialog(QDialog):
         self._search_input.returnPressed.connect(self._select_first_or_custom)
         layout.addWidget(self._search_input)
 
-        # Filtros rápidos
+        # Filtros rápidos con iconos vectoriales
         filter_row = QHBoxLayout()
         filter_row.setSpacing(6)
         self._btn_all = QPushButton("Todos")
+        self._btn_all.setIcon(app_icon("all", TEXT_PRIMARY))
         self._btn_crypto = QPushButton("Cripto")
+        self._btn_crypto.setIcon(app_icon("crypto", COLOR_AMBER))
         self._btn_forex = QPushButton("Forex")
-        self._btn_favs = QPushButton("★ Favoritos")
+        self._btn_forex.setIcon(app_icon("forex", ACCENT_CYAN))
+        self._btn_favs = QPushButton("Favoritos")
+        self._btn_favs.setIcon(app_icon("star_filled", COLOR_AMBER))
         for btn in (self._btn_all, self._btn_crypto, self._btn_forex, self._btn_favs):
             btn.setCheckable(True)
         self._btn_all.setChecked(True)
@@ -109,6 +118,7 @@ class SymbolSearchDialog(QDialog):
         hint = QLabel("Clic o Enter para abrir el gráfico · Esc para cerrar")
         hint.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
         btn_close = QPushButton("Cerrar")
+        btn_close.setIcon(app_icon("close", TEXT_MUTED))
         btn_close.clicked.connect(self.reject)
         foot_row.addWidget(hint)
         foot_row.addStretch(1)
@@ -185,11 +195,17 @@ class SymbolSearchDialog(QDialog):
 
         self._list_widget.clear()
         for asset in self._displayed_assets:
-            star = "★ " if self._is_favorite(asset.symbol) else "   "
+            is_fav = self._is_favorite(asset.symbol)
             mkt_tag = "CRIPTO" if asset.market is MarketType.CRYPTO else "FOREX"
             price = self._prices.get(asset.symbol)
             p_txt = f"  ·  {format_price_label(price)}" if price is not None else ""
-            item = QListWidgetItem(f"{star}{asset.symbol}{p_txt}   [{mkt_tag}]\n     {asset.display_name}")
+            item = QListWidgetItem(f"{asset.symbol}{p_txt}   [{mkt_tag}]\n{asset.display_name}")
+            if is_fav:
+                item.setIcon(app_icon("star_filled", COLOR_AMBER))
+            elif asset.market is MarketType.CRYPTO:
+                item.setIcon(app_icon("crypto", TEXT_MUTED))
+            else:
+                item.setIcon(app_icon("forex", ACCENT_CYAN))
             item.setData(Qt.ItemDataRole.UserRole, asset)
             self._list_widget.addItem(item)
 

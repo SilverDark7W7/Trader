@@ -24,6 +24,7 @@ from trader.adapters.feeds.binance import (
     _default_ws_connect,
     wall_clock_ms,
 )
+from trader.adapters.feeds.resampling import TIMEFRAME_INTERVAL_MS, resample_candles
 from trader.domain.events import FeedStatusChanged
 from trader.domain.models import Candle, FeedStatus, MarketTick, MarketType
 
@@ -32,9 +33,16 @@ TWELVE_INTERVALS: dict[str, tuple[str, int]] = {
     "5m": ("5min", 300_000),
     "15m": ("15min", 900_000),
     "30m": ("30min", 1_800_000),
+    "45m": ("45min", 2_700_000),
     "1h": ("1h", 3_600_000),
     "4h": ("4h", 14_400_000),
     "1d": ("1day", 86_400_000),
+}
+
+_TWELVE_RESAMPLED: dict[str, tuple[str, int, int]] = {
+    "2m": ("1m", 2, 120_000),
+    "3m": ("1m", 3, 180_000),
+    "10m": ("5m", 2, 600_000),
 }
 
 
@@ -240,6 +248,15 @@ class TwelveDataForexFeed:
         timeframe: str,
         limit: int,
     ) -> list[Candle]:
+        if timeframe in _TWELVE_RESAMPLED:
+            base_tf, factor, target_ms = _TWELVE_RESAMPLED[timeframe]
+            base_candles = await self.fetch_historical(
+                symbol,
+                base_tf,
+                min(max(1, limit) * factor, 5000),
+            )
+            resampled = resample_candles(base_candles, timeframe, target_ms)
+            return resampled[-limit:] if limit > 0 else resampled
         if timeframe not in TWELVE_INTERVALS:
             raise ValueError(f"Timeframe Forex no soportado por Twelve Data: {timeframe}")
         key = self._require_key()
@@ -287,13 +304,20 @@ class TwelveDataForexFeed:
         if not timeframes:
             raise ValueError("Debe indicarse al menos un timeframe.")
         for tf in timeframes:
-            if tf not in TWELVE_INTERVALS:
+            if tf not in TWELVE_INTERVALS and tf not in _TWELVE_RESAMPLED:
                 raise ValueError(f"Timeframe Forex no soportado: {tf}")
 
         td_symbol = normalize_forex_symbol(symbol)
         url = f"{self._ws_base_url}?apikey={key}"
         aggregators = {
-            tf: _CandleAggregator(symbol, tf, TWELVE_INTERVALS[tf][1]) for tf in timeframes
+            tf: _CandleAggregator(
+                symbol,
+                tf,
+                TWELVE_INTERVALS[tf][1]
+                if tf in TWELVE_INTERVALS
+                else TIMEFRAME_INTERVAL_MS[tf],
+            )
+            for tf in timeframes
         }
         self._closed = False
         attempt = 0

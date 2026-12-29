@@ -354,10 +354,10 @@ def test_dashboard_phase1_tools_menu_alerts_tab_and_quick_trade() -> None:
     )
     dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m"])
 
-    # Menú compacto Herramientas ▾ y pestañas (incluyendo Alertas y Estrategia)
+    # Menú compacto Herramientas y pestañas (incluyendo Alertas y Estrategia)
     assert len(dash._tools_menu.actions()) >= 4
     assert dash._pages.count() == 5
-    assert [b.text() for b in dash._nav_buttons] == [
+    assert [b.text().strip() for b in dash._nav_buttons] == [
         "En Vivo",
         "Alertas",
         "Estrategia",
@@ -421,4 +421,27 @@ def test_dashboard_sidebar_toggle_and_strategy_overview() -> None:
     assert "1.72×" in dash._strategy_widget._lbl_live_vol.text()
     assert "145.50" in dash._strategy_widget._lbl_live_atr.text()
     assert "EMA 20" in dash._strategy_widget._lbl_live_ema.text()
+    dash.close()
+
+
+def test_qtawesome_icons_and_intraday_timeframe_buttons() -> None:
+    from trader.adapters.feeds.resampling import INTRADAY_TIMEFRAMES
+    from trader.adapters.ui.icons import ICON_MAP, app_icon, app_pixmap
+
+    _ensure_app()
+    for name in ICON_MAP:
+        assert not app_icon(name).isNull(), f"Icono nulo para {name}"
+    assert not app_pixmap("live", size=18).isNull()
+
+    vm = MarketViewModel("BTCUSDT", "5m")
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], INTRADAY_TIMEFRAMES)
+    assert tuple(dash._tf_buttons.keys()) == INTRADAY_TIMEFRAMES
+
+    changed: list[str] = []
+    dash.request_change_timeframe.connect(changed.append)
+    dash._tf_buttons["45m"].click()
+    assert changed == ["45m"]
+    assert vm.active_timeframe == "45m"
+    assert dash._tf_buttons["45m"].isChecked()
+    assert not dash._tf_buttons["5m"].isChecked()
     dash.close()

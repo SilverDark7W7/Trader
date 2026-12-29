@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from trader.adapters.ui.icons import app_icon, app_pixmap
 from trader.adapters.ui.theme import (
+    ACCENT_CYAN,
     BORDER_SUBTLE,
     TEXT_MUTED,
     TEXT_PRIMARY,
@@ -69,12 +71,17 @@ class OverlayWindow(QWidget):
 
         # Fila 1: Título y botón cerrar/ocultar
         top_bar = QHBoxLayout()
+        top_bar.setSpacing(5)
+        lbl_ico = QLabel()
+        lbl_ico.setStyleSheet("background: transparent;")
+        lbl_ico.setPixmap(app_pixmap("live", ACCENT_CYAN, 14))
         lbl_brand = QLabel("Trader")
-        lbl_brand.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; font-weight: 700;")
+        lbl_brand.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px; font-weight: 700; background: transparent;")
+        top_bar.addWidget(lbl_ico)
         top_bar.addWidget(lbl_brand)
         top_bar.addStretch(1)
         self._lbl_ghost_tag = QLabel("")
-        self._lbl_ghost_tag.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 700;")
+        self._lbl_ghost_tag.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 700; background: transparent;")
         top_bar.addWidget(self._lbl_ghost_tag)
         layout.addLayout(top_bar)
 
@@ -129,12 +136,15 @@ class OverlayWindow(QWidget):
         chips_row.addWidget(self._chip_vol)
         layout.addLayout(chips_row)
 
-        # Botones inferiores
+        # Botones inferiores con iconos vectoriales
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         self._btn_region = QPushButton("Región")
+        self._btn_region.setIcon(app_icon("region", TEXT_PRIMARY))
         self._btn_capture = QPushButton("Capturar")
+        self._btn_capture.setIcon(app_icon("capture", TEXT_PRIMARY))
         self._btn_ghost = QPushButton("Fantasma")
+        self._btn_ghost.setIcon(app_icon("ghost", ACCENT_CYAN))
         self._btn_ghost.setCheckable(True)
 
         self._btn_region.clicked.connect(self.request_select_region.emit)

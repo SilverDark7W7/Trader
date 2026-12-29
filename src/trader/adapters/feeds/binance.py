@@ -15,6 +15,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from trader.adapters.feeds.backoff import next_backoff_delay
+from trader.adapters.feeds.resampling import CandleResampler, resample_candles
 from trader.domain.events import FeedStatusChanged
 from trader.domain.latency import estimate_clock_offset_ms
 from trader.domain.models import Candle, FeedStatus, MarketTick, MarketType
@@ -32,6 +33,13 @@ TIMEFRAME_MS: dict[str, int] = {
     "8h": 28_800_000,
     "12h": 43_200_000,
     "1d": 86_400_000,
+}
+
+# Variantes intermedias derivadas sin look-ahead desde velas nativas de Binance
+_BINANCE_RESAMPLED: dict[str, tuple[str, int, int]] = {
+    "2m": ("1m", 2, 120_000),
+    "10m": ("5m", 2, 600_000),
+    "45m": ("15m", 3, 2_700_000),
 }
 
 SUPPORTED_TIMEFRAMES = frozenset(TIMEFRAME_MS.keys())
@@ -238,6 +246,15 @@ class BinanceFeed:
         timeframe: str,
         limit: int,
     ) -> list[Candle]:
+        if timeframe in _BINANCE_RESAMPLED:
+            base_tf, factor, target_ms = _BINANCE_RESAMPLED[timeframe]
+            base_candles = await self.fetch_historical(
+                symbol,
+                base_tf,
+                min(max(1, limit) * factor, 1000),
+            )
+            resampled = resample_candles(base_candles, timeframe, target_ms)
+            return resampled[-limit:] if limit > 0 else resampled
         if timeframe not in SUPPORTED_TIMEFRAMES:
             raise ValueError(f"Timeframe no soportado por Binance: {timeframe}")
         upper_symbol = symbol.strip().upper()
@@ -311,7 +328,24 @@ class BinanceFeed:
         symbol: str,
         timeframes: Sequence[str],
     ) -> AsyncIterator[MarketTick]:
-        url = build_stream_url(self._ws_base_url, symbol, timeframes)
+        native_tfs: list[str] = []
+        requested_native: set[str] = set()
+        resamplers_by_base: dict[str, list[CandleResampler]] = {}
+
+        for tf in timeframes:
+            if tf in _BINANCE_RESAMPLED:
+                base_tf, _factor, target_ms = _BINANCE_RESAMPLED[tf]
+                if base_tf not in native_tfs:
+                    native_tfs.append(base_tf)
+                resamplers_by_base.setdefault(base_tf, []).append(
+                    CandleResampler(tf, target_ms)
+                )
+            else:
+                requested_native.add(tf)
+                if tf not in native_tfs:
+                    native_tfs.append(tf)
+
+        url = build_stream_url(self._ws_base_url, symbol, native_tfs)
         self._closed = False
         attempt = 0
         has_connected_once = False
@@ -342,7 +376,18 @@ class BinanceFeed:
                                 return
                             tick = parse_ws_kline_message(raw, self._clock_ms())
                             if tick is not None:
-                                yield tick
+                                src_tf = tick.candle.timeframe
+                                if src_tf in requested_native:
+                                    yield tick
+                                for resampler in resamplers_by_base.get(src_tf, ()):
+                                    for agg_candle in resampler.on_candle(tick.candle):
+                                        yield MarketTick(
+                                            candle=agg_candle,
+                                            event_time_ms=tick.event_time_ms,
+                                            received_local_ms=tick.received_local_ms,
+                                            app_ms=tick.app_ms,
+                                            measured_network_ms=tick.measured_network_ms,
+                                        )
                             if (
                                 self._force_drop_after_s is not None
                                 and not self._drop_forced

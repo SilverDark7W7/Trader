@@ -234,19 +234,25 @@ def run_desktop_ui(
     overlay.request_toggle_ghost.connect(vm.set_ghost_mode)
 
     worker_holder: list[DataWorkerThread | None] = [None]
+    current_market_holder: list[MarketType] = [market]
 
-    def start_worker(target_market: MarketType, target_symbol: str) -> None:
+    def start_worker(
+        target_market: MarketType,
+        target_symbol: str,
+        target_tf: str | None = None,
+    ) -> None:
         if worker_holder[0] is not None:
             worker_holder[0].stop()
             worker_holder[0] = None
         if not enable_feed:
             return
+        tf_to_run = target_tf or vm.active_timeframe
         w = DataWorkerThread(
             settings=settings,
             engine_params=engine_params,
             bus=bus,
             symbol=target_symbol,
-            timeframes=active_tfs,
+            timeframes=(tf_to_run,),
             market=target_market,
             on_history=history_bridge.push,
         )
@@ -255,10 +261,15 @@ def run_desktop_ui(
 
     def switch_market(market_str: str, new_symbol: str) -> None:
         new_market = MarketType(market_str)
+        current_market_holder[0] = new_market
         paper_trader.market = new_market
         vm.set_active(new_symbol, vm.active_timeframe)
         vm.status_message.emit(f"Cambiando mercado a {new_market.value.upper()} ({new_symbol})...")
-        start_worker(new_market, new_symbol)
+        start_worker(new_market, new_symbol, vm.active_timeframe)
+
+    def switch_timeframe(new_tf: str) -> None:
+        vm.status_message.emit(f"Cargando velas de {new_tf} para {vm.active_symbol}...")
+        start_worker(current_market_holder[0], vm.active_symbol, new_tf)
 
     def toggle_paper(enabled: bool) -> None:
         paper_trader.enabled = enabled
@@ -272,6 +283,7 @@ def run_desktop_ui(
     dashboard.request_select_region.connect(open_region_selector)
     dashboard.request_capture.connect(lambda: perform_capture("dashboard"))
     dashboard.request_toggle_sound.connect(toggle_sound)
+    dashboard.request_change_timeframe.connect(switch_timeframe)
     dashboard.request_switch_market.connect(switch_market)
     dashboard.request_toggle_paper.connect(toggle_paper)
     dashboard.request_quick_trade.connect(handle_hotkey_action)

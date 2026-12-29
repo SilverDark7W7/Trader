@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from trader.adapters.ui.chart_widget import format_price_label
+from trader.adapters.ui.icons import app_pixmap
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
     BG_DARK,
@@ -62,6 +63,9 @@ class StrategyOverviewWidget(QWidget):
         h_lay.setSpacing(8)
 
         top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        hero_ico = QLabel()
+        hero_ico.setPixmap(app_pixmap("strategy", ACCENT_CYAN, 22))
         lbl_name = QLabel("Seguimiento de Tendencia con Confluencias (4/4)")
         lbl_name.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 18px; font-weight: 800;")
         badge = QLabel("TENDENCIAL · 2 ETAPAS · SIN REPAINT")
@@ -70,6 +74,7 @@ class StrategyOverviewWidget(QWidget):
             f"border: 1px solid {ACCENT_CYAN}; border-radius: 6px; padding: 3px 9px; "
             "font-size: 11px; font-weight: 800;"
         )
+        top_row.addWidget(hero_ico)
         top_row.addWidget(lbl_name)
         top_row.addStretch(1)
         top_row.addWidget(badge)
@@ -108,6 +113,7 @@ class StrategyOverviewWidget(QWidget):
         )
 
         card_ema, self._lbl_live_ema = self._make_indicator_card(
+            icon_name="live",
             title=f"1. Tendencia y Precio — EMA {p.ema_fast} y EMA {p.ema_slow}",
             role="Medias móviles exponenciales (dirección del mercado)",
             rule=(
@@ -117,6 +123,7 @@ class StrategyOverviewWidget(QWidget):
             accent=ACCENT_CYAN,
         )
         card_rsi, self._lbl_live_rsi = self._make_indicator_card(
+            icon_name="rsi",
             title=f"2. Fuerza / Impulso — RSI ({p.rsi_period})",
             role="Índice de Fuerza Relativa (filtra entradas agotadas)",
             rule=(
@@ -126,6 +133,7 @@ class StrategyOverviewWidget(QWidget):
             accent=COLOR_GREEN,
         )
         card_vol, self._lbl_live_vol = self._make_indicator_card(
+            icon_name="volume",
             title=f"3. Participación — Volumen Relativo ({p.volume_period} velas)",
             role="Compara el volumen actual contra su media móvil",
             rule=(
@@ -135,6 +143,7 @@ class StrategyOverviewWidget(QWidget):
             accent=COLOR_AMBER,
         )
         card_atr, self._lbl_live_atr = self._make_indicator_card(
+            icon_name="atr",
             title=f"4. Volatilidad y Riesgo — ATR ({p.atr_period})",
             role="Rango Verdadero Promedio (ajusta SL y TP al par)",
             rule=(
@@ -185,6 +194,7 @@ class StrategyOverviewWidget(QWidget):
     def _make_indicator_card(
         self,
         *,
+        icon_name: str,
         title: str,
         role: str,
         rule: str,
@@ -200,8 +210,17 @@ class StrategyOverviewWidget(QWidget):
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(5)
 
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        ico = QLabel()
+        ico.setStyleSheet("background: transparent;")
+        ico.setPixmap(app_pixmap(icon_name, accent, 18))
         lbl_t = QLabel(title)
         lbl_t.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 14px; font-weight: 800; background: transparent;")
+        title_row.addWidget(ico)
+        title_row.addWidget(lbl_t, 1)
+        lay.addLayout(title_row)
+
         lbl_role = QLabel(role)
         lbl_role.setStyleSheet(f"color: {accent}; font-size: 11px; font-weight: 700; background: transparent;")
         lbl_rule = QLabel(rule)
@@ -215,7 +234,6 @@ class StrategyOverviewWidget(QWidget):
             "padding: 5px 8px; font-size: 12px; font-weight: 700;"
         )
 
-        lay.addWidget(lbl_t)
         lay.addWidget(lbl_role)
         lay.addWidget(lbl_rule)
         lay.addWidget(lbl_live)
