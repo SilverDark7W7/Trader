@@ -175,6 +175,7 @@ def run_desktop_ui(
         active_tfs,
         journal_widget=journal_widget,
         favorites=saved_favs,
+        engine_params=engine_params,
     )
     dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
     history_bridge.catalog_loaded.connect(dashboard.set_catalog, Qt.ConnectionType.QueuedConnection)

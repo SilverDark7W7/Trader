@@ -228,8 +228,15 @@ def test_cognitive_guidance_phrase_and_dashboard_search() -> None:
     _ensure_app()
     vm = MarketViewModel("BTCUSDT", "1m")
     dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m"])
-    dash._top_search.setText("oro")
-    assert any(a.symbol == "XAUUSD" for a in dash._displayed_assets)
+    dash.open_search_dialog()
+    dash._search_dialog._search_input.setText("oro")
+    assert any(a.symbol == "XAUUSD" for a in dash._search_dialog._displayed_assets)
+
+    switched: list[tuple[str, str]] = []
+    dash.request_switch_market.connect(lambda m, s: switched.append((m, s)))
+    dash._search_dialog._select_first_or_custom()
+    assert switched and switched[0][1] == "XAUUSD"
+    assert not dash._search_dialog.isVisible()
     dash.close()
 
 
@@ -347,10 +354,16 @@ def test_dashboard_phase1_tools_menu_alerts_tab_and_quick_trade() -> None:
     )
     dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m"])
 
-    # Menú compacto Herramientas ▾ y pestaña Alertas separada
+    # Menú compacto Herramientas ▾ y pestañas (incluyendo Alertas y Estrategia)
     assert len(dash._tools_menu.actions()) >= 4
-    assert dash._pages.count() == 4
-    assert [b.text() for b in dash._nav_buttons] == ["En Vivo", "Alertas", "Backtest", "Diario"]
+    assert dash._pages.count() == 5
+    assert [b.text() for b in dash._nav_buttons] == [
+        "En Vivo",
+        "Alertas",
+        "Estrategia",
+        "Backtest",
+        "Diario",
+    ]
 
     # Tooltip de conexión muestra edad de vela separada de la latencia de red
     assert "En vivo" in dash._lbl_latency_bar.text()
@@ -362,4 +375,50 @@ def test_dashboard_phase1_tools_menu_alerts_tab_and_quick_trade() -> None:
     dash._btn_quick_buy.click()
     dash._btn_quick_sell.click()
     assert emitted == ["buy", "sell"]
+    dash.close()
+
+
+def test_dashboard_sidebar_toggle_and_strategy_overview() -> None:
+    from trader.domain.engine.rules import EngineParams
+
+    _ensure_app()
+    params = EngineParams(ema_fast=20, ema_slow=50, rsi_period=14, volume_multiplier=1.5)
+    vm = MarketViewModel("BTCUSDT", "15m")
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "15m"], engine_params=params)
+
+    # La barra lateral se oculta y despliega con el botón ☰
+    assert not dash._sidebar.isHidden()
+    dash._btn_toggle_sidebar.click()
+    assert dash._sidebar.isHidden()
+    dash._btn_toggle_sidebar.click()
+    assert not dash._sidebar.isHidden()
+
+    # La píldora de estrategia en la cabecera del gráfico abre la pestaña Estrategia
+    dash._btn_strategy_pill.click()
+    assert dash._pages.currentIndex() == 2
+
+    # Al llegar una señal, la vista de Estrategia refleja los valores en vivo
+    sig = SignalSnapshot(
+        symbol="BTCUSDT",
+        timeframe="15m",
+        stage=SignalStage.PREPARING,
+        side=Side.BUY,
+        confluences=3,
+        max_confluences=4,
+        price=48_720.0,
+        timestamp_ms=1_700_000_900_000,
+        indicators={
+            "ema_fast": 48_650.0,
+            "ema_slow": 48_400.0,
+            "rsi": 59.4,
+            "atr": 145.5,
+            "volume_ratio": 1.72,
+        },
+        reason="EMA20>EMA50",
+    )
+    vm.on_event(SignalPreparing(signal=sig))
+    assert "59.4" in dash._strategy_widget._lbl_live_rsi.text()
+    assert "1.72×" in dash._strategy_widget._lbl_live_vol.text()
+    assert "145.50" in dash._strategy_widget._lbl_live_atr.text()
+    assert "EMA 20" in dash._strategy_widget._lbl_live_ema.text()
     dash.close()
