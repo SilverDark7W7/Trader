@@ -3,7 +3,7 @@
   "mode": "checklist",
   "title": "Checklist Interactivo de Pruebas — Fase 3 (Aprendizaje Mutuo, Auto-Estudio, Gimnasio y Duelo)",
   "subtitle": "Verifica Memoria MAE/MFE + HistoricalRiskHint, Auto-Estudio Walk-Forward en subproceso spawn, Modo Gimnasio interactivo, Duelo Humano vs. Sistema + Sesgos, y controles previos.",
-  "updated_at": "2026-12-29 17:35",
+  "updated_at": "2026-12-29 17:10",
   "launch_cmd": "uv run trader ui",
   "badges": [
     { "text": "Fase 3 Completa", "tone": "cyan" },
@@ -272,9 +272,9 @@
         },
         {
           "id": "bt-gate",
-          "title": "Puerta de calidad completa (114 tests, AST, bench y profile)",
-          "desc": "Opcional: re-confirmar todas las pruebas automatizadas y latencias.",
-          "expected": "114 passed (0 warnings), bench ~10.9 µs, profile ~92.9 µs/tick local y SQLite ~10.9 µs.",
+          "title": "Puerta de calidad completa (120 tests, AST, bench y profile)",
+          "desc": "Opcional: re-confirmar todas las pruebas automatizadas (incluyendo subproceso spawn de Fase 3) y latencias.",
+          "expected": "120 passed (0 warnings), AST intacto, bench < 5 ms, profile < 5 ms y delta RAM +198.6 KB.",
           "cmd": "uv run pytest -v && uv run trader bench --candles 20000 && uv run trader profile --iterations 5000"
         }
       ]
