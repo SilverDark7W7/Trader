@@ -97,3 +97,7 @@ class StorageRepository(CandleCache, Protocol):
     ) -> list[TradeRecord]:
         """Lista operaciones cerradas con MAE/MFE para respaldo estadístico de solo lectura."""
         ...
+
+    def delete_trades_by_origin(self, origin: str) -> int:
+        """Elimina únicamente operaciones de un carril específico (ej. 'gym') sin tocar otros."""
+        ...

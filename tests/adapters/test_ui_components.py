@@ -1039,10 +1039,22 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         assert not dash._live_chart_paused
         dash._select_page(dash._gym_page_idx)
         assert dash._live_chart_paused
+        # Guía didáctica visible y ocultable + reset limpia la sesión
+        assert not g_widget._guide_card.isHidden()
+        g_widget._btn_toggle_guide.click()
+        assert g_widget._guide_card.isHidden()
+        g_widget._btn_toggle_guide.click()
+        assert not g_widget._guide_card.isHidden()
         # Cargar sesión en Gimnasio y avanzar +1 vela
         g_widget.load_current_asset_session()
         assert gym_svc.active
         g_widget.step_one()
+        g_widget.reset_view()
+        assert not gym_svc.active
+        # Botón de reset en Configuración existe y actualiza feedback
+        assert hasattr(dash._settings_widget, "_btn_reset_gym")
+        dash._settings_widget.notify_gym_reset(2)
+        assert "2 práctica" in dash._settings_widget._lbl_feedback.text()
         # Al volver a En Vivo, se reanuda el gráfico
         dash._select_page(0)
         assert not dash._live_chart_paused

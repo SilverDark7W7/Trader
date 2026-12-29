@@ -525,3 +525,17 @@ class SqliteStorageRepository(SqliteCandleCache):
                 params,
             ).fetchall()
             return [self._row_to_trade_locked(r) for r in rows]
+
+    def delete_trades_by_origin(self, origin: str) -> int:
+        """Borra únicamente operaciones del carril exacto indicado (ej. 'gym') vía SqliteWriter."""
+        target = origin.strip().lower()
+        if not target:
+            return 0
+        deleted_holder: list[int] = [0]
+
+        def _write(conn: sqlite3.Connection) -> None:
+            cur = conn.execute("DELETE FROM trades WHERE LOWER(origin) = ?", (target,))
+            deleted_holder[0] = max(0, int(cur.rowcount or 0))
+
+        self._writer.execute_sync(_write)
+        return deleted_holder[0]

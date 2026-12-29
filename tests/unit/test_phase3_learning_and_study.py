@@ -342,6 +342,25 @@ def test_gym_service_hides_future_candles_auto_closes_and_isolates_origin(tmp_pa
         assert journal.evaluate_day(t_day).total_trades == 0
         assert len(journal.list_day_trades(t_day, origin_filter="gym")) == 1
 
+        # Verificar reset seguro del Modo Gimnasio: borra solo origin='gym' y deja manual intacto
+        t_man = journal.open_trade(
+            market=MarketType.CRYPTO,
+            symbol="BTCUSDT",
+            timeframe="5m",
+            side=Side.BUY,
+            entry_price=40_000.0,
+            stop_loss=39_500.0,
+            take_profit=41_000.0,
+            origin="manual",
+            opened_at=t.opened_at,
+        )
+        deleted = journal.reset_gym_history()
+        gym.reset_session()
+        assert deleted == 1
+        assert not gym.active
+        assert len(journal.list_day_trades(t_day, origin_filter="gym")) == 0
+        assert repo.get_trade(t_man.trade_id) is not None
+
 
 def test_human_vs_system_duel_and_behavioral_bias_detector() -> None:
     def _mk_trade(

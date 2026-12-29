@@ -51,6 +51,10 @@ class JournalService:
     def list_error_tags(self) -> list[str]:
         return self._repo.list_error_tags()
 
+    def reset_gym_history(self) -> int:
+        """Borra únicamente los trades practicados en Modo Gimnasio (origin='gym')."""
+        return self._repo.delete_trades_by_origin("gym")
+
     def list_day_trades(self, day: date, *, origin_filter: str | None = None) -> list[TradeRecord]:
         trades = self._repo.list_trades_by_day(day)
         if not origin_filter or origin_filter == "all":

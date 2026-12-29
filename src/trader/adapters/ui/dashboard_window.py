@@ -163,6 +163,7 @@ class DashboardWindow(QMainWindow):
     request_preferences_changed = Signal(object)
     request_save_preferences = Signal(object)
     request_test_sound = Signal()
+    request_reset_gym = Signal()
 
     def __init__(
         self,
@@ -278,6 +279,7 @@ class DashboardWindow(QMainWindow):
         self._settings_widget.preferences_changed.connect(self._on_preferences_changed)
         self._settings_widget.save_requested.connect(self.request_save_preferences.emit)
         self._settings_widget.test_sound_requested.connect(self.request_test_sound.emit)
+        self._settings_widget.reset_gym_requested.connect(self.request_reset_gym.emit)
 
         self._pages = QStackedWidget()
         self._pages.setMinimumSize(0, 0)

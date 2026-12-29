@@ -112,6 +112,21 @@ class GymService:
             return self._all_candles[self._cursor - 1]
         return None
 
+    def reset_session(self) -> None:
+        """Reinicia por completo la sesión en memoria del Modo Gimnasio."""
+        self._symbol = ""
+        self._timeframe = ""
+        self._all_candles = []
+        self._cursor = 0
+        self._composer = None
+        self._last_signal = None
+        self._last_context = None
+        self._open_trade = None
+        self._worst_price = 0.0
+        self._best_price = 0.0
+        self._session_trades = []
+        self._passes = []
+
     def start_session(
         self,
         *,

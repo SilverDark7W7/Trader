@@ -95,6 +95,12 @@ class GymWidget(QWidget):
         )
         self._btn_load.clicked.connect(self.load_current_asset_session)
 
+        self._btn_toggle_guide = QPushButton(" Ocultar guía")
+        self._btn_toggle_guide.setCheckable(True)
+        self._btn_toggle_guide.setChecked(True)
+        self._btn_toggle_guide.setToolTip("Muestra u oculta la explicación rápida de cómo usar el Modo Gimnasio.")
+        self._btn_toggle_guide.toggled.connect(self._on_toggle_guide)
+
         self._lbl_remaining = QLabel("Sin sesión")
         self._lbl_remaining.setObjectName("Muted")
 
@@ -102,14 +108,17 @@ class GymWidget(QWidget):
         row1.addWidget(lbl_t)
         row1.addWidget(self._cmb_group, 1)
         row1.addWidget(self._btn_load)
+        row1.addWidget(self._btn_toggle_guide)
         row1.addWidget(self._lbl_remaining)
         b_root.addLayout(row1)
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
         self._btn_step = QPushButton(" +1 Vela")
+        self._btn_step.setToolTip("Revela exactamente 1 vela futura más para ver qué hizo el precio.")
         self._btn_step.clicked.connect(self.step_one)
         self._btn_play = QPushButton(" Reproducir")
+        self._btn_play.setToolTip("Avanza velas automáticamente y se pausa solo al detectar una alerta o al cerrar tu trade.")
         self._btn_play.clicked.connect(self.toggle_play)
         self._cmb_speed = QComboBox()
         for label, ms in (("0.5×", 1200), ("1×", 700), ("2×", 350), ("4×", 160)):
@@ -119,6 +128,9 @@ class GymWidget(QWidget):
 
         self._btn_skip = QPushButton(" Saltar a próxima alerta")
         self._btn_skip.setIcon(app_icon("alerts", COLOR_AMBER))
+        self._btn_skip.setToolTip(
+            "Avanza rápido por las velas aburridas y se detiene automáticamente cuando la estrategia marca CASI LISTO o CONFIRMADA."
+        )
         self._btn_skip.setStyleSheet(
             f"background-color: rgba(245, 158, 11, 0.16); color: {COLOR_AMBER}; "
             f"border: 1px solid {COLOR_AMBER}; font-weight: 800;"
@@ -132,6 +144,35 @@ class GymWidget(QWidget):
         row2.addStretch(1)
         b_root.addLayout(row2)
         root.addWidget(bar)
+
+        # Tarjeta didáctica fácil de entender (con ancho mínimo 0 para no trabar ventana)
+        self._guide_card = QFrame()
+        self._guide_card.setObjectName("Card")
+        self._guide_card.setMinimumWidth(0)
+        self._guide_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        self._guide_card.setStyleSheet(
+            f"QFrame#Card {{ background-color: rgba(56, 189, 248, 0.08); "
+            f"border: 1px solid {ACCENT_CYAN}; border-radius: 8px; }}"
+        )
+        g_lay = QVBoxLayout(self._guide_card)
+        g_lay.setContentsMargins(12, 8, 12, 8)
+        g_lay.setSpacing(4)
+        lbl_g_hdr = QLabel("¿Cómo funciona el Modo Gimnasio? (Entrena sin arriesgar dinero ni manchar tu Diario)")
+        lbl_g_hdr.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 800; background: transparent;")
+        lbl_g_steps = QLabel(
+            "1. Pulsa 'Cargar sesión': toma velas pasadas del par actual y ESCONDE el futuro.\n"
+            "2. Pulsa '+1 Vela', 'Reproducir' o 'Saltar a próxima alerta': el gráfico avanza y se frena cuando aparece una posible señal.\n"
+            "3. Decide tú: pulsa 'Entrar Compra' / 'Entrar Venta' (puedes personalizar riesgo con 'Ajustar SL/TP') o 'Pasar' anotando por qué no entras.\n"
+            "4. Avanza velas para ver el resultado: cuando el precio toque tu SL o TP se cierra solo y guarda tu práctica aparte (carril Gimnasio). "
+            "Si quieres empezar desde cero, usa 'Resetear Modo Gimnasio' en Configuración."
+        )
+        lbl_g_steps.setWordWrap(True)
+        lbl_g_steps.setMinimumWidth(0)
+        lbl_g_steps.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lbl_g_steps.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
+        g_lay.addWidget(lbl_g_hdr)
+        g_lay.addWidget(lbl_g_steps)
+        root.addWidget(self._guide_card)
 
         # Cuerpo: Gráfico Replay (izquierda) + Panel de Decisión scrollable (derecha)
         body = QHBoxLayout()
@@ -253,6 +294,31 @@ class GymWidget(QWidget):
         self._playing = False
         self._play_timer.stop()
         self._btn_play.setText(" Reproducir")
+
+    def _on_toggle_guide(self, visible: bool) -> None:
+        self._guide_card.setVisible(visible)
+        self._btn_toggle_guide.setText(" Ocultar guía" if visible else " ¿Cómo funciona?")
+
+    def reset_view(self) -> None:
+        """Limpia por completo la vista y el gráfico tras resetear el Modo Gimnasio."""
+        self.pause_playback()
+        self._gym.reset_session()
+        self._planned_sl_tp = None
+        self._set_controls_enabled(False)
+        self._btn_close.setEnabled(False)
+        self._chart.set_price_levels(None, None, None, is_position=False)
+        self._chart.update_chart([], [], [], [], force_focus=True)
+        self._lbl_remaining.setText("Sin sesión")
+        self._lbl_stage.setText("CARGA UNA SESIÓN")
+        self._lbl_stage.setStyleSheet(
+            f"color: {ACCENT_CYAN}; background-color: #0f172a; border: 1px solid #263244; "
+            "border-radius: 8px; padding: 10px; font-weight: 900; font-size: 16px;"
+        )
+        self._lbl_mentor.setText(
+            "Modo Gimnasio reiniciado. Paso 1: pulsa 'Cargar sesión' arriba para empezar a practicar."
+        )
+        self._lbl_position.setText("Sin posición abierta en Gimnasio.")
+        self._lbl_summary.setText("Sesión: 0 trades · 0.00R · 0 pasadas")
 
     def load_current_asset_session(self) -> None:
         self.pause_playback()

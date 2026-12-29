@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -27,6 +28,7 @@ from trader.adapters.ui.theme import (
     BG_DARK,
     COLOR_AMBER,
     COLOR_GREEN,
+    COLOR_RED,
     TEXT_MUTED,
     TEXT_PRIMARY,
 )
@@ -39,6 +41,7 @@ class SettingsWidget(QWidget):
     preferences_changed = Signal(object)
     save_requested = Signal(object)
     test_sound_requested = Signal()
+    reset_gym_requested = Signal()
 
     def __init__(
         self,
@@ -204,6 +207,29 @@ class SettingsWidget(QWidget):
         sec_risk_lay.addSpacing(4)
         sec_risk_lay.addWidget(self._chk_lock_sl_widening)
         sec_risk_lay.addWidget(lbl_lock_help)
+
+        gym_reset_row = QHBoxLayout()
+        gym_reset_row.setSpacing(10)
+        self._btn_reset_gym = QPushButton(" Resetear Modo Gimnasio (borrar prácticas)")
+        self._btn_reset_gym.setIcon(app_icon("gym", COLOR_RED))
+        self._btn_reset_gym.setStyleSheet(
+            f"background-color: rgba(239, 68, 68, 0.16); color: {COLOR_RED}; "
+            f"border: 1px solid {COLOR_RED}; font-weight: 800; padding: 6px 12px;"
+        )
+        self._btn_reset_gym.setToolTip(
+            "Reinicia la sesión actual del Gimnasio y borra únicamente los trades practicados (origin='gym'). "
+            "Tu Diario Manual y Paper Trading quedan intactos."
+        )
+        self._btn_reset_gym.clicked.connect(self._on_reset_gym_clicked)
+        lbl_gym_reset_hint = QLabel(
+            "Solo borra prácticas del Gimnasio (origin='gym'). Nunca toca tu Diario Manual ni Paper Trading."
+        )
+        lbl_gym_reset_hint.setObjectName("Muted")
+        lbl_gym_reset_hint.setWordWrap(True)
+        gym_reset_row.addWidget(self._btn_reset_gym)
+        gym_reset_row.addWidget(lbl_gym_reset_hint, 1)
+        sec_risk_lay.addSpacing(6)
+        sec_risk_lay.addLayout(gym_reset_row)
         lay.addWidget(sec_risk)
 
         # Sección 3: Gráfico y Velas
@@ -434,4 +460,32 @@ class SettingsWidget(QWidget):
         self._show_feedback(
             "✓ Valores por defecto restablecidos y guardados.",
             color=COLOR_AMBER,
+        )
+
+    def _on_reset_gym_clicked(self) -> None:
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Resetear Modo Gimnasio")
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setText("¿Deseas resetear por completo el Modo Gimnasio?")
+        msg.setInformativeText(
+            "• Se reiniciará la sesión activa del Gimnasio.\n"
+            "• Se eliminarán únicamente las operaciones practicadas en el Gimnasio (origin='gym').\n"
+            "• Tus operaciones del Diario Manual, Paper Trading y Auto-Estudio NO serán modificadas."
+        )
+        btn_yes = msg.addButton("Sí, resetear Gimnasio", QMessageBox.ButtonRole.AcceptRole)
+        msg.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+        msg.exec()
+        if msg.clickedButton() is btn_yes:
+            self.reset_gym_requested.emit()
+
+    def notify_gym_reset(self, deleted_count: int) -> None:
+        self._flash_button(
+            self._btn_reset_gym,
+            " ✓ ¡Gimnasio reseteado!",
+            " Resetear Modo Gimnasio (borrar prácticas)",
+        )
+        self._show_feedback(
+            f"✓ Modo Gimnasio reiniciado ({deleted_count} práctica(s) borradas). "
+            "Tu Diario Manual y Paper Trading quedaron intactos.",
+            color=COLOR_GREEN,
         )

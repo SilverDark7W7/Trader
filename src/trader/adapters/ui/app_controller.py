@@ -605,6 +605,15 @@ def run_desktop_ui(
         sound.enabled = prev
         vm.status_message.emit("Sonido de prueba reproducido.")
 
+    def reset_gym() -> None:
+        deleted = journal_service.reset_gym_history()
+        gym_widget.reset_view()
+        journal_widget.refresh()
+        dashboard._settings_widget.notify_gym_reset(deleted)
+        vm.status_message.emit(
+            f"Modo Gimnasio reiniciado ({deleted} práctica(s) borradas; Diario Manual intacto)."
+        )
+
     def close_active_trade(trade_id: str) -> None:
         exc = position_watcher.excursions_for(trade_id)
         closed = journal_widget.close_trade_with_confirmation(
@@ -645,6 +654,7 @@ def run_desktop_ui(
     dashboard.request_preferences_changed.connect(apply_live_preferences)
     dashboard.request_save_preferences.connect(persist_preferences)
     dashboard.request_test_sound.connect(test_sound)
+    dashboard.request_reset_gym.connect(reset_gym)
 
     hotkeys: GlobalHotkeys | None = None
     if enable_hotkeys:
