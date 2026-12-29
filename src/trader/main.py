@@ -18,14 +18,19 @@ from trader.adapters.feeds.factory import create_market_feed
 from trader.adapters.storage.candle_cache import SqliteCandleCache
 from trader.adapters.storage.signal_log import JsonlSignalLogger
 from trader.adapters.storage.sqlite import SqliteStorageRepository
-from trader.application.backtest_service import compare_variants, sync_historical_cache
+from trader.application.backtest_service import (
+    compare_groups,
+    compare_variants,
+    sync_historical_cache,
+)
 from trader.application.journal_service import JournalService
 from trader.application.live_monitor import LiveMonitor
 from trader.application.paper_trader import PaperAccountConfig, PaperTrader
 from trader.application.signal_service import SignalService
 from trader.config import Settings, load_settings
 from trader.domain.backtest.models import BacktestConfig, BacktestResult
-from trader.domain.backtest.simulator import run_backtest
+from trader.domain.backtest.simulator import run_backtest, run_group_backtest
+from trader.domain.strategies.playbooks import CORE_GROUP_IDS
 from trader.domain.engine.rules import EngineParams
 from trader.domain.engine.signal_engine import SignalEngine
 from trader.domain.events import (
@@ -534,7 +539,26 @@ def _cmd_backtest(settings: Settings, args: argparse.Namespace) -> int:
     base_params = engine_params_from(settings)
     t0 = time.perf_counter()
 
-    if args.compare:
+    if getattr(args, "compare_groups", False):
+        results = compare_groups(candles, CORE_GROUP_IDS, base_params, bt_cfg)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        for gid, res in results:
+            _print_backtest_result(gid, res)
+        print(f"\n--- Comparativa de 5 grupos ({len(candles)} velas, {elapsed_ms:.1f} ms) ---")
+        for gid, res in results:
+            m = res.metrics
+            print(
+                f"  {gid:<26} | trades={m.total_trades:>4} | WR={m.win_rate_pct:>5.1f}% | "
+                f"PF={_fmt_pf(m.profit_factor):>5} | E[R]={m.expectancy_r:+.3f}R | "
+                f"DD={m.max_drawdown_pct:>5.2f}% | PnL=${m.net_pnl:+,.2f}"
+            )
+    elif getattr(args, "group", None):
+        gid = str(args.group)
+        res = run_group_backtest(candles, gid, base_params, bt_cfg)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _print_backtest_result(gid, res)
+        print(f"Tiempo de simulación: {elapsed_ms:.1f} ms")
+    elif args.compare:
         variants = [
             ("base (vol>=1.5x, RR 1:2)", base_params),
             ("vol_1.2 (vol>=1.2x, RR 1:2)", replace(base_params, volume_multiplier=1.2)),
@@ -652,6 +676,8 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--days", type=int, default=None, help="Días de histórico (ej. 90 a 180).")
     bt.add_argument("--offline", action="store_true", help="Usa solo caché SQLite sin red.")
     bt.add_argument("--compare", action="store_true", help="Compara 3 variantes de parámetros.")
+    bt.add_argument("--group", default=None, help="Ejecuta un grupo/playbook específico (ej. tendencia_institucional).")
+    bt.add_argument("--compare-groups", action="store_true", help="Compara los 5 grupos núcleo con IndicatorHub.")
     bt.add_argument("--capital", type=float, default=None, help="Capital inicial.")
     bt.add_argument("--risk-pct", type=float, default=None, help="Riesgo por operación (%).")
     bt.add_argument("--commission-bps", type=float, default=None, help="Comisión por lado en bps.")

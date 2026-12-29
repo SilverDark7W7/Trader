@@ -74,6 +74,57 @@ class StorageConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class StrategyGuideConfig:
+    filter_step: str
+    zone_step: str
+    trigger_step: str
+    where_to_use: str
+    where_to_avoid: str
+    risk_management: str
+    reading_tip: str
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyMemberConfig:
+    id: str
+    role: str
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyGroupConfig:
+    id: str
+    name: str
+    tier: str
+    mode: str
+    target_regimes: tuple[str, ...]
+    ideal_markets: tuple[str, ...]
+    min_timeframe: str
+    ideal_timeframes: tuple[str, ...]
+    requires_real_volume: bool
+    volume_fallback_for_forex: bool
+    required_indicators: tuple[str, ...]
+    overlays: tuple[str, ...]
+    members: tuple[StrategyMemberConfig, ...]
+    guide: StrategyGuideConfig
+
+
+@dataclass(frozen=True, slots=True)
+class StrategiesCatalog:
+    version: int
+    default_group: str
+    groups: tuple[StrategyGroupConfig, ...]
+
+    def get(self, group_id: str) -> StrategyGroupConfig | None:
+        for g in self.groups:
+            if g.id == group_id:
+                return g
+        return None
+
+    def core_groups(self) -> tuple[StrategyGroupConfig, ...]:
+        return tuple(g for g in self.groups if g.tier == "core")
+
+
+@dataclass(frozen=True, slots=True)
 class UiPreferences:
     """Preferencias visuales y de interfaz persistidas localmente sin tocar settings.yaml."""
 
@@ -88,6 +139,54 @@ class UiPreferences:
     overlay_opacity: float = 0.96
     ghost_opacity: float = 0.68
     sound_enabled: bool = True
+    active_group_crypto: str = "impulso_rapido"
+    active_group_forex: str = "impulso_rapido"
+    suggest_regime_switch: bool = True
+    show_experimental_groups: bool = False
+
+    def active_group_for(self, market_value: str) -> str:
+        return (
+            self.active_group_forex
+            if market_value.lower() == "forex"
+            else self.active_group_crypto
+        )
+
+    def with_group_for(self, market_value: str, group_id: str) -> UiPreferences:
+        if market_value.lower() == "forex":
+            return UiPreferences(
+                font_size=self.font_size,
+                icon_size=self.icon_size,
+                sidebar_visible=self.sidebar_visible,
+                visible_bars=self.visible_bars,
+                show_grid=self.show_grid,
+                show_levels=self.show_levels,
+                default_timeframe=self.default_timeframe,
+                show_overlay_on_start=self.show_overlay_on_start,
+                overlay_opacity=self.overlay_opacity,
+                ghost_opacity=self.ghost_opacity,
+                sound_enabled=self.sound_enabled,
+                active_group_crypto=self.active_group_crypto,
+                active_group_forex=group_id,
+                suggest_regime_switch=self.suggest_regime_switch,
+                show_experimental_groups=self.show_experimental_groups,
+            )
+        return UiPreferences(
+            font_size=self.font_size,
+            icon_size=self.icon_size,
+            sidebar_visible=self.sidebar_visible,
+            visible_bars=self.visible_bars,
+            show_grid=self.show_grid,
+            show_levels=self.show_levels,
+            default_timeframe=self.default_timeframe,
+            show_overlay_on_start=self.show_overlay_on_start,
+            overlay_opacity=self.overlay_opacity,
+            ghost_opacity=self.ghost_opacity,
+            sound_enabled=self.sound_enabled,
+            active_group_crypto=group_id,
+            active_group_forex=self.active_group_forex,
+            suggest_regime_switch=self.suggest_regime_switch,
+            show_experimental_groups=self.show_experimental_groups,
+        )
 
     def normalized(self) -> UiPreferences:
         return UiPreferences(
@@ -102,6 +201,10 @@ class UiPreferences:
             overlay_opacity=max(0.70, min(1.0, float(self.overlay_opacity))),
             ghost_opacity=max(0.35, min(0.85, float(self.ghost_opacity))),
             sound_enabled=bool(self.sound_enabled),
+            active_group_crypto=str(self.active_group_crypto or "impulso_rapido"),
+            active_group_forex=str(self.active_group_forex or "impulso_rapido"),
+            suggest_regime_switch=bool(self.suggest_regime_switch),
+            show_experimental_groups=bool(self.show_experimental_groups),
         )
 
 
@@ -138,6 +241,18 @@ def load_ui_preferences(path: Path) -> UiPreferences:
             overlay_opacity=float(raw.get("overlay_opacity", defaults.overlay_opacity)),
             ghost_opacity=float(raw.get("ghost_opacity", defaults.ghost_opacity)),
             sound_enabled=bool(raw.get("sound_enabled", defaults.sound_enabled)),
+            active_group_crypto=str(
+                raw.get("active_group_crypto", defaults.active_group_crypto)
+            ),
+            active_group_forex=str(
+                raw.get("active_group_forex", defaults.active_group_forex)
+            ),
+            suggest_regime_switch=bool(
+                raw.get("suggest_regime_switch", defaults.suggest_regime_switch)
+            ),
+            show_experimental_groups=bool(
+                raw.get("show_experimental_groups", defaults.show_experimental_groups)
+            ),
         ).normalized()
     except (OSError, ValueError, TypeError):
         return UiPreferences()
@@ -208,6 +323,62 @@ class Settings:
     feeds: FeedsConfig
     backtest: BacktestSettings
     paper_trading: PaperTradingConfig
+    strategies: StrategiesCatalog = field(
+        default_factory=lambda: StrategiesCatalog(version=1, default_group="impulso_rapido", groups=())
+    )
+
+
+def load_strategies_catalog(strategies_path: Path | None = None) -> StrategiesCatalog:
+    """Único cargador tipado de config/strategies.yaml (inmutable)."""
+    root = default_project_root()
+    resolved = (strategies_path or root / "config" / "strategies.yaml").resolve()
+    if not resolved.exists():
+        return StrategiesCatalog(version=1, default_group="impulso_rapido", groups=())
+    raw = yaml.safe_load(resolved.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Formato YAML inválido en {resolved}")
+    groups_raw = raw.get("groups", [])
+    groups: list[StrategyGroupConfig] = []
+    for item in groups_raw:
+        if not isinstance(item, dict):
+            continue
+        guide_raw = item.get("guide", {}) or {}
+        members_raw = item.get("members", []) or []
+        groups.append(
+            StrategyGroupConfig(
+                id=str(item["id"]),
+                name=str(item["name"]),
+                tier=str(item.get("tier", "core")),
+                mode=str(item.get("mode", "pipeline")),
+                target_regimes=tuple(str(r) for r in item.get("target_regimes", ())),
+                ideal_markets=tuple(str(m) for m in item.get("ideal_markets", ())),
+                min_timeframe=str(item.get("min_timeframe", "1m")),
+                ideal_timeframes=tuple(str(tf) for tf in item.get("ideal_timeframes", ())),
+                requires_real_volume=bool(item.get("requires_real_volume", False)),
+                volume_fallback_for_forex=bool(item.get("volume_fallback_for_forex", True)),
+                required_indicators=tuple(str(k) for k in item.get("required_indicators", ())),
+                overlays=tuple(str(o) for o in item.get("overlays", ())),
+                members=tuple(
+                    StrategyMemberConfig(id=str(m["id"]), role=str(m.get("role", "FULL")))
+                    for m in members_raw
+                    if isinstance(m, dict)
+                ),
+                guide=StrategyGuideConfig(
+                    filter_step=str(guide_raw.get("filter_step", "")),
+                    zone_step=str(guide_raw.get("zone_step", "")),
+                    trigger_step=str(guide_raw.get("trigger_step", "")),
+                    where_to_use=str(guide_raw.get("where_to_use", "")),
+                    where_to_avoid=str(guide_raw.get("where_to_avoid", "")),
+                    risk_management=str(guide_raw.get("risk_management", "")),
+                    reading_tip=str(guide_raw.get("reading_tip", "")),
+                ),
+            )
+        )
+    return StrategiesCatalog(
+        version=int(raw.get("version", 1)),
+        default_group=str(raw.get("default_group", "impulso_rapido")),
+        groups=tuple(groups),
+    )
 
 
 def _require_section(raw: dict[str, Any], key: str) -> dict[str, Any]:
@@ -243,12 +414,14 @@ def load_settings(
     config_path: Path | None = None,
     *,
     env_path: Path | None = None,
+    strategies_path: Path | None = None,
 ) -> Settings:
-    """Única fuente de verdad: carga .env y config/settings.yaml con rutas portables."""
+    """Única fuente de verdad: carga .env, settings.yaml y strategies.yaml."""
     root = default_project_root()
     resolved_config = (config_path or root / "config" / "settings.yaml").resolve()
     resolved_env = (env_path or root / ".env").resolve()
     env_values = _parse_env_file(resolved_env)
+    strategies = load_strategies_catalog(strategies_path)
 
     raw = yaml.safe_load(resolved_config.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
@@ -354,4 +527,5 @@ def load_settings(
             risk_per_trade_pct=float(paper_raw["risk_per_trade_pct"]),
             auto_execute_signals=bool(paper_raw["auto_execute_signals"]),
         ),
+        strategies=strategies,
     )

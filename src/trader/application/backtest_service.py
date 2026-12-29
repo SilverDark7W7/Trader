@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import Protocol
 
 from trader.domain.backtest.models import BacktestConfig, BacktestResult
-from trader.domain.backtest.simulator import run_backtest
+from trader.domain.backtest.simulator import run_backtest, run_group_backtest
 from trader.domain.engine.rules import EngineParams
 from trader.domain.models import Candle
 from trader.ports.storage import CandleCache
@@ -78,3 +78,16 @@ def compare_variants(
 ) -> list[tuple[str, BacktestResult]]:
     """Ejecuta el mismo simulador sobre múltiples variantes de parámetros."""
     return [(name, run_backtest(candles, params, config)) for name, params in variants]
+
+
+def compare_groups(
+    candles: Sequence[Candle],
+    group_ids: Sequence[str],
+    engine_params: EngineParams,
+    config: BacktestConfig,
+) -> list[tuple[str, BacktestResult]]:
+    """Compara múltiples grupos/playbooks usando IndicatorHub + StrategyComposer sin look-ahead."""
+    return [
+        (gid, run_group_backtest(candles, gid, engine_params, config))
+        for gid in group_ids
+    ]

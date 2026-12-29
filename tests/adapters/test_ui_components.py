@@ -613,3 +613,54 @@ def test_live_position_banner_button_feedback_and_settings_banner() -> None:
     assert not dash._settings_widget._lbl_feedback.isHidden()
     assert "Guardado" in dash._settings_widget._btn_save.text()
     dash.close()
+
+
+def test_phase2_ui_group_selector_didactic_cards_and_dynamic_overlays() -> None:
+    from trader.domain.events import StrategyContextUpdated
+    from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+    candles = [_candle(i, 45_000.0 + i * 5.0) for i in range(60)]
+    vm.load_history("BTCUSDT", "15m", candles)
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m", "15m"])
+
+    # Tarjetas didácticas de los 5 grupos núcleo construidas desde config/strategies.yaml
+    assert len(dash._strategy_widget._card_widgets) == 5
+    assert dash._cmb_group.count() == 5
+
+    # Al cambiar a tendencia_institucional con Zona Dorada Fib, el gráfico activa SMA y caja Fib
+    selected: list[str] = []
+    dash.request_change_group.connect(selected.append)
+    dash._strategy_widget.request_activate_group.emit("tendencia_institucional")
+    assert selected == ["tendencia_institucional"]
+
+    ctx = StrategyContextUpdated(
+        symbol="BTCUSDT",
+        timeframe="15m",
+        group_id="tendencia_institucional",
+        regime="trending",
+        regime_reason="Mercado en TENDENCIA (ADX 28.0).",
+        mtf_timeframe="4h",
+        mtf_direction="alcista",
+        mtf_aligned=True,
+        recommendation_status="recomendado",
+        recommendation_reason="Ideal ahora en 15m.",
+        recommended_group_id="tendencia_institucional",
+        mentor_message="Esperando retroceso a Zona Dorada 0.50–0.618.",
+        volume_mode_note="",
+        overlays=(
+            ChartOverlay("sma_50", OverlayKind.SERIES, "SMA 50", "#38bdf8"),
+            ChartOverlay("sma_200", OverlayKind.SERIES, "SMA 200", "#a855f7"),
+            ChartOverlay("fib_golden_zone", OverlayKind.ZONE, "Zona Dorada", "#f59e0b", 45_100.0, 45_180.0),
+        ),
+        is_candle_closed=True,
+    )
+    vm.on_event(ctx)
+    assert "TRENDING" in dash._lbl_mtf_regime.text()
+    assert "4h" in dash._lbl_mtf_regime.text()
+    assert "A favor" in dash._lbl_mtf_regime.text()
+    assert dash._chart._fib_zone.isVisible()
+    assert dash._chart._overlay_curves["sma_50"].isVisible()
+    assert not dash._chart._overlay_curves["vwap"].isVisible()
+    dash.close()

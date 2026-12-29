@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -42,9 +43,10 @@ from trader.adapters.ui.theme import (
     signal_colors,
 )
 from trader.adapters.ui.view_model import AlertEntry, MarketViewModel
-from trader.config import Settings, UiPreferences
+from trader.config import Settings, StrategiesCatalog, UiPreferences, load_strategies_catalog
 from trader.domain.engine.rules import EngineParams
 from trader.domain.models import LatencyStatus, MarketType, Side, SignalStage
+from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
 
 
 def build_guidance_phrase(
@@ -140,6 +142,7 @@ class DashboardWindow(QMainWindow):
     request_toggle_favorite = Signal(str, str)
     request_quick_trade = Signal(str)
     request_close_active_trade = Signal(str)
+    request_change_group = Signal(str)
     request_preferences_changed = Signal(object)
     request_save_preferences = Signal(object)
     request_test_sound = Signal()
@@ -150,6 +153,7 @@ class DashboardWindow(QMainWindow):
         watchlist: Sequence[str],
         timeframes: Sequence[str],
         journal_widget: QWidget | None = None,
+        backtest_widget: QWidget | None = None,
         favorites: Sequence[tuple[str, str]] | None = None,
         engine_params: EngineParams | None = None,
         preferences: UiPreferences | None = None,
@@ -164,6 +168,13 @@ class DashboardWindow(QMainWindow):
         self._engine_params = engine_params or EngineParams()
         self._prefs: UiPreferences = (preferences or UiPreferences()).normalized()
         self._settings = settings
+        self._strategies_catalog: StrategiesCatalog = (
+            settings.strategies
+            if (settings is not None and settings.strategies.groups)
+            else load_strategies_catalog()
+        )
+        self._dismissed_suggestion_key: tuple[str, str] | None = None
+        self._suggested_group_id: str = ""
         self._catalog: list[AssetInfo] = default_catalog()
         self._favorites: list[tuple[str, str]] = (
             [(s.upper(), m.lower()) for s, m in favorites]
@@ -204,7 +215,17 @@ class DashboardWindow(QMainWindow):
         self._sidebar = self._build_sidebar()
         body.addWidget(self._sidebar, 0)
 
-        self._strategy_widget = StrategyOverviewWidget(self._engine_params, self._vm)
+        self._strategy_widget = StrategyOverviewWidget(
+            self._engine_params,
+            self._vm,
+            catalog=self._strategies_catalog,
+            suggest_regime_switch=self._prefs.suggest_regime_switch,
+            show_experimental=self._prefs.show_experimental_groups,
+        )
+        self._strategy_widget.request_activate_group.connect(self._on_group_selected_id)
+        self._strategy_widget.request_toggle_suggest_switch.connect(self._on_toggle_suggest_switch)
+        self._strategy_widget.request_toggle_experimental.connect(self._on_toggle_experimental_groups)
+
         self._settings_widget = SettingsWidget(
             self._prefs,
             settings=self._settings,
@@ -219,10 +240,12 @@ class DashboardWindow(QMainWindow):
         self._pages.addWidget(self._build_alerts_page())
         self._pages.addWidget(self._strategy_widget)
         self._pages.addWidget(
-            self._build_placeholder_page(
+            backtest_widget
+            if backtest_widget is not None
+            else self._build_placeholder_page(
                 "Backtesting Histórico",
                 "Ejecuta simulaciones reproducibles desde terminal: "
-                "uv run trader backtest --symbol BTCUSDT --timeframe 15m --days 120 --compare",
+                "uv run trader backtest --symbol BTCUSDT --timeframe 15m --days 120 --compare-groups",
             )
         )
         self._pages.addWidget(
@@ -470,28 +493,37 @@ class DashboardWindow(QMainWindow):
         chart_hdr.addWidget(self._lbl_loading)
         chart_hdr.addStretch(1)
 
-        self._btn_strategy_pill = QPushButton(" Estrategia: Tendencial EMA+RSI")
+        self._cmb_group = QComboBox()
+        self._cmb_group.setToolTip("Cambia el grupo/playbook activo (los overlays del gráfico se actualizan al instante).")
+        for g in self._strategies_catalog.groups:
+            if g.tier == "core" or self._prefs.show_experimental_groups:
+                self._cmb_group.addItem(g.name, g.id)
+        idx_g = self._cmb_group.findData(self._vm.active_group_id)
+        if idx_g >= 0:
+            self._cmb_group.setCurrentIndex(idx_g)
+        self._cmb_group.currentIndexChanged.connect(self._on_group_combo_changed)
+        chart_hdr.addWidget(self._cmb_group)
+
+        self._lbl_group_rec = QLabel("Recomendado")
+        self._lbl_group_rec.setStyleSheet(
+            f"color: {COLOR_GREEN}; border: 1px solid {COLOR_GREEN}; "
+            "border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 800;"
+        )
+        chart_hdr.addWidget(self._lbl_group_rec)
+
+        self._btn_strategy_pill = QPushButton(" Guía")
         self._btn_strategy_pill.setIcon(app_icon("strategy", ACCENT_CYAN))
         self._btn_strategy_pill.setIconSize(QSize(14, 14))
         self._btn_strategy_pill.setToolTip(
-            "Haz clic para ver los indicadores, parámetros y reglas que está usando el sistema."
+            "Abre las tarjetas didácticas ('Cómo se trabaja') de todos los playbooks."
         )
         self._btn_strategy_pill.setStyleSheet(
             f"QPushButton {{ background-color: rgba(56, 189, 248, 0.12); color: {ACCENT_CYAN}; "
-            f"border: 1px solid #263244; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700; }}"
+            f"border: 1px solid #263244; border-radius: 6px; padding: 4px 9px; font-size: 11px; font-weight: 700; }}"
             f"QPushButton:hover {{ border-color: {ACCENT_CYAN}; }}"
         )
         self._btn_strategy_pill.clicked.connect(lambda: self._select_page(2))
         chart_hdr.addWidget(self._btn_strategy_pill)
-
-        lbl_ema_fast = QLabel(f"— EMA {self._engine_params.ema_fast}")
-        lbl_ema_fast.setStyleSheet(f"color: {ACCENT_CYAN}; font-size: 11px; font-weight: 700;")
-        lbl_ema_fast.setToolTip(f"Media móvil rápida de {self._engine_params.ema_fast} velas.")
-        lbl_ema_slow = QLabel(f"— EMA {self._engine_params.ema_slow}")
-        lbl_ema_slow.setStyleSheet(f"color: {COLOR_AMBER}; font-size: 11px; font-weight: 700;")
-        lbl_ema_slow.setToolTip(f"Media móvil lenta de {self._engine_params.ema_slow} velas.")
-        chart_hdr.addWidget(lbl_ema_fast)
-        chart_hdr.addWidget(lbl_ema_slow)
 
         btn_center = QPushButton("Centrar")
         btn_center.setIcon(app_icon("center", TEXT_PRIMARY))
@@ -526,6 +558,32 @@ class DashboardWindow(QMainWindow):
             self._tf_buttons[tf] = btn
         tf_strip.addStretch(1)
         c_lay.addLayout(tf_strip)
+
+        # Banner no intrusivo de sugerencia de grupo al cambiar régimen (nunca cambia sin permiso)
+        self._regime_banner = QFrame()
+        self._regime_banner.setObjectName("Card")
+        self._regime_banner.setStyleSheet(
+            f"QFrame#Card {{ background-color: rgba(245, 158, 11, 0.12); "
+            f"border: 1px solid {COLOR_AMBER}; border-radius: 8px; }}"
+        )
+        rb_lay = QHBoxLayout(self._regime_banner)
+        rb_lay.setContentsMargins(10, 6, 10, 6)
+        rb_lay.setSpacing(8)
+        self._lbl_regime_suggest = QLabel("")
+        self._lbl_regime_suggest.setWordWrap(True)
+        self._lbl_regime_suggest.setStyleSheet(f"color: {COLOR_AMBER}; font-weight: 700; background: transparent;")
+        self._btn_accept_suggest = QPushButton("Cambiar ahora")
+        self._btn_accept_suggest.setStyleSheet(
+            f"background-color: rgba(245, 158, 11, 0.22); color: {COLOR_AMBER}; border: 1px solid {COLOR_AMBER}; font-weight: 800;"
+        )
+        self._btn_accept_suggest.clicked.connect(self._accept_regime_suggestion)
+        btn_ignore = QPushButton("Ignorar")
+        btn_ignore.clicked.connect(self._dismiss_regime_suggestion)
+        rb_lay.addWidget(self._lbl_regime_suggest, 1)
+        rb_lay.addWidget(self._btn_accept_suggest)
+        rb_lay.addWidget(btn_ignore)
+        self._regime_banner.hide()
+        c_lay.addWidget(self._regime_banner)
 
         # Banner de Posición Abierta en Vivo (aparece automáticamente al registrar compra/venta)
         self._position_banner = QFrame()
@@ -618,6 +676,22 @@ class DashboardWindow(QMainWindow):
             f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600; padding: 2px 4px;"
         )
         i_lay.addWidget(self._lbl_guidance)
+
+        self._lbl_mtf_regime = QLabel("Régimen: -- · MTF: --")
+        self._lbl_mtf_regime.setWordWrap(True)
+        self._lbl_mtf_regime.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_mtf_regime.setStyleSheet(
+            f"color: {ACCENT_CYAN}; background-color: #0f172a; border: 1px solid #263244; "
+            "border-radius: 6px; padding: 4px 6px; font-size: 11px; font-weight: 700;"
+        )
+        i_lay.addWidget(self._lbl_mtf_regime)
+
+        self._lbl_volume_mode = QLabel("")
+        self._lbl_volume_mode.setWordWrap(True)
+        self._lbl_volume_mode.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_volume_mode.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 11px;")
+        self._lbl_volume_mode.hide()
+        i_lay.addWidget(self._lbl_volume_mode)
 
         self._confl_bar = QProgressBar()
         self._confl_bar.setRange(0, 4)
@@ -846,6 +920,82 @@ class DashboardWindow(QMainWindow):
     def _on_fav_clicked(self) -> None:
         self.request_toggle_favorite.emit(self._active_market.value, self._vm.active_symbol)
 
+    def _on_group_combo_changed(self, _index: int) -> None:
+        gid = self._cmb_group.currentData()
+        if isinstance(gid, str) and gid:
+            self._on_group_selected_id(gid)
+
+    def _on_group_selected_id(self, group_id: str) -> None:
+        self.set_active_group(group_id)
+        self._regime_banner.hide()
+        self._chart.reset_series_focus()
+        self.request_change_group.emit(group_id)
+
+    def set_active_group(self, group_id: str) -> None:
+        self._vm.active_group_id = group_id
+        self._cmb_group.blockSignals(True)
+        idx = self._cmb_group.findData(group_id)
+        if idx >= 0:
+            self._cmb_group.setCurrentIndex(idx)
+        self._cmb_group.blockSignals(False)
+        self._strategy_widget.refresh_live()
+
+    def set_active_market_context(self, market: MarketType) -> None:
+        self._active_market = market
+        self._strategy_widget.set_market_context(market)
+
+    def _on_toggle_suggest_switch(self, enabled: bool) -> None:
+        self._prefs = UiPreferences(
+            font_size=self._prefs.font_size,
+            icon_size=self._prefs.icon_size,
+            sidebar_visible=self._prefs.sidebar_visible,
+            visible_bars=self._prefs.visible_bars,
+            show_grid=self._prefs.show_grid,
+            show_levels=self._prefs.show_levels,
+            default_timeframe=self._prefs.default_timeframe,
+            show_overlay_on_start=self._prefs.show_overlay_on_start,
+            overlay_opacity=self._prefs.overlay_opacity,
+            ghost_opacity=self._prefs.ghost_opacity,
+            sound_enabled=self._prefs.sound_enabled,
+            active_group_crypto=self._prefs.active_group_crypto,
+            active_group_forex=self._prefs.active_group_forex,
+            suggest_regime_switch=enabled,
+            show_experimental_groups=self._prefs.show_experimental_groups,
+        )
+        if not enabled:
+            self._regime_banner.hide()
+        self.request_save_preferences.emit(self._prefs)
+
+    def _on_toggle_experimental_groups(self, enabled: bool) -> None:
+        self._prefs = UiPreferences(
+            font_size=self._prefs.font_size,
+            icon_size=self._prefs.icon_size,
+            sidebar_visible=self._prefs.sidebar_visible,
+            visible_bars=self._prefs.visible_bars,
+            show_grid=self._prefs.show_grid,
+            show_levels=self._prefs.show_levels,
+            default_timeframe=self._prefs.default_timeframe,
+            show_overlay_on_start=self._prefs.show_overlay_on_start,
+            overlay_opacity=self._prefs.overlay_opacity,
+            ghost_opacity=self._prefs.ghost_opacity,
+            sound_enabled=self._prefs.sound_enabled,
+            active_group_crypto=self._prefs.active_group_crypto,
+            active_group_forex=self._prefs.active_group_forex,
+            suggest_regime_switch=self._prefs.suggest_regime_switch,
+            show_experimental_groups=enabled,
+        )
+        self.request_save_preferences.emit(self._prefs)
+
+    def _accept_regime_suggestion(self) -> None:
+        if self._suggested_group_id:
+            self._on_group_selected_id(self._suggested_group_id)
+
+    def _dismiss_regime_suggestion(self) -> None:
+        ctx = self._vm.strategy_context
+        if ctx is not None:
+            self._dismissed_suggestion_key = (ctx.regime, ctx.recommended_group_id)
+        self._regime_banner.hide()
+
     def _on_quick_trade_clicked(self, action: str) -> None:
         """Da confirmación visual inmediata en el botón y emite el registro de operación."""
         if action == "buy":
@@ -949,7 +1099,29 @@ class DashboardWindow(QMainWindow):
         markers = self._vm.active_markers()
         entry, sl, tp, is_pos = self._vm.active_levels_info()
         self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
-        self._chart.update_chart(candles, ema_f, ema_s, markers)
+
+        # Overlays dinámicos del grupo activo (solo calcula los que el grupo dibuja)
+        cfg = self._strategies_catalog.get(self._vm.active_group_id)
+        overlay_keys: set[str] = set(cfg.overlays) if cfg is not None else {"ema_20", "ema_50"}
+        fib_zone: tuple[float, float] | None = None
+        ctx = self._vm.strategy_context
+        if ctx is not None:
+            for ov in ctx.overlays:
+                if isinstance(ov, ChartOverlay):
+                    if ov.kind is OverlayKind.ZONE and ov.value_low is not None and ov.value_high is not None:
+                        fib_zone = (ov.value_low, ov.value_high)
+                    else:
+                        overlay_keys.add(ov.key)
+        overlay_series = self._vm.active_overlay_series(overlay_keys)
+        self._chart.update_chart(
+            candles,
+            ema_f,
+            ema_s,
+            markers,
+            overlay_series=overlay_series,
+            fib_zone=fib_zone,
+            group_id=self._vm.active_group_id,
+        )
         self._refresh_position_banner()
 
     def refresh_state(self) -> None:
@@ -1001,6 +1173,63 @@ class DashboardWindow(QMainWindow):
         entry, sl, tp, is_pos = self._vm.active_levels_info()
         self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
         self._refresh_position_banner()
+
+        # Actualizar contexto de estrategia, MTF, recomendación y mentor en vivo
+        ctx = self._vm.strategy_context
+        if ctx is not None:
+            rec_map = {
+                "recomendado": ("Recomendado ahora", COLOR_GREEN),
+                "cautela": ("Usar con cautela", COLOR_AMBER),
+                "no_recomendado": ("No recomendado aquí", COLOR_RED),
+                "esperar_volatilidad": ("Pausar volatilidad", COLOR_RED),
+            }
+            rec_txt, rec_col = rec_map.get(ctx.recommendation_status, ("Activo", ACCENT_CYAN))
+            self._lbl_group_rec.setText(rec_txt)
+            self._lbl_group_rec.setToolTip(ctx.recommendation_reason)
+            self._lbl_group_rec.setStyleSheet(
+                f"color: {rec_col}; border: 1px solid {rec_col}; "
+                "border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 800;"
+            )
+
+            mtf_txt = f"MTF {ctx.mtf_timeframe}: {ctx.mtf_direction.upper()}" if ctx.mtf_timeframe else "MTF: --"
+            if ctx.mtf_aligned is True:
+                mtf_txt += " (A favor)"
+                mtf_col = COLOR_GREEN
+            elif ctx.mtf_aligned is False:
+                mtf_txt += " (En contra)"
+                mtf_col = COLOR_AMBER
+            else:
+                mtf_col = ACCENT_CYAN
+            self._lbl_mtf_regime.setText(f"Régimen: {ctx.regime.upper()} · {mtf_txt}")
+            self._lbl_mtf_regime.setToolTip(ctx.regime_reason)
+            self._lbl_mtf_regime.setStyleSheet(
+                f"color: {mtf_col}; background-color: #0f172a; border: 1px solid {mtf_col}; "
+                "border-radius: 6px; padding: 4px 6px; font-size: 11px; font-weight: 700;"
+            )
+
+            if ctx.volume_mode_note:
+                self._lbl_volume_mode.setText(ctx.volume_mode_note)
+                self._lbl_volume_mode.show()
+            else:
+                self._lbl_volume_mode.hide()
+
+            # Sugerencia no intrusiva si el régimen recomienda otro grupo
+            if (
+                self._prefs.suggest_regime_switch
+                and ctx.recommendation_status in ("no_recomendado", "cautela")
+                and ctx.recommended_group_id
+                and ctx.recommended_group_id != ctx.group_id
+                and self._dismissed_suggestion_key != (ctx.regime, ctx.recommended_group_id)
+            ):
+                rec_cfg = self._strategies_catalog.get(ctx.recommended_group_id)
+                rec_name = rec_cfg.name if rec_cfg is not None else ctx.recommended_group_id
+                self._suggested_group_id = ctx.recommended_group_id
+                self._lbl_regime_suggest.setText(
+                    f"Régimen {ctx.regime.upper()}: se recomienda cambiar a '{rec_name}'. {ctx.recommendation_reason}"
+                )
+                self._regime_banner.show()
+            else:
+                self._regime_banner.hide()
 
         # Panel derecho cognitivo
         sig = self._vm.signal
@@ -1070,16 +1299,19 @@ class DashboardWindow(QMainWindow):
             price_ok = (sig.price > ema_f) if target_side is Side.BUY else (sig.price < ema_f)
             vol_ok = vol_ratio >= p.volume_multiplier
 
-            self._lbl_guidance.setText(
-                build_guidance_phrase(
-                    trend_ok=trend_ok,
-                    rsi_ok=rsi_ok,
-                    price_ok=price_ok,
-                    vol_ok=vol_ok,
-                    stage=sig.stage,
-                    side=target_side,
+            if ctx is not None and ctx.mentor_message:
+                self._lbl_guidance.setText(ctx.mentor_message)
+            else:
+                self._lbl_guidance.setText(
+                    build_guidance_phrase(
+                        trend_ok=trend_ok,
+                        rsi_ok=rsi_ok,
+                        price_ok=price_ok,
+                        vol_ok=vol_ok,
+                        stage=sig.stage,
+                        side=target_side,
+                    )
                 )
-            )
             self._pill_trend.set_state(
                 trend_ok,
                 f"EMA {p.ema_fast}: {format_price_label(ema_f)} | EMA {p.ema_slow}: {format_price_label(ema_s)}",

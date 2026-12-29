@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from trader.application.journal_service import JournalService
-from trader.domain.events import CandleUpdated, SignalConfirmed
+from trader.domain.events import (
+    CandleUpdated,
+    PaperPositionUpdated,
+    PaperTradeClosed,
+    SignalConfirmed,
+)
 from trader.domain.models import MarketType, Side, TradeRecord
 
 
@@ -30,9 +36,11 @@ class PaperTrader:
         journal: JournalService,
         config: PaperAccountConfig | None = None,
         market: MarketType = MarketType.CRYPTO,
+        publish: Callable[[object], None] | None = None,
     ) -> None:
         self._journal = journal
         self._cfg = config or PaperAccountConfig()
+        self._publish = publish or (lambda _evt: None)
         self.market = market
         self.enabled: bool = True
         self.balance: float = self._cfg.initial_balance
@@ -68,6 +76,13 @@ class PaperTrader:
             indicators_snapshot=indicators_snapshot,
         )
         self._open_positions[sym] = _PaperPosition(trade=trade, risk_amount=risk_amount)
+        self._publish(
+            PaperPositionUpdated(
+                trade=trade,
+                balance=self.balance,
+                open_count=len(self._open_positions),
+            )
+        )
         return trade
 
     def close_position(self, symbol: str, exit_price: float) -> TradeRecord | None:
@@ -82,6 +97,13 @@ class PaperTrader:
         )
         if closed.pnl is not None:
             self.balance += closed.pnl
+        self._publish(
+            PaperTradeClosed(
+                trade=closed,
+                balance=self.balance,
+                open_count=len(self._open_positions),
+            )
+        )
         return closed
 
     def handle(self, event: object) -> None:
@@ -131,3 +153,10 @@ class PaperTrader:
                 indicators_snapshot=sig.indicators,
             )
             self._open_positions[sym] = _PaperPosition(trade=trade, risk_amount=risk_amount)
+            self._publish(
+                PaperPositionUpdated(
+                    trade=trade,
+                    balance=self.balance,
+                    open_count=len(self._open_positions),
+                )
+            )

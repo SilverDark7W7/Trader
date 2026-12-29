@@ -1,4 +1,4 @@
-"""Hilo de datos asyncio (Thread 2) desacoplado del hilo principal Qt."""
+"""Hilo de datos asyncio (Thread 2) con StrategyComposer, MTF causal y cambio instantáneo de grupo."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 
 from trader.adapters.feeds.binance import wall_clock_ms
 from trader.adapters.feeds.factory import create_market_feed
+from trader.adapters.feeds.resampling import higher_timeframe_for
 from trader.application.live_monitor import LiveMonitor
 from trader.application.signal_service import SignalService
 from trader.config import Settings
@@ -17,12 +18,30 @@ from trader.domain.engine.rules import EngineParams
 from trader.domain.events import FeedStatusChanged
 from trader.domain.latency import LatencyTracker
 from trader.domain.models import Candle, FeedStatus, MarketType
+from trader.domain.strategies.recommender import GroupMetadata
 from trader.ports.bus import EventBus
 from trader.runtime import run_async
 
 
+def _groups_metadata_from(settings: Settings) -> tuple[GroupMetadata, ...]:
+    return tuple(
+        GroupMetadata(
+            id=g.id,
+            name=g.name,
+            tier=g.tier,
+            target_regimes=g.target_regimes,
+            ideal_markets=g.ideal_markets,
+            min_timeframe=g.min_timeframe,
+            ideal_timeframes=g.ideal_timeframes,
+            requires_real_volume=g.requires_real_volume,
+            volume_fallback_for_forex=g.volume_fallback_for_forex,
+        )
+        for g in settings.strategies.groups
+    )
+
+
 class DataWorkerThread:
-    """Ejecuta LiveMonitor + SignalService en un hilo dedicado con uvloop/winloop."""
+    """Ejecuta LiveMonitor + SignalService (IndicatorHub O(1) + MTF) en hilo dedicado."""
 
     def __init__(
         self,
@@ -33,6 +52,7 @@ class DataWorkerThread:
         timeframes: Sequence[str],
         market: MarketType = MarketType.CRYPTO,
         on_history: Callable[[str, str, list[Candle]], None] | None = None,
+        active_group_id: str = "impulso_rapido",
     ) -> None:
         self._settings = settings
         self._engine_params = engine_params
@@ -41,11 +61,21 @@ class DataWorkerThread:
         self._timeframes = tuple(timeframes)
         self._market = market
         self._on_history = on_history
+        self._active_group_id = active_group_id
 
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[object] | None = None
+        self._signal_service: SignalService | None = None
         self._stop_requested = threading.Event()
+
+    def set_active_group(self, group_id: str) -> None:
+        """Cambia el grupo activo de forma segura desde Qt sin reconectar el WebSocket."""
+        self._active_group_id = group_id
+        loop = self._loop
+        svc = self._signal_service
+        if loop is not None and svc is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(svc.set_active_group, group_id)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -79,7 +109,10 @@ class DataWorkerThread:
             publish=self._bus.publish,
             timer=time.perf_counter,
             history_capacity=self._settings.markets.history_candles,
+            group_id=self._active_group_id,
+            groups_metadata=_groups_metadata_from(self._settings),
         )
+        self._signal_service = signal_service
 
         def handle_history(sym: str, tf: str, candles: list[Candle]) -> None:
             signal_service.warmup(sym, tf, candles)
@@ -109,6 +142,19 @@ class DataWorkerThread:
             settings=self._settings,
             on_status=forward_status,
         )
+
+        # Descarga no bloqueante del contexto MTF superior (velas cerradas, 0 look-ahead)
+        primary_tf = self._timeframes[0] if self._timeframes else "5m"
+        higher_tf = higher_timeframe_for(primary_tf)
+        if higher_tf != primary_tf:
+            try:
+                mtf_candles = await feed.fetch_historical(self._symbol, higher_tf, 220)
+                signal_service.update_mtf_candles(self._symbol, higher_tf, mtf_candles)
+            except Exception as exc:
+                logging.getLogger("trader").debug(
+                    "MTF %s no disponible para %s: %s", higher_tf, self._symbol, exc
+                )
+
         monitor = LiveMonitor(
             feed=feed,
             tracker=tracker,

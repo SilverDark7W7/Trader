@@ -18,6 +18,24 @@ INTRADAY_TIMEFRAMES: tuple[str, ...] = (
     "1h",
 )
 
+MTF_HIGHER_TIMEFRAME: dict[str, str] = {
+    "1m": "15m",
+    "2m": "15m",
+    "3m": "15m",
+    "5m": "1h",
+    "10m": "1h",
+    "15m": "4h",
+    "30m": "4h",
+    "45m": "4h",
+    "1h": "4h",
+    "4h": "1d",
+}
+
+
+def higher_timeframe_for(timeframe: str) -> str:
+    """Devuelve la temporalidad superior causal (MTF) recomendada para operar `timeframe`."""
+    return MTF_HIGHER_TIMEFRAME.get(timeframe, "4h")
+
 TIMEFRAME_INTERVAL_MS: dict[str, int] = {
     "1m": 60_000,
     "2m": 120_000,

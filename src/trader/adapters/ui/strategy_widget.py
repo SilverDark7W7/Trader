@@ -1,20 +1,21 @@
-"""Vista clara de la estrategia activa, indicadores en uso y lecturas en vivo."""
+"""Pestaña Estrategia renovada: tarjetas didácticas ('Cómo se trabaja') desde strategies.yaml."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
 from trader.adapters.ui.chart_widget import format_price_label
-from trader.adapters.ui.icons import app_pixmap
+from trader.adapters.ui.icons import app_icon, app_pixmap
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
     BG_DARK,
@@ -25,22 +26,68 @@ from trader.adapters.ui.theme import (
     TEXT_PRIMARY,
 )
 from trader.adapters.ui.view_model import MarketViewModel
+from trader.config import StrategiesCatalog, StrategyGroupConfig, load_strategies_catalog
 from trader.domain.engine.rules import EngineParams
-from trader.domain.models import Side, SignalStage
+from trader.domain.models import MarketType, Side, SignalStage
+from trader.domain.regime.classifier import MarketRegime
+from trader.domain.strategies.recommender import (
+    GroupMetadata,
+    RecommendationStatus,
+    StrategyRecommender,
+)
+
+
+def _badge_style(status: RecommendationStatus) -> tuple[str, str]:
+    if status is RecommendationStatus.RECOMENDADO:
+        return "Recomendado ahora", COLOR_GREEN
+    if status is RecommendationStatus.CAUTELA:
+        return "Usar con cautela", COLOR_AMBER
+    if status is RecommendationStatus.ESPERAR_VOLATILIDAD:
+        return "Pausar (Volatilidad)", COLOR_RED
+    return "No recomendado aquí", COLOR_RED
 
 
 class StrategyOverviewWidget(QWidget):
-    """Muestra con total transparencia qué estrategia e indicadores usa el motor."""
+    """Muestra las tarjetas didácticas de los 5 grupos núcleo, régimen en vivo y lecturas."""
+
+    request_activate_group = Signal(str)
+    request_toggle_suggest_switch = Signal(bool)
+    request_toggle_experimental = Signal(bool)
 
     def __init__(
         self,
         engine_params: EngineParams,
         vm: MarketViewModel,
+        *,
+        catalog: StrategiesCatalog | None = None,
+        suggest_regime_switch: bool = True,
+        show_experimental: bool = False,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._params = engine_params
         self._vm = vm
+        self._catalog = catalog or load_strategies_catalog()
+        self._active_market = MarketType.CRYPTO
+        self._show_experimental = show_experimental
+
+        metas = tuple(
+            GroupMetadata(
+                id=g.id,
+                name=g.name,
+                tier=g.tier,
+                target_regimes=g.target_regimes,
+                ideal_markets=g.ideal_markets,
+                min_timeframe=g.min_timeframe,
+                ideal_timeframes=g.ideal_timeframes,
+                requires_real_volume=g.requires_real_volume,
+                volume_fallback_for_forex=g.volume_fallback_for_forex,
+            )
+            for g in self._catalog.groups
+        )
+        self._recommender = StrategyRecommender(metas)
+        self._groups_by_id: dict[str, StrategyGroupConfig] = {g.id: g for g in self._catalog.groups}
+        self._card_widgets: dict[str, dict[str, object]] = {}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -52,10 +99,10 @@ class StrategyOverviewWidget(QWidget):
 
         content = QWidget()
         lay = QVBoxLayout(content)
-        lay.setContentsMargins(6, 4, 6, 12)
+        lay.setContentsMargins(6, 4, 6, 16)
         lay.setSpacing(12)
 
-        # 1. Tarjeta principal: Identidad de la estrategia
+        # 1. Cabecera en vivo: Régimen + Controles de sugerencia/experimentales
         hero = QFrame()
         hero.setObjectName("Panel")
         h_lay = QVBoxLayout(hero)
@@ -66,60 +113,59 @@ class StrategyOverviewWidget(QWidget):
         top_row.setSpacing(8)
         hero_ico = QLabel()
         hero_ico.setPixmap(app_pixmap("strategy", ACCENT_CYAN, 22))
-        lbl_name = QLabel("Seguimiento de Tendencia con Confluencias (4/4)")
-        lbl_name.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 18px; font-weight: 800;")
-        badge = QLabel("TENDENCIAL · 2 ETAPAS · SIN REPAINT")
-        badge.setStyleSheet(
+        lbl_name = QLabel("Playbooks y Estrategias del Copiloto")
+        lbl_name.setObjectName("Title")
+        self._lbl_regime_pill = QLabel("RÉGIMEN: ANALIZANDO")
+        self._lbl_regime_pill.setStyleSheet(
             f"background-color: rgba(56, 189, 248, 0.16); color: {ACCENT_CYAN}; "
-            f"border: 1px solid {ACCENT_CYAN}; border-radius: 6px; padding: 3px 9px; "
-            "font-size: 11px; font-weight: 800;"
+            f"border: 1px solid {ACCENT_CYAN}; border-radius: 6px; padding: 3px 9px; font-weight: 800;"
         )
         top_row.addWidget(hero_ico)
         top_row.addWidget(lbl_name)
         top_row.addStretch(1)
-        top_row.addWidget(badge)
+        top_row.addWidget(self._lbl_regime_pill)
         h_lay.addLayout(top_row)
 
-        desc = QLabel(
-            "El motor busca movimientos con dirección clara apoyados por impulso sano y volumen real. "
-            "Primero te avisa en amarillo (PREPARANDO) cuando se alinean 3 de 4 condiciones en la vela en curso, "
-            "y solo CONFIRMA cuando la vela cierra oficialmente cumpliendo las 4 condiciones (sin repaint)."
-        )
-        desc.setWordWrap(True)
-        desc.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 13px; line-height: 1.4;")
-        h_lay.addWidget(desc)
-
         self._lbl_live_strip = QLabel("")
+        self._lbl_live_strip.setWordWrap(True)
         self._lbl_live_strip.setStyleSheet(
             f"background-color: #0f172a; color: {ACCENT_CYAN}; border: 1px solid #263244; "
             "border-radius: 6px; padding: 8px 12px; font-weight: 700;"
         )
         h_lay.addWidget(self._lbl_live_strip)
+
+        # Lecturas numéricas en vivo (compatibles con pruebas existentes y consulta rápida)
+        live_row = QHBoxLayout()
+        live_row.setSpacing(8)
+        self._lbl_live_ema = self._make_live_pill("EMA: esperando...")
+        self._lbl_live_rsi = self._make_live_pill("RSI: esperando...")
+        self._lbl_live_vol = self._make_live_pill("Vol: esperando...")
+        self._lbl_live_atr = self._make_live_pill("ATR: esperando...")
+        for lbl in (self._lbl_live_ema, self._lbl_live_rsi, self._lbl_live_vol, self._lbl_live_atr):
+            live_row.addWidget(lbl, 1)
+        h_lay.addLayout(live_row)
+
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(16)
+        self._chk_suggest = QCheckBox("Sugerir cambio automático al cambiar régimen")
+        self._chk_suggest.setChecked(suggest_regime_switch)
+        self._chk_suggest.toggled.connect(self.request_toggle_suggest_switch.emit)
+        self._chk_experimental = QCheckBox("Mostrar experimentales")
+        self._chk_experimental.setChecked(show_experimental)
+        self._chk_experimental.toggled.connect(self._on_toggle_experimental)
+        opts_row.addWidget(self._chk_suggest)
+        opts_row.addWidget(self._chk_experimental)
+        opts_row.addStretch(1)
+        h_lay.addLayout(opts_row)
         lay.addWidget(hero)
 
-        # 1.5 Guía clara de qué significa cada indicación en pantalla
-        stages_title = QLabel("Qué significa cada aviso del panel derecho (Cuándo entrar y cuándo esperar)")
-        stages_title.setObjectName("Title")
-        lay.addWidget(stages_title)
-
+        # 2. Guía rápida de los 3 estados del panel derecho
         stages_row = QHBoxLayout()
         stages_row.setSpacing(10)
         for st_title, st_color, st_body in (
-            (
-                "1. ESPERA (Gris)",
-                TEXT_MUTED,
-                "Menos de 3 condiciones alineadas. El mercado aún no da ventaja clara: solo observa y NO entres.",
-            ),
-            (
-                "2. CASI LISTO · COMPRA / VENTA (Ámbar)",
-                COLOR_AMBER,
-                "3/4 condiciones (o 4/4 con la vela todavía abierta). Prepárate y revisa SL/TP, pero ESPERA a que el reloj llegue a 00:00 para evitar mechas falsas.",
-            ),
-            (
-                "3. COMPRAR / VENDER AHORA (Verde / Rojo)",
-                COLOR_GREEN,
-                "La vela cerró oficialmente con 4/4 condiciones confirmadas (sin repaint). Aquí es la entrada según el plan, respetando siempre tu Stop Loss.",
-            ),
+            ("1. ESPERA (Gris)", TEXT_MUTED, "Menos de 3 condiciones alineadas: observa, NO entres."),
+            ("2. CASI LISTO (Ámbar)", COLOR_AMBER, "3/4 (o 4/4 intravela): prepárate, espera al cierre 00:00 para evitar mechas falsas."),
+            ("3. COMPRAR / VENDER AHORA", COLOR_GREEN, "Vela cerrada con 4/4 confirmadas (sin repaint): entrada según el plan respetando SL."),
         ):
             st_card = QFrame()
             st_card.setObjectName("Card")
@@ -128,8 +174,8 @@ class StrategyOverviewWidget(QWidget):
                 f"border-top: 3px solid {st_color}; border-radius: 8px; }}"
             )
             st_lay = QVBoxLayout(st_card)
-            st_lay.setContentsMargins(12, 10, 12, 10)
-            st_lay.setSpacing(5)
+            st_lay.setContentsMargins(10, 8, 10, 8)
+            st_lay.setSpacing(3)
             lbl_h = QLabel(st_title)
             lbl_h.setStyleSheet(f"color: {st_color}; font-weight: 800; background: transparent;")
             lbl_b = QLabel(st_body)
@@ -140,204 +186,242 @@ class StrategyOverviewWidget(QWidget):
             stages_row.addWidget(st_card, 1)
         lay.addLayout(stages_row)
 
-        # 2. Cuadrícula de los 4 indicadores activos
-        sec_title = QLabel("Indicadores que está usando el sistema (en tiempo real)")
-        sec_title.setObjectName("Title")
-        lay.addWidget(sec_title)
-
-        grid = QGridLayout()
-        grid.setSpacing(10)
-
-        p = self._params
-        rr = (
-            p.atr_target_multiplier / p.atr_stop_multiplier
-            if p.atr_stop_multiplier > 0
-            else 0.0
-        )
-
-        card_ema, self._lbl_live_ema = self._make_indicator_card(
-            icon_name="live",
-            title=f"1. Tendencia y Precio — EMA {p.ema_fast} y EMA {p.ema_slow}",
-            role="Medias móviles exponenciales (dirección del mercado)",
-            rule=(
-                f"Compra: EMA {p.ema_fast} > EMA {p.ema_slow} y precio por encima de EMA {p.ema_fast}.\n"
-                f"Venta: EMA {p.ema_fast} < EMA {p.ema_slow} y precio por debajo de EMA {p.ema_fast}."
-            ),
-            accent=ACCENT_CYAN,
-        )
-        card_rsi, self._lbl_live_rsi = self._make_indicator_card(
-            icon_name="rsi",
-            title=f"2. Fuerza / Impulso — RSI ({p.rsi_period})",
-            role="Índice de Fuerza Relativa (filtra entradas agotadas)",
-            rule=(
-                f"Compra: RSI entre {p.rsi_buy_min:.0f} y {p.rsi_buy_max:.0f} (impulso alcista sin sobrecompra).\n"
-                f"Venta: RSI entre {p.rsi_sell_min:.0f} y {p.rsi_sell_max:.0f} (impulso bajista sin sobreventa)."
-            ),
-            accent=COLOR_GREEN,
-        )
-        card_vol, self._lbl_live_vol = self._make_indicator_card(
-            icon_name="volume",
-            title=f"3. Participación — Volumen Relativo ({p.volume_period} velas)",
-            role="Compara el volumen actual contra su media móvil",
-            rule=(
-                f"Exige al menos {p.volume_multiplier:.1f}× el volumen promedio de las últimas "
-                f"{p.volume_period} velas para filtrar rupturas débiles o falsas."
-            ),
-            accent=COLOR_AMBER,
-        )
-        card_atr, self._lbl_live_atr = self._make_indicator_card(
-            icon_name="atr",
-            title=f"4. Volatilidad y Riesgo — ATR ({p.atr_period})",
-            role="Rango Verdadero Promedio (ajusta SL y TP al par)",
-            rule=(
-                f"Stop Loss sugerido: {p.atr_stop_multiplier:.1f}× ATR · "
-                f"Take Profit sugerido: {p.atr_target_multiplier:.1f}× ATR "
-                f"(relación beneficio/riesgo 1:{rr:.2f})."
-            ),
-            accent=COLOR_RED,
-        )
-
-        grid.addWidget(card_ema, 0, 0)
-        grid.addWidget(card_rsi, 0, 1)
-        grid.addWidget(card_vol, 1, 0)
-        grid.addWidget(card_atr, 1, 1)
-        lay.addLayout(grid)
-
-        # 3. Reglas de disparo, protecciones y guía de uso
-        rules_card = QFrame()
-        rules_card.setObjectName("Panel")
-        r_lay = QVBoxLayout(rules_card)
-        r_lay.setContentsMargins(16, 14, 16, 14)
-        r_lay.setSpacing(6)
-
-        lbl_rules_hdr = QLabel("Reglas de disparo, protecciones y cuándo usarla")
-        lbl_rules_hdr.setObjectName("Title")
-        r_lay.addWidget(lbl_rules_hdr)
-
-        bullet_lines = [
-            f"• Etapa 1 (PREPARANDO): se activa intravela con {p.min_confluences_preparing}/4 condiciones para que pongas atención.",
-            f"• Etapa 2 (CONFIRMADA): solo se dispara al cerrar la vela con {p.min_confluences_confirmed}/4 condiciones.",
-            f"• Cooldown anti-ruido: tras confirmar una señal, espera {p.cooldown_candles} velas cerradas antes de repetir en el mismo sentido.",
-            "• Dónde funciona mejor: mercados con tendencia clara (sesiones con liquidez).",
-            "• Cuándo tener cuidado: mercados laterales / en rango donde las EMAs se cruzan continuamente.",
-            "• Seguridad: modo 100% estudio, alertas y simulación (nunca ejecuta órdenes con dinero real).",
-        ]
-        lbl_bullets = QLabel("\n".join(bullet_lines))
-        lbl_bullets.setWordWrap(True)
-        lbl_bullets.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; line-height: 1.5;")
-        r_lay.addWidget(lbl_bullets)
-        lay.addWidget(rules_card)
+        # 3. Tarjetas didácticas de los grupos (alimentadas 100% desde config/strategies.yaml)
+        self._cards_container = QVBoxLayout()
+        self._cards_container.setSpacing(12)
+        lay.addLayout(self._cards_container)
         lay.addStretch(1)
 
         scroll.setWidget(content)
         outer.addWidget(scroll)
 
+        self._build_group_cards()
         self.refresh_live()
 
-    def _make_indicator_card(
-        self,
-        *,
-        icon_name: str,
-        title: str,
-        role: str,
-        rule: str,
-        accent: str,
-    ) -> tuple[QFrame, QLabel]:
-        card = QFrame()
-        card.setObjectName("Card")
-        card.setStyleSheet(
-            f"QFrame#Card {{ background-color: #192231; border: 1px solid #263244; "
-            f"border-left: 3px solid {accent}; border-radius: 8px; }}"
+    @staticmethod
+    def _make_live_pill(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; background-color: #0f172a; border: 1px solid #263244; "
+            "border-radius: 6px; padding: 5px 8px; font-weight: 700;"
         )
-        lay = QVBoxLayout(card)
-        lay.setContentsMargins(12, 10, 12, 10)
-        lay.setSpacing(5)
+        return lbl
 
-        title_row = QHBoxLayout()
-        title_row.setSpacing(6)
-        ico = QLabel()
-        ico.setStyleSheet("background: transparent;")
-        ico.setPixmap(app_pixmap(icon_name, accent, 18))
-        lbl_t = QLabel(title)
-        lbl_t.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 14px; font-weight: 800; background: transparent;")
-        title_row.addWidget(ico)
-        title_row.addWidget(lbl_t, 1)
-        lay.addLayout(title_row)
+    def set_market_context(self, market: MarketType) -> None:
+        self._active_market = market
+        self.refresh_live()
 
-        lbl_role = QLabel(role)
-        lbl_role.setStyleSheet(f"color: {accent}; font-size: 11px; font-weight: 700; background: transparent;")
-        lbl_rule = QLabel(rule)
-        lbl_rule.setWordWrap(True)
-        lbl_rule.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 12px; background: transparent;")
+    def _on_toggle_experimental(self, checked: bool) -> None:
+        self._show_experimental = checked
+        self.request_toggle_experimental.emit(checked)
+        for gid, refs in self._card_widgets.items():
+            cfg = self._groups_by_id.get(gid)
+            frame = refs["frame"]
+            if isinstance(frame, QFrame) and cfg is not None:
+                frame.setVisible(checked or cfg.tier == "core")
 
-        lbl_live = QLabel("En vivo: esperando velas...")
-        lbl_live.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        lbl_live.setStyleSheet(
-            f"color: {TEXT_PRIMARY}; background-color: #0f172a; border-radius: 5px; "
-            "padding: 5px 8px; font-size: 12px; font-weight: 700;"
-        )
+    def _build_group_cards(self) -> None:
+        for cfg in self._catalog.groups:
+            card = QFrame()
+            card.setObjectName("Panel")
+            c_lay = QVBoxLayout(card)
+            c_lay.setContentsMargins(16, 14, 16, 14)
+            c_lay.setSpacing(10)
 
-        lay.addWidget(lbl_role)
-        lay.addWidget(lbl_rule)
-        lay.addWidget(lbl_live)
-        return card, lbl_live
+            # 1. Encabezado + Insignia de recomendación + Botón Activar
+            hdr = QHBoxLayout()
+            hdr.setSpacing(10)
+            lbl_title = QLabel(cfg.name)
+            lbl_title.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 800; background: transparent;")
+            lbl_rec = QLabel("Recomendado ahora")
+            lbl_rec.setStyleSheet(
+                f"color: {COLOR_GREEN}; border: 1px solid {COLOR_GREEN}; border-radius: 6px; padding: 2px 8px; font-weight: 800;"
+            )
+            btn_act = QPushButton("Activar")
+            btn_act.setIcon(app_icon("confirm", ACCENT_CYAN))
+            btn_act.clicked.connect(lambda _c, gid=cfg.id: self.request_activate_group.emit(gid))
+            hdr.addWidget(lbl_title)
+            hdr.addWidget(lbl_rec)
+            hdr.addStretch(1)
+            hdr.addWidget(btn_act)
+            c_lay.addLayout(hdr)
+
+            lbl_rec_reason = QLabel("")
+            lbl_rec_reason.setWordWrap(True)
+            lbl_rec_reason.setObjectName("Muted")
+            c_lay.addWidget(lbl_rec_reason)
+
+            # 2. Bloque "Cómo se trabaja" (1. Filtro · 2. Zona · 3. Gatillo)
+            how_box = QFrame()
+            how_box.setObjectName("Card")
+            how_lay = QVBoxLayout(how_box)
+            how_lay.setContentsMargins(12, 10, 12, 10)
+            how_lay.setSpacing(4)
+            lbl_how_h = QLabel("Cómo se trabaja (Equipo: Filtro → Zona → Gatillo)")
+            lbl_how_h.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 800; background: transparent;")
+            lbl_how_body = QLabel(
+                f"1. Filtro: {cfg.guide.filter_step}\n"
+                f"2. Zona: {cfg.guide.zone_step}\n"
+                f"3. Gatillo: {cfg.guide.trigger_step}"
+            )
+            lbl_how_body.setWordWrap(True)
+            lbl_how_body.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
+            how_lay.addWidget(lbl_how_h)
+            how_lay.addWidget(lbl_how_body)
+            c_lay.addWidget(how_box)
+
+            # 3. Dónde usarla / Dónde evitarla + Qué dibuja y riesgo
+            meta_row = QHBoxLayout()
+            meta_row.setSpacing(10)
+
+            where_lbl = QLabel(
+                f"Dónde usarla: {cfg.guide.where_to_use}\n"
+                f"Dónde evitarla: {cfg.guide.where_to_avoid}"
+            )
+            where_lbl.setWordWrap(True)
+            where_lbl.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent;")
+
+            risk_lbl = QLabel(
+                f"Qué dibuja: {', '.join(cfg.overlays)}\n"
+                f"Gestión de riesgo: {cfg.guide.risk_management}"
+            )
+            risk_lbl.setWordWrap(True)
+            risk_lbl.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent;")
+
+            meta_row.addWidget(where_lbl, 1)
+            meta_row.addWidget(risk_lbl, 1)
+            c_lay.addLayout(meta_row)
+
+            # 4. Clave de lectura
+            tip_lbl = QLabel(f"Clave de lectura: {cfg.guide.reading_tip}")
+            tip_lbl.setWordWrap(True)
+            tip_lbl.setStyleSheet(
+                f"color: {COLOR_AMBER}; background-color: rgba(245, 158, 11, 0.10); "
+                "border-radius: 6px; padding: 6px 10px; font-weight: 600;"
+            )
+            c_lay.addWidget(tip_lbl)
+
+            if cfg.tier != "core" and not self._show_experimental:
+                card.hide()
+
+            self._cards_container.addWidget(card)
+            self._card_widgets[cfg.id] = {
+                "frame": card,
+                "badge": lbl_rec,
+                "reason": lbl_rec_reason,
+                "button": btn_act,
+            }
 
     def refresh_live(self) -> None:
-        """Actualiza los valores en vivo del par seleccionado desde el ViewModel."""
         sym = self._vm.active_symbol
         tf = self._vm.active_timeframe
         sig = self._vm.signal
+        ctx = self._vm.strategy_context
+        active_gid = self._vm.active_group_id
+        has_real_vol = self._active_market is MarketType.CRYPTO
+
+        regime_enum = MarketRegime.RANGING
+        if ctx is not None:
+            try:
+                regime_enum = MarketRegime(ctx.regime)
+            except ValueError:
+                regime_enum = MarketRegime.RANGING
+            self._lbl_regime_pill.setText(f"RÉGIMEN: {ctx.regime.upper()}")
+        else:
+            self._lbl_regime_pill.setText("RÉGIMEN: ANALIZANDO")
 
         if sig is None:
             self._lbl_live_strip.setText(
-                f"Activo actual: {sym} · {tf}  |  Estado: Esperando datos / calentamiento del motor"
+                f"Activo: {sym} · {tf} ({self._active_market.value.upper()})  |  Grupo activo: {active_gid}"
             )
-            self._lbl_live_ema.setText("En vivo: esperando velas...")
-            self._lbl_live_rsi.setText("En vivo: esperando velas...")
-            self._lbl_live_vol.setText("En vivo: esperando velas...")
-            self._lbl_live_atr.setText("En vivo: esperando velas...")
-            return
+            self._lbl_live_ema.setText("EMA: esperando velas...")
+            self._lbl_live_rsi.setText("RSI: esperando velas...")
+            self._lbl_live_vol.setText("Vol: esperando velas...")
+            self._lbl_live_atr.setText("ATR: esperando velas...")
+        else:
+            stage_txt = {
+                SignalStage.NEUTRAL: "ESPERA",
+                SignalStage.PREPARING: "PREPARANDO",
+                SignalStage.CONFIRMED: "CONFIRMADA",
+            }[sig.stage]
+            side_txt = "COMPRA" if sig.side is Side.BUY else ("VENTA" if sig.side is Side.SELL else "NEUTRAL")
+            self._lbl_live_strip.setText(
+                f"Activo: {sym} · {tf}  |  Precio: {format_price_label(sig.price)}  |  "
+                f"Grupo: {active_gid}  |  {stage_txt} ({side_txt} {sig.confluences}/{sig.max_confluences})"
+            )
+            ind = sig.indicators
+            ema_f = ind.get("ema_fast", 0.0)
+            ema_s = ind.get("ema_slow", 0.0)
+            rsi = ind.get("rsi", 0.0)
+            vol_ratio = ind.get("volume_ratio", 0.0)
+            atr = ind.get("atr", 0.0)
+            self._lbl_live_ema.setText(
+                f"EMA {self._params.ema_fast}={format_price_label(ema_f)} · EMA {self._params.ema_slow}={format_price_label(ema_s)}"
+            )
+            self._lbl_live_rsi.setText(f"RSI = {rsi:.1f}")
+            self._lbl_live_vol.setText(f"Vol = {vol_ratio:.2f}×")
+            self._lbl_live_atr.setText(f"ATR = {format_price_label(atr)}")
 
-        stage_txt = {
-            SignalStage.NEUTRAL: "ESPERA",
-            SignalStage.PREPARING: "PREPARANDO",
-            SignalStage.CONFIRMED: "CONFIRMADA",
-        }[sig.stage]
-        side_txt = (
-            "COMPRA" if sig.side is Side.BUY else ("VENTA" if sig.side is Side.SELL else "NEUTRAL")
-        )
-        self._lbl_live_strip.setText(
-            f"Activo actual: {sym} · {tf}  |  Precio: {format_price_label(sig.price)}  |  "
-            f"Estado: {stage_txt} ({side_txt} · {sig.confluences}/{sig.max_confluences})"
-        )
+        # Actualizar insignias de recomendación y botón ACTIVA en cada tarjeta
+        for gid, refs in self._card_widgets.items():
+            cfg = self._groups_by_id.get(gid)
+            if cfg is None:
+                continue
+            meta = GroupMetadata(
+                id=cfg.id,
+                name=cfg.name,
+                tier=cfg.tier,
+                target_regimes=cfg.target_regimes,
+                ideal_markets=cfg.ideal_markets,
+                min_timeframe=cfg.min_timeframe,
+                ideal_timeframes=cfg.ideal_timeframes,
+                requires_real_volume=cfg.requires_real_volume,
+                volume_fallback_for_forex=cfg.volume_fallback_for_forex,
+            )
+            rec = self._recommender.evaluate_group(
+                meta,
+                market=self._active_market,
+                has_real_volume=has_real_vol,
+                timeframe=tf,
+                regime=regime_enum,
+            )
+            badge_txt, badge_color = _badge_style(rec.status)
+            badge_lbl = refs["badge"]
+            reason_lbl = refs["reason"]
+            btn = refs["button"]
+            frame = refs["frame"]
 
-        ind = sig.indicators
-        ema_f = ind.get("ema_fast", 0.0)
-        ema_s = ind.get("ema_slow", 0.0)
-        rsi = ind.get("rsi", 0.0)
-        vol_ratio = ind.get("volume_ratio", 0.0)
-        atr = ind.get("atr", 0.0)
-
-        dir_txt = "Alcista (EMA rápida > lenta)" if ema_f > ema_s else "Bajista (EMA rápida < lenta)"
-        self._lbl_live_ema.setText(
-            f"En vivo: EMA {self._params.ema_fast}={format_price_label(ema_f)} · "
-            f"EMA {self._params.ema_slow}={format_price_label(ema_s)} ({dir_txt})"
-        )
-        self._lbl_live_rsi.setText(f"En vivo: RSI = {rsi:.1f}")
-        self._lbl_live_vol.setText(
-            f"En vivo: {vol_ratio:.2f}× respecto a media (requiere ≥ {self._params.volume_multiplier:.1f}×)"
-        )
-        self._lbl_live_atr.setText(f"En vivo: ATR = {format_price_label(atr)}")
+            if isinstance(badge_lbl, QLabel):
+                badge_lbl.setText(badge_txt)
+                badge_lbl.setStyleSheet(
+                    f"color: {badge_color}; border: 1px solid {badge_color}; "
+                    "border-radius: 6px; padding: 2px 8px; font-weight: 800; background: transparent;"
+                )
+            if isinstance(reason_lbl, QLabel):
+                reason_lbl.setText(rec.reason)
+            if isinstance(btn, QPushButton):
+                is_active = gid == active_gid
+                btn.setEnabled(not rec.hard_blocked and not is_active)
+                if is_active:
+                    btn.setText(" ✓ ACTIVA")
+                    btn.setStyleSheet(
+                        f"background-color: rgba(16, 185, 129, 0.22); color: {COLOR_GREEN}; "
+                        f"border: 1px solid {COLOR_GREEN}; font-weight: 800;"
+                    )
+                elif rec.hard_blocked:
+                    btn.setText("Solo Cripto")
+                    btn.setStyleSheet(f"color: {TEXT_MUTED};")
+                else:
+                    btn.setText(" Activar")
+                    btn.setStyleSheet("")
+            if isinstance(frame, QFrame):
+                border_c = COLOR_GREEN if gid == active_gid else "#263244"
+                frame.setStyleSheet(
+                    f"QFrame#Panel {{ background-color: #131a24; border: 1px solid {border_c}; border-radius: 10px; }}"
+                )
 
     def apply_font_size(self, font_size: int) -> None:
-        """Escala dinámicamente las lecturas en vivo según la preferencia de fuente."""
         px = max(11, min(22, int(font_size)))
-        live_style = (
-            f"color: {TEXT_PRIMARY}; background-color: #0f172a; border-radius: 5px; "
-            f"padding: 6px 8px; font-size: {max(11, px - 1)}px; font-weight: 700;"
-        )
-        for lbl in (self._lbl_live_ema, self._lbl_live_rsi, self._lbl_live_vol, self._lbl_live_atr):
-            lbl.setStyleSheet(live_style)
         self._lbl_live_strip.setStyleSheet(
             f"background-color: #0f172a; color: {ACCENT_CYAN}; border: 1px solid #263244; "
             f"border-radius: 6px; padding: 8px 12px; font-size: {px}px; font-weight: 700;"

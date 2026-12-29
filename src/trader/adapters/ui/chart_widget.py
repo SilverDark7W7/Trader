@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import datetime
 import math
+import time
 
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -147,6 +148,10 @@ class LiveChartWidget(QWidget):
         self._visible_bars = max(20, visible_bars)
         self._show_levels: bool = True
         self._last_series_key: tuple[str, str] | None = None
+        self._last_intrabar_paint_ts: float = 0.0
+        self._min_intrabar_interval_s: float = 1.0 / 12.0  # máx. ~12 FPS intravela
+        self._last_closed_count: int = 0
+        self._last_overlay_group: str = ""
         self._candles: list[Candle] = []
         self._levels: tuple[float | None, float | None, float | None] = (None, None, None)
         self._levels_is_position: bool = False
@@ -168,6 +173,33 @@ class LiveChartWidget(QWidget):
 
         self._ema_fast_curve = self._plot.plot(pen=pg.mkPen(ACCENT_CYAN, width=1.6), name="EMA rápida")
         self._ema_slow_curve = self._plot.plot(pen=pg.mkPen(COLOR_AMBER, width=1.6), name="EMA lenta")
+
+        # Overlays dinámicos adicionales (dibujados solo cuando el grupo activo los requiere)
+        self._overlay_curves: dict[str, pg.PlotDataItem] = {
+            "ema_20": self._ema_fast_curve,
+            "ema_50": self._ema_slow_curve,
+            "sma_50": self._plot.plot(pen=pg.mkPen("#38bdf8", width=1.7), name="SMA 50"),
+            "sma_200": self._plot.plot(pen=pg.mkPen("#a855f7", width=2.0), name="SMA 200"),
+            "bb_upper": self._plot.plot(pen=pg.mkPen("#94a3b8", width=1.2, style=Qt.PenStyle.DashLine)),
+            "bb_mid": self._plot.plot(pen=pg.mkPen("#38bdf8", width=1.2, style=Qt.PenStyle.DotLine)),
+            "bb_lower": self._plot.plot(pen=pg.mkPen("#94a3b8", width=1.2, style=Qt.PenStyle.DashLine)),
+            "kc_upper": self._plot.plot(pen=pg.mkPen("#f59e0b", width=1.2, style=Qt.PenStyle.DotLine)),
+            "kc_lower": self._plot.plot(pen=pg.mkPen("#f59e0b", width=1.2, style=Qt.PenStyle.DotLine)),
+            "vwap": self._plot.plot(pen=pg.mkPen("#f59e0b", width=1.8)),
+        }
+        for key, curve in self._overlay_curves.items():
+            if key not in ("ema_20", "ema_50"):
+                curve.hide()
+
+        # Zona sombreada causal para Zona Dorada Fibonacci (0.50–0.618)
+        self._fib_zone = pg.LinearRegionItem(
+            orientation="horizontal",
+            movable=False,
+            brush=pg.mkBrush(245, 158, 11, 36),
+            pen=pg.mkPen("#f59e0b", width=1.0, style=Qt.PenStyle.DotLine),
+        )
+        self._fib_zone.hide()
+        self._plot.addItem(self._fib_zone)
         self._buy_scatter = pg.ScatterPlotItem(
             size=12, symbol="t1", brush=pg.mkBrush(COLOR_GREEN), pen=pg.mkPen("#ffffff", width=0.8)
         )
@@ -325,8 +357,34 @@ class LiveChartWidget(QWidget):
         self._plot.setYRange(min_low - pad_y, max_high + pad_y, padding=0.0)
 
     def reset_series_focus(self) -> None:
-        """Fuerza re-enfoque automático en la próxima llegada de velas."""
+        """Fuerza re-enfoque automático y redibujado de overlays en la próxima llegada."""
         self._last_series_key = None
+        self._last_overlay_group = ""
+        self._last_intrabar_paint_ts = 0.0
+
+    def update_dynamic_overlays(
+        self,
+        overlay_series: dict[str, Sequence[float | None]],
+        *,
+        fib_zone: tuple[float, float] | None = None,
+    ) -> None:
+        """Dibuja únicamente los overlays del grupo activo (oculta el resto)."""
+        for key, curve in self._overlay_curves.items():
+            vals = overlay_series.get(key)
+            if vals:
+                xs = [i for i, v in enumerate(vals) if v is not None]
+                ys = [float(v) for v in vals if v is not None]
+                curve.setData(xs, ys)
+                curve.show()
+            else:
+                curve.setData([], [])
+                curve.hide()
+
+        if fib_zone is not None and fib_zone[1] > fib_zone[0]:
+            self._fib_zone.setRegion(fib_zone)
+            self._fib_zone.show()
+        else:
+            self._fib_zone.hide()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         self.fit_to_candles()
@@ -340,19 +398,47 @@ class LiveChartWidget(QWidget):
         markers: Sequence[ChartMarker],
         *,
         force_focus: bool = False,
+        overlay_series: dict[str, Sequence[float | None]] | None = None,
+        fib_zone: tuple[float, float] | None = None,
+        group_id: str = "",
     ) -> None:
         had_candles = bool(self._candles)
-        self._candles = list(candles)
+        new_candles = list(candles)
+        series_key = (
+            (new_candles[0].symbol.upper(), new_candles[0].timeframe)
+            if new_candles
+            else None
+        )
+        closed_count = sum(1 for c in new_candles if c.is_closed)
+        structure_changed = (
+            force_focus
+            or not had_candles
+            or series_key != self._last_series_key
+            or closed_count != self._last_closed_count
+            or (group_id and group_id != self._last_overlay_group)
+        )
+
+        # Throttling intravela: máx ~12 FPS cuando solo cambia el último precio
+        now = time.monotonic()
+        if not structure_changed and (now - self._last_intrabar_paint_ts) < self._min_intrabar_interval_s:
+            return
+        self._last_intrabar_paint_ts = now
+
+        self._candles = new_candles
         self._time_axis.set_timestamps([c.open_time_ms for c in self._candles])
         self._candles_item.set_candles(self._candles)
 
-        fx = [i for i, v in enumerate(ema_fast) if v is not None]
-        fy = [float(v) for v in ema_fast if v is not None]
-        self._ema_fast_curve.setData(fx, fy)
-
-        sx = [i for i, v in enumerate(ema_slow) if v is not None]
-        sy = [float(v) for v in ema_slow if v is not None]
-        self._ema_slow_curve.setData(sx, sy)
+        # Overlays pesados solo se recalculan/dibujan al cierre de vela o cambio de par/grupo
+        if structure_changed:
+            self._last_closed_count = closed_count
+            self._last_overlay_group = group_id
+            if overlay_series is not None:
+                self.update_dynamic_overlays(overlay_series, fib_zone=fib_zone)
+            else:
+                self.update_dynamic_overlays(
+                    {"ema_20": ema_fast, "ema_50": ema_slow},
+                    fib_zone=fib_zone,
+                )
 
         buy_pts = [{"pos": (m.index, m.price)} for m in markers if m.side is Side.BUY]
         sell_pts = [{"pos": (m.index, m.price)} for m in markers if m.side is Side.SELL]
@@ -368,7 +454,6 @@ class LiveChartWidget(QWidget):
         self._price_line.label.setFormat(format_price_label(last_price))
         self._price_line.show()
 
-        series_key = (self._candles[0].symbol.upper(), self._candles[0].timeframe)
         self._apply_bounds(self._candles)
         if force_focus or not had_candles or series_key != self._last_series_key:
             self._last_series_key = series_key

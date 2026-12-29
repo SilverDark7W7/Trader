@@ -1,7 +1,8 @@
-"""Adaptador SQLite completo en modo WAL (velas + trades + errores + revisiones diarias)."""
+"""Adaptador SQLite completo en modo WAL con escritor único en cola (cero locks Qt/asyncio)."""
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Sequence
 from datetime import date, datetime
 from pathlib import Path
@@ -70,32 +71,59 @@ CREATE TABLE IF NOT EXISTS favorites (
 
 
 class SqliteStorageRepository(SqliteCandleCache):
-    """Implementa StorageRepository completo sobre SQLite en modo WAL."""
+    """Implementa StorageRepository completo sobre SQLite WAL con SqliteWriter único."""
 
     def __init__(self, db_path: Path) -> None:
-        super().__init__(db_path)
-        self._conn.executescript(_JOURNAL_SCHEMA_SQL)
-        self._conn.commit()
+        super().__init__(db_path, extra_init_scripts=(_JOURNAL_SCHEMA_SQL,))
 
     def ensure_error_tags(self, tags: Sequence[str]) -> None:
         cleaned = [(t.strip(),) for t in tags if t.strip()]
         if not cleaned:
             return
-        with self._lock, self._conn:
-            self._conn.executemany(
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.executemany(
                 "INSERT OR IGNORE INTO error_tags (name) VALUES (?)",
                 cleaned,
             )
 
+        self._writer.submit(_write)
+
     def list_error_tags(self) -> list[str]:
-        with self._lock:
-            rows = self._conn.execute("SELECT name FROM error_tags ORDER BY name ASC").fetchall()
+        self._sync_for_read()
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                "SELECT name FROM error_tags ORDER BY name ASC"
+            ).fetchall()
         return [str(r[0]) for r in rows]
 
     def save_trade(self, trade: TradeRecord) -> None:
         indicators_json = orjson.dumps(trade.indicators_snapshot).decode("utf-8")
-        with self._lock, self._conn:
-            self._conn.execute(
+        cleaned_tags = [t.strip() for t in trade.error_tags if t.strip()]
+        params = (
+            trade.trade_id,
+            trade.market.value,
+            trade.symbol.upper(),
+            trade.timeframe,
+            trade.side.value,
+            trade.origin,
+            trade.opened_at.isoformat(),
+            trade.closed_at.isoformat() if trade.closed_at is not None else None,
+            trade.entry_price,
+            trade.stop_loss,
+            trade.take_profit,
+            trade.exit_price,
+            trade.pnl,
+            trade.r_multiple,
+            trade.execution_score,
+            trade.notes,
+            str(trade.before_screenshot) if trade.before_screenshot is not None else None,
+            str(trade.after_screenshot) if trade.after_screenshot is not None else None,
+            indicators_json,
+        )
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
                 """
                 INSERT OR REPLACE INTO trades (
                     trade_id, market, symbol, timeframe, side, origin,
@@ -104,51 +132,32 @@ class SqliteStorageRepository(SqliteCandleCache):
                     before_screenshot, after_screenshot, indicators_json
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    trade.trade_id,
-                    trade.market.value,
-                    trade.symbol.upper(),
-                    trade.timeframe,
-                    trade.side.value,
-                    trade.origin,
-                    trade.opened_at.isoformat(),
-                    trade.closed_at.isoformat() if trade.closed_at is not None else None,
-                    trade.entry_price,
-                    trade.stop_loss,
-                    trade.take_profit,
-                    trade.exit_price,
-                    trade.pnl,
-                    trade.r_multiple,
-                    trade.execution_score,
-                    trade.notes,
-                    str(trade.before_screenshot) if trade.before_screenshot is not None else None,
-                    str(trade.after_screenshot) if trade.after_screenshot is not None else None,
-                    indicators_json,
-                ),
+                params,
             )
-            self._conn.execute(
+            conn.execute(
                 "DELETE FROM trade_error_tags WHERE trade_id = ?",
                 (trade.trade_id,),
             )
-            cleaned_tags = [t.strip() for t in trade.error_tags if t.strip()]
             if cleaned_tags:
-                self._conn.executemany(
+                conn.executemany(
                     "INSERT OR IGNORE INTO error_tags (name) VALUES (?)",
                     [(t,) for t in cleaned_tags],
                 )
-                self._conn.executemany(
+                conn.executemany(
                     "INSERT OR IGNORE INTO trade_error_tags (trade_id, tag_name) VALUES (?, ?)",
                     [(trade.trade_id, t) for t in cleaned_tags],
                 )
 
-    def _tags_for_trade(self, trade_id: str) -> tuple[str, ...]:
-        rows = self._conn.execute(
+        self._writer.submit(_write)
+
+    def _tags_for_trade_locked(self, trade_id: str) -> tuple[str, ...]:
+        rows = self._read_conn.execute(
             "SELECT tag_name FROM trade_error_tags WHERE trade_id = ? ORDER BY tag_name ASC",
             (trade_id,),
         ).fetchall()
         return tuple(str(r[0]) for r in rows)
 
-    def _row_to_trade(self, row: tuple[object, ...]) -> TradeRecord:
+    def _row_to_trade_locked(self, row: tuple[object, ...]) -> TradeRecord:
         trade_id = str(row[0])
         raw_ind = orjson.loads(str(row[18])) if row[18] else {}
         indicators = {str(k): float(v) for k, v in raw_ind.items()} if isinstance(raw_ind, dict) else {}
@@ -171,48 +180,65 @@ class SqliteStorageRepository(SqliteCandleCache):
             notes=str(row[15] or ""),
             before_screenshot=Path(str(row[16])) if row[16] else None,
             after_screenshot=Path(str(row[17])) if row[17] else None,
-            error_tags=self._tags_for_trade(trade_id),
+            error_tags=self._tags_for_trade_locked(trade_id),
             indicators_snapshot=indicators,
         )
 
     def get_trade(self, trade_id: str) -> TradeRecord | None:
-        row = self._conn.execute(
-            """
-            SELECT trade_id, market, symbol, timeframe, side, origin,
-                   opened_at, closed_at, entry_price, stop_loss, take_profit,
-                   exit_price, pnl, r_multiple, execution_score, notes,
-                   before_screenshot, after_screenshot, indicators_json
-            FROM trades
-            WHERE trade_id = ?
-            """,
-            (trade_id,),
-        ).fetchone()
-        return self._row_to_trade(row) if row is not None else None
+        self._sync_for_read()
+        with self._read_lock:
+            row = self._read_conn.execute(
+                """
+                SELECT trade_id, market, symbol, timeframe, side, origin,
+                       opened_at, closed_at, entry_price, stop_loss, take_profit,
+                       exit_price, pnl, r_multiple, execution_score, notes,
+                       before_screenshot, after_screenshot, indicators_json
+                FROM trades
+                WHERE trade_id = ?
+                """,
+                (trade_id,),
+            ).fetchone()
+            return self._row_to_trade_locked(row) if row is not None else None
 
     def list_trades_by_day(self, day: date) -> list[TradeRecord]:
         return self.list_trades_range(day, day)
 
     def list_trades_range(self, start_day: date, end_day: date) -> list[TradeRecord]:
+        self._sync_for_read()
         start_prefix = start_day.isoformat()
         end_prefix = f"{end_day.isoformat()}T99:99:99"
-        rows = self._conn.execute(
-            """
-            SELECT trade_id, market, symbol, timeframe, side, origin,
-                   opened_at, closed_at, entry_price, stop_loss, take_profit,
-                   exit_price, pnl, r_multiple, execution_score, notes,
-                   before_screenshot, after_screenshot, indicators_json
-            FROM trades
-            WHERE opened_at >= ? AND opened_at <= ?
-            ORDER BY opened_at ASC
-            """,
-            (start_prefix, end_prefix),
-        ).fetchall()
-        return [self._row_to_trade(r) for r in rows]
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                """
+                SELECT trade_id, market, symbol, timeframe, side, origin,
+                       opened_at, closed_at, entry_price, stop_loss, take_profit,
+                       exit_price, pnl, r_multiple, execution_score, notes,
+                       before_screenshot, after_screenshot, indicators_json
+                FROM trades
+                WHERE opened_at >= ? AND opened_at <= ?
+                ORDER BY opened_at ASC
+                """,
+                (start_prefix, end_prefix),
+            ).fetchall()
+            return [self._row_to_trade_locked(r) for r in rows]
 
     def save_daily_review(self, review: DailyReview) -> None:
         top_errors_json = orjson.dumps([[k, v] for k, v in review.top_errors]).decode("utf-8")
-        with self._conn:
-            self._conn.execute(
+        params = (
+            review.review_date.isoformat(),
+            review.total_trades,
+            review.win_rate,
+            review.net_pnl,
+            review.avg_r,
+            review.plan_adherence_pct,
+            review.verdict.value,
+            top_errors_json,
+            review.reflection,
+            review.improvement_action,
+        )
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
                 """
                 INSERT OR REPLACE INTO daily_reviews (
                     review_date, total_trades, win_rate, net_pnl, avg_r,
@@ -220,31 +246,24 @@ class SqliteStorageRepository(SqliteCandleCache):
                     reflection, improvement_action
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    review.review_date.isoformat(),
-                    review.total_trades,
-                    review.win_rate,
-                    review.net_pnl,
-                    review.avg_r,
-                    review.plan_adherence_pct,
-                    review.verdict.value,
-                    top_errors_json,
-                    review.reflection,
-                    review.improvement_action,
-                ),
+                params,
             )
 
+        self._writer.submit(_write)
+
     def get_daily_review(self, day: date) -> DailyReview | None:
-        row = self._conn.execute(
-            """
-            SELECT review_date, total_trades, win_rate, net_pnl, avg_r,
-                   plan_adherence_pct, verdict, top_errors_json,
-                   reflection, improvement_action
-            FROM daily_reviews
-            WHERE review_date = ?
-            """,
-            (day.isoformat(),),
-        ).fetchone()
+        self._sync_for_read()
+        with self._read_lock:
+            row = self._read_conn.execute(
+                """
+                SELECT review_date, total_trades, win_rate, net_pnl, avg_r,
+                       plan_adherence_pct, verdict, top_errors_json,
+                       reflection, improvement_action
+                FROM daily_reviews
+                WHERE review_date = ?
+                """,
+                (day.isoformat(),),
+            ).fetchone()
         if row is None:
             return None
         raw_errors = orjson.loads(str(row[7])) if row[7] else []
@@ -263,17 +282,22 @@ class SqliteStorageRepository(SqliteCandleCache):
         )
 
     def save_favorites(self, items: Sequence[tuple[str, str]]) -> None:
-        with self._conn:
-            self._conn.execute("DELETE FROM favorites")
-            rows = [(sym.upper(), mkt.lower(), idx) for idx, (sym, mkt) in enumerate(items)]
+        rows = [(sym.upper(), mkt.lower(), idx) for idx, (sym, mkt) in enumerate(items)]
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM favorites")
             if rows:
-                self._conn.executemany(
+                conn.executemany(
                     "INSERT OR REPLACE INTO favorites (symbol, market, position) VALUES (?, ?, ?)",
                     rows,
                 )
 
+        self._writer.submit(_write)
+
     def load_favorites(self) -> list[tuple[str, str]]:
-        rows = self._conn.execute(
-            "SELECT symbol, market FROM favorites ORDER BY position ASC"
-        ).fetchall()
+        self._sync_for_read()
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                "SELECT symbol, market FROM favorites ORDER BY position ASC"
+            ).fetchall()
         return [(str(r[0]), str(r[1])) for r in rows]

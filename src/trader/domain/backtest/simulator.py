@@ -360,3 +360,202 @@ def run_backtest(
         trades=tuple(trades),
         equity_curve=tuple(equity_curve),
     )
+
+
+def run_group_backtest(
+    candles: Sequence[Candle],
+    group_id: str,
+    engine_params: EngineParams | None = None,
+    config: BacktestConfig | None = None,
+) -> BacktestResult:
+    """Simulador determinista sin look-ahead usando IndicatorHub + StrategyComposer."""
+    from trader.domain.strategies.composer import StrategyComposer
+
+    params = engine_params or EngineParams()
+    cfg = config or BacktestConfig()
+
+    closed = [c for c in candles if c.is_closed]
+    if not closed:
+        empty_metrics = compute_metrics([], [cfg.initial_capital], cfg.initial_capital)
+        return BacktestResult(
+            symbol="",
+            timeframe="",
+            candles_evaluated=0,
+            warmup_used=0,
+            start_ms=0,
+            end_ms=0,
+            config=cfg,
+            engine_params=params,
+            metrics=empty_metrics,
+            trades=(),
+            equity_curve=(cfg.initial_capital,),
+        )
+
+    symbol = closed[0].symbol.upper()
+    timeframe = closed[0].timeframe
+    if len(closed) <= cfg.warmup_candles:
+        empty_metrics = compute_metrics([], [cfg.initial_capital], cfg.initial_capital)
+        return BacktestResult(
+            symbol=symbol,
+            timeframe=timeframe,
+            candles_evaluated=0,
+            warmup_used=len(closed),
+            start_ms=closed[0].open_time_ms,
+            end_ms=closed[-1].close_time_ms,
+            config=cfg,
+            engine_params=params,
+            metrics=empty_metrics,
+            trades=(),
+            equity_curve=(cfg.initial_capital,),
+        )
+
+    composer = StrategyComposer(
+        symbol=symbol,
+        timeframe=timeframe,
+        group_id=group_id,
+        engine_params=params,
+        history_capacity=max(500, cfg.warmup_candles),
+    )
+    warmup_used = composer.warmup(closed[: cfg.warmup_candles])
+    eval_candles = closed[cfg.warmup_candles :]
+
+    half_spread = cfg.spread_bps / 20_000.0
+    commission_rate = cfg.commission_bps / 10_000.0
+
+    equity = cfg.initial_capital
+    equity_curve: list[float] = [equity]
+    trades: list[SimulatedTrade] = []
+    position: _OpenPosition | None = None
+    pending_signal: SignalSnapshot | None = None
+    next_trade_id = 1
+
+    for candle in eval_candles:
+        if position is None and pending_signal is not None and pending_signal.side is not None:
+            side = pending_signal.side
+            entry_fill = (
+                candle.open * (1.0 + half_spread)
+                if side is Side.BUY
+                else candle.open * (1.0 - half_spread)
+            )
+            atr = float(pending_signal.indicators.get("atr", 0.0))
+            raw_sl = pending_signal.indicators.get("stop_suggest")
+            raw_tp = pending_signal.indicators.get("target_suggest")
+            if raw_sl is not None and raw_tp is not None:
+                sl_offset = abs(pending_signal.price - raw_sl)
+                tp_offset = abs(raw_tp - pending_signal.price)
+                stop_loss = entry_fill - sl_offset if side is Side.BUY else entry_fill + sl_offset
+                take_profit = entry_fill + tp_offset if side is Side.BUY else entry_fill - tp_offset
+            else:
+                stop_loss = (
+                    entry_fill - atr * params.atr_stop_multiplier
+                    if side is Side.BUY
+                    else entry_fill + atr * params.atr_stop_multiplier
+                )
+                take_profit = (
+                    entry_fill + atr * params.atr_target_multiplier
+                    if side is Side.BUY
+                    else entry_fill - atr * params.atr_target_multiplier
+                )
+
+            sl_dist = abs(entry_fill - stop_loss)
+            risk_amount = equity * (cfg.risk_per_trade_pct / 100.0)
+            if sl_dist > 0.0 and risk_amount > 0.0 and equity > 0.0:
+                position = _OpenPosition(
+                    trade_id=next_trade_id,
+                    side=side,
+                    entry_time_ms=candle.open_time_ms,
+                    entry_price=entry_fill,
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                    quantity=risk_amount / sl_dist,
+                    risk_amount=risk_amount,
+                )
+                next_trade_id += 1
+            pending_signal = None
+
+        if position is not None:
+            position.bars_held += 1
+            if position.side is Side.BUY:
+                hit_sl = candle.low <= position.stop_loss
+                hit_tp = candle.high >= position.take_profit
+                sl_fill = position.stop_loss * (1.0 - half_spread)
+            else:
+                hit_sl = candle.high >= position.stop_loss
+                hit_tp = candle.low <= position.take_profit
+                sl_fill = position.stop_loss * (1.0 + half_spread)
+
+            if hit_sl:
+                trade = _close_position(
+                    position, symbol, timeframe, candle.close_time_ms, sl_fill, ExitReason.STOP_LOSS, commission_rate
+                )
+                trades.append(trade)
+                equity += trade.net_pnl
+                position = None
+            elif hit_tp:
+                trade = _close_position(
+                    position, symbol, timeframe, candle.close_time_ms, position.take_profit, ExitReason.TAKE_PROFIT, commission_rate
+                )
+                trades.append(trade)
+                equity += trade.net_pnl
+                position = None
+
+        confirmed = _extract_confirmed_signal(composer.on_candle(candle))
+
+        if position is not None:
+            exit_reason: ExitReason | None = None
+            if (
+                cfg.close_on_opposite_signal
+                and confirmed is not None
+                and confirmed.side is not None
+                and confirmed.side is not position.side
+            ):
+                exit_reason = ExitReason.OPPOSITE_SIGNAL
+                pending_signal = confirmed
+            elif cfg.max_hold_candles > 0 and position.bars_held >= cfg.max_hold_candles:
+                exit_reason = ExitReason.TIME_STOP
+
+            if exit_reason is not None:
+                close_fill = (
+                    candle.close * (1.0 - half_spread)
+                    if position.side is Side.BUY
+                    else candle.close * (1.0 + half_spread)
+                )
+                trade = _close_position(
+                    position, symbol, timeframe, candle.close_time_ms, close_fill, exit_reason, commission_rate
+                )
+                trades.append(trade)
+                equity += trade.net_pnl
+                position = None
+        elif confirmed is not None and confirmed.side is not None:
+            pending_signal = confirmed
+
+        equity_curve.append(equity)
+
+    if position is not None:
+        last_candle = eval_candles[-1]
+        close_fill = (
+            last_candle.close * (1.0 - half_spread)
+            if position.side is Side.BUY
+            else last_candle.close * (1.0 + half_spread)
+        )
+        trade = _close_position(
+            position, symbol, timeframe, last_candle.close_time_ms, close_fill, ExitReason.END_OF_DATA, commission_rate
+        )
+        trades.append(trade)
+        equity += trade.net_pnl
+        equity_curve[-1] = equity
+
+    metrics = compute_metrics(trades, equity_curve, cfg.initial_capital)
+    return BacktestResult(
+        symbol=symbol,
+        timeframe=timeframe,
+        candles_evaluated=len(eval_candles),
+        warmup_used=warmup_used,
+        start_ms=eval_candles[0].open_time_ms,
+        end_ms=eval_candles[-1].close_time_ms,
+        config=cfg,
+        engine_params=params,
+        metrics=metrics,
+        trades=tuple(trades),
+        equity_curve=tuple(equity_curve),
+    )

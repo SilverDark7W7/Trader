@@ -9,7 +9,13 @@ from datetime import datetime
 
 from PySide6.QtCore import QObject, Signal
 
-from trader.domain.engine.indicators import IncrementalEMA
+from trader.domain.engine.indicators import (
+    IncrementalBollinger,
+    IncrementalEMA,
+    IncrementalKeltner,
+    IncrementalVWAP,
+    RollingMean,
+)
 from trader.domain.events import (
     CandleUpdated,
     FeedStatusChanged,
@@ -18,6 +24,7 @@ from trader.domain.events import (
     SignalConfirmed,
     SignalEvaluated,
     SignalPreparing,
+    StrategyContextUpdated,
     TradeClosed,
     TradeRecorded,
 )
@@ -102,6 +109,8 @@ class MarketViewModel(QObject):
             status=LatencyStatus.OK,
         )
         self.signal: SignalSnapshot | None = None
+        self.strategy_context: StrategyContextUpdated | None = None
+        self.active_group_id: str = "impulso_rapido"
         self.active_position: TradeRecord | None = None
         self._open_positions: dict[str, TradeRecord] = {}
         self.ghost_mode: bool = False
@@ -205,6 +214,70 @@ class MarketViewModel(QObject):
             slow_vals.append(ema_s.update(c.close))
         return fast_vals, slow_vals
 
+    def active_overlay_series(
+        self,
+        overlay_keys: set[str],
+    ) -> dict[str, list[float | None]]:
+        """Calcula únicamente las series requeridas por los overlays del grupo activo."""
+        candles = self.active_candles()
+        if not candles or not overlay_keys:
+            return {}
+        out: dict[str, list[float | None]] = {}
+        if "ema_20" in overlay_keys:
+            ema_f = IncrementalEMA(self._ema_fast_period)
+            out["ema_20"] = [ema_f.update(c.close) for c in candles]
+        if "ema_50" in overlay_keys:
+            ema_s = IncrementalEMA(self._ema_slow_period)
+            out["ema_50"] = [ema_s.update(c.close) for c in candles]
+        if "sma_50" in overlay_keys:
+            s50 = RollingMean(50)
+            out["sma_50"] = [s50.update(c.close) for c in candles]
+        if "sma_200" in overlay_keys:
+            s200 = RollingMean(200)
+            out["sma_200"] = [s200.update(c.close) for c in candles]
+        if overlay_keys & {"bb_upper", "bb_mid", "bb_lower", "bollinger"}:
+            bb = IncrementalBollinger(20, 2.0)
+            u_vals: list[float | None] = []
+            m_vals: list[float | None] = []
+            l_vals: list[float | None] = []
+            for c in candles:
+                res = bb.update(c.close)
+                if res is None:
+                    m_vals.append(None)
+                    u_vals.append(None)
+                    l_vals.append(None)
+                else:
+                    m_vals.append(res[0])
+                    u_vals.append(res[1])
+                    l_vals.append(res[2])
+            if "bb_upper" in overlay_keys or "bollinger" in overlay_keys:
+                out["bb_upper"] = u_vals
+            if "bb_mid" in overlay_keys or "bollinger" in overlay_keys:
+                out["bb_mid"] = m_vals
+            if "bb_lower" in overlay_keys or "bollinger" in overlay_keys:
+                out["bb_lower"] = l_vals
+        if overlay_keys & {"kc_upper", "kc_lower", "keltner"}:
+            kc = IncrementalKeltner(20, 14, 1.5)
+            ku_vals: list[float | None] = []
+            kl_vals: list[float | None] = []
+            for c in candles:
+                res = kc.update(c.high, c.low, c.close)
+                if res is None:
+                    ku_vals.append(None)
+                    kl_vals.append(None)
+                else:
+                    ku_vals.append(res[1])
+                    kl_vals.append(res[2])
+            out["kc_upper"] = ku_vals
+            out["kc_lower"] = kl_vals
+        if "vwap" in overlay_keys:
+            vw = IncrementalVWAP()
+            out["vwap"] = [
+                vw.update(c.open_time_ms, c.high, c.low, c.close, c.volume)
+                for c in candles
+            ]
+        return out
+
     def active_markers(self) -> list[ChartMarker]:
         candles = self.active_candles()
         raw = self._markers.get((self.active_symbol, self.active_timeframe))
@@ -277,6 +350,15 @@ class MarketViewModel(QObject):
             if key == (self.active_symbol, self.active_timeframe):
                 self.candles_changed.emit()
             self.state_changed.emit()
+            return
+
+        if isinstance(event, StrategyContextUpdated):
+            if event.symbol.upper() == self.active_symbol and event.timeframe == self.active_timeframe:
+                self.strategy_context = event
+                self.active_group_id = event.group_id
+                if event.is_candle_closed:
+                    self.candles_changed.emit()
+                self.state_changed.emit()
             return
 
         if isinstance(event, SignalEvaluated):

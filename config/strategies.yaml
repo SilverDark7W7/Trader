@@ -1,0 +1,138 @@
+# Catálogo declarativo de grupos/playbooks de estrategias (cargado únicamente por src/trader/config.py)
+version: 1
+default_group: impulso_rapido
+
+groups:
+  - id: impulso_rapido
+    name: "Impulso Rápido (EMA + RSI)"
+    tier: core
+    mode: pipeline
+    target_regimes: [trending]
+    ideal_markets: [crypto, forex]
+    min_timeframe: 1m
+    ideal_timeframes: [1m, 3m, 5m, 15m]
+    requires_real_volume: false
+    volume_fallback_for_forex: true
+    required_indicators: [ema_20, ema_50, rsi_14, atr_14, volume_20, adx_14]
+    overlays: [ema_20, ema_50]
+    members:
+      - id: ema_trend
+        role: FULL
+    guide:
+      filter_step: "EMA 20 arriba de EMA 50 (compra) o abajo (venta) con tendencia limpia."
+      zone_step: "Precio respetando el lado correcto de la EMA 20 sin alejarse en exceso."
+      trigger_step: "RSI sano (50–70 compra / 30–50 venta) + volumen >= 1.5× en Cripto o expansión de cuerpo/rango vs ATR en Forex."
+      where_to_use: "Cripto y Forex en 1m, 3m, 5m y 15m cuando el mercado tiene dirección clara (régimen TENDENCIA)."
+      where_to_avoid: "Evitar en mercados laterales/rango (ADX < 20) donde las EMAs se cruzan constantemente."
+      risk_management: "Stop Loss automático a 1.5× ATR y Take Profit a 3.0× ATR (R:R 1:2.0)."
+      reading_tip: "Si el panel dice 'CASI LISTO', espera el cierre de la vela (00:00) para evitar entrar en mechas falsas."
+
+  - id: tendencia_institucional
+    name: "Tendencia Institucional (SMA + Fibonacci)"
+    tier: core
+    mode: pipeline
+    target_regimes: [trending]
+    ideal_markets: [crypto, forex]
+    min_timeframe: 5m
+    ideal_timeframes: [15m, 30m, 1h]
+    requires_real_volume: false
+    volume_fallback_for_forex: true
+    required_indicators: [sma_50, sma_200, rsi_14, atr_14, adx_14, swing_fib]
+    overlays: [sma_50, sma_200, fib_golden_zone]
+    members:
+      - id: sma_50_200_macro
+        role: FILTER
+      - id: fib_pullback
+        role: SETUP
+      - id: rejection_rsi_trigger
+        role: TRIGGER
+    guide:
+      filter_step: "SMA 50 alineada respecto a SMA 200 define el sesgo macro institucional."
+      zone_step: "Retroceso limpio a la Zona Dorada Fibonacci causal (0.50 – 0.618) sobre un impulso >= 2.5× ATR."
+      trigger_step: "Vela de rechazo a favor de la tendencia + giro de RSI saliendo de la corrección."
+      where_to_use: "Cripto y Forex en 15m, 30m y 1h durante tendencias bien estructuradas."
+      where_to_avoid: "Evitar en 1m–3m (exceso de ruido) y en mercados laterales sin impulsos definidos."
+      risk_management: "SL detrás del nivel 0.786 de Fibonacci (o 1.5× ATR); TP a 2R o extremo del impulso."
+      reading_tip: "Un pivote Fibonacci solo se dibuja tras confirmar k=3 velas posteriores: jamás se repinta hacia atrás."
+
+  - id: cazador_rangos
+    name: "Cazador de Rangos (Bollinger + RSI)"
+    tier: core
+    mode: pipeline
+    target_regimes: [ranging]
+    ideal_markets: [crypto, forex]
+    min_timeframe: 5m
+    ideal_timeframes: [5m, 15m, 30m]
+    requires_real_volume: false
+    volume_fallback_for_forex: true
+    required_indicators: [bollinger, rsi_14, atr_14, adx_14]
+    overlays: [bollinger]
+    members:
+      - id: range_adx_filter
+        role: FILTER
+      - id: bollinger_reversion
+        role: SETUP
+      - id: rsi_extreme_trigger
+        role: TRIGGER
+    guide:
+      filter_step: "ADX < 20 confirma mercado en rango lateral sin tendencia dominante."
+      zone_step: "El precio toca o perfora la banda extrema de Bollinger (20, 2)."
+      trigger_step: "RSI extremo (< 30 en suelo / > 70 en techo) y cierre devolviéndose hacia dentro de la banda."
+      where_to_use: "Sesiones tranquilas o consolidaciones laterales en 5m, 15m y 30m (Cripto y Forex)."
+      where_to_avoid: "NUNCA usar en tendencias fuertes (ADX >= 22) ni en noticias de alta volatilidad."
+      risk_management: "SL a 1.3× ATR más allá de la banda; TP hacia la banda central (media 20)."
+      reading_tip: "Si el ADX sube por encima de 22, el rango puede romperse: cambia a un grupo tendencial."
+
+  - id: ruptura_volatilidad
+    name: "Ruptura de Volatilidad (Squeeze)"
+    tier: core
+    mode: pipeline
+    target_regimes: [squeeze, trending]
+    ideal_markets: [crypto, forex]
+    min_timeframe: 5m
+    ideal_timeframes: [5m, 15m, 30m, 1h]
+    requires_real_volume: false
+    volume_fallback_for_forex: true
+    required_indicators: [bollinger, keltner, sma_200, atr_14, volume_20, adx_14]
+    overlays: [bollinger, keltner, sma_200]
+    members:
+      - id: squeeze_compression
+        role: FILTER
+      - id: squeeze_breakout
+        role: TRIGGER
+    guide:
+      filter_step: "Bandas de Bollinger comprimidas dentro de los canales de Keltner (20, 1.5) acumulan energía."
+      zone_step: "Sesgo direccional alineado con SMA 200 o la temporalidad superior (MTF)."
+      trigger_step: "Cierre decisivo fuera de Bollinger/Keltner con volumen >= 1.5× (Cripto) o expansión >= 1.4× ATR (Forex)."
+      where_to_use: "Antes de aperturas de sesión o tras pausas estrechas en 5m, 15m, 30m y 1h."
+      where_to_avoid: "Cuando el mercado ya explotó y lleva varias velas extendidas (riesgo de comprar techo)."
+      risk_management: "SL al otro lado de la media central (1.5× ATR); TP a 3.0× ATR acompañando la expansión."
+      reading_tip: "Busca compresión limpia primero; una ruptura sin volumen/expansión suele ser falsa."
+
+  - id: flujo_intradia_vwap
+    name: "Flujo Intradía (VWAP + Pivotes)"
+    tier: core
+    mode: pipeline
+    target_regimes: [trending, ranging]
+    ideal_markets: [crypto]
+    min_timeframe: 1m
+    ideal_timeframes: [1m, 3m, 5m, 15m]
+    requires_real_volume: true
+    volume_fallback_for_forex: false
+    required_indicators: [vwap, ema_20, atr_14, volume_20, adx_14, swing_fib]
+    overlays: [vwap, ema_20]
+    members:
+      - id: vwap_bias_filter
+        role: FILTER
+      - id: vwap_retest_setup
+        role: SETUP
+      - id: volume_ema_trigger
+        role: TRIGGER
+    guide:
+      filter_step: "VWAP intradía (reinicio diario UTC) marca el precio justo institucional del día."
+      zone_step: "Retesteo limpio al VWAP o a un pivote confirmado manteniendo el sesgo intradía."
+      trigger_step: "Alineación con EMA 20 y confirmación obligatoria con volumen real >= 1.5×."
+      where_to_use: "Exclusivo para Cripto (Binance) con volumen real de exchange en 1m, 3m, 5m y 15m."
+      where_to_avoid: "Bloqueado en Forex (feeds sin volumen real centralizado) y en baja liquidez."
+      risk_management: "SL ajustado detrás del VWAP (1.4× ATR); TP a 2.8× ATR."
+      reading_tip: "Si cambias a un par Forex, Trader cambiará automáticamente a un grupo compatible."

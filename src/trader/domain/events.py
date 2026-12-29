@@ -72,3 +72,39 @@ class AntiTiltAlert:
     reason: str
     consecutive_losses: int
     session_flags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PaperPositionUpdated:
+    trade: TradeRecord
+    balance: float
+    open_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class PaperTradeClosed:
+    trade: TradeRecord
+    balance: float
+    open_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyContextUpdated:
+    """Instantánea inmutable del régimen, MTF, grupo activo y overlays para la UI."""
+
+    symbol: str
+    timeframe: str
+    group_id: str
+    regime: str
+    regime_reason: str
+    mtf_timeframe: str
+    mtf_direction: str
+    mtf_aligned: bool | None
+    recommendation_status: str
+    recommendation_reason: str
+    recommended_group_id: str
+    mentor_message: str
+    volume_mode_note: str = ""
+    overlays: tuple[object, ...] = ()
+    votes: tuple[object, ...] = ()
+    is_candle_closed: bool = False

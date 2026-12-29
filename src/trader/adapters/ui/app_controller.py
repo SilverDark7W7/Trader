@@ -15,8 +15,9 @@ from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.storage.signal_log import JsonlSignalLogger
 from trader.adapters.storage.sqlite import SqliteStorageRepository
+from trader.adapters.ui.backtest_widget import BacktestWidget
 from trader.adapters.ui.dashboard_window import DashboardWindow
-from trader.adapters.ui.data_thread import DataWorkerThread
+from trader.adapters.ui.data_thread import DataWorkerThread, _groups_metadata_from
 from trader.adapters.ui.hotkeys import GlobalHotkeys
 from trader.adapters.ui.journal_widget import JournalWidget
 from trader.adapters.ui.overlay_window import OverlayWindow
@@ -26,10 +27,15 @@ from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
 from trader.application.journal_service import JournalService
 from trader.application.paper_trader import PaperAccountConfig, PaperTrader
 from trader.config import Settings, UiPreferences, load_ui_preferences, save_ui_preferences
+from trader.domain.backtest.models import BacktestConfig
 from trader.domain.engine.rules import EngineParams
+from trader.domain.regime.classifier import MarketRegime
+from trader.domain.strategies.recommender import StrategyRecommender
 from trader.domain.events import (
     AntiTiltAlert,
     LatencyUpdated,
+    PaperPositionUpdated,
+    PaperTradeClosed,
     SignalConfirmed,
     SignalPreparing,
     TradeClosed,
@@ -127,10 +133,11 @@ def run_desktop_ui(
             auto_execute_signals=settings.paper_trading.auto_execute_signals,
         ),
         market=market,
+        publish=bus.publish,
     )
     paper_trader.enabled = enable_paper
-    # Ejecutar PaperTrader en el hilo principal Qt (evita contención/cruce de hilo SQLite)
-    bridge.event_received.connect(paper_trader.handle, Qt.ConnectionType.QueuedConnection)
+    # PaperTrader corre en el hilo de datos (bus) y escribe sin bloquear vía SqliteWriter
+    bus.subscribe(object, paper_trader.handle)
 
     overlay = OverlayWindow(vm)
     overlay.apply_preferences(ui_prefs)
@@ -168,7 +175,48 @@ def run_desktop_ui(
             vm.status_message.emit(f"Error al capturar región: {exc}")
             return None
 
+    prefs_holder: list[UiPreferences] = [ui_prefs]
+    recommender = StrategyRecommender(_groups_metadata_from(settings))
+
+    def resolve_valid_group(target_market: MarketType, desired_gid: str, tf: str) -> tuple[str, str]:
+        cfg = settings.strategies.get(desired_gid)
+        has_real_vol = target_market is MarketType.CRYPTO
+        if cfg is not None and cfg.requires_real_volume and not has_real_vol:
+            best = recommender.best_group_id(
+                market=target_market,
+                has_real_volume=False,
+                timeframe=tf,
+                regime=MarketRegime.TRENDING,
+            )
+            best_cfg = settings.strategies.get(best)
+            best_name = best_cfg.name if best_cfg is not None else best
+            return (
+                best,
+                f"'{cfg.name}' requiere volumen real (solo Cripto). Cambiado automáticamente a '{best_name}' para Forex.",
+            )
+        return (desired_gid if cfg is not None else settings.strategies.default_group), ""
+
+    initial_gid, _ = resolve_valid_group(
+        market, ui_prefs.active_group_for(market.value), active_tf
+    )
+    vm.active_group_id = initial_gid
+
     journal_widget = JournalWidget(journal_service, vm, capture_cb=perform_capture)
+    backtest_widget = BacktestWidget(
+        vm=vm,
+        db_path=settings.storage.db_path,
+        engine_params=engine_params,
+        backtest_config=BacktestConfig(
+            initial_capital=settings.backtest.initial_capital,
+            risk_per_trade_pct=settings.backtest.risk_per_trade_pct,
+            commission_bps=settings.backtest.commission_bps,
+            spread_bps=settings.backtest.spread_bps,
+            max_hold_candles=settings.backtest.max_hold_candles,
+            close_on_opposite_signal=settings.backtest.close_on_opposite_signal,
+            warmup_candles=settings.backtest.warmup_candles,
+        ),
+        group_names={g.id: g.name for g in settings.strategies.groups},
+    )
     watchlist = tuple(dict.fromkeys((*settings.markets.watchlist, *settings.feeds.forex.watchlist)))
     saved_favs = repo.load_favorites()
     if not saved_favs:
@@ -181,11 +229,14 @@ def run_desktop_ui(
         watchlist,
         active_tfs,
         journal_widget=journal_widget,
+        backtest_widget=backtest_widget,
         favorites=saved_favs,
         engine_params=engine_params,
         preferences=ui_prefs,
         settings=settings,
     )
+    dashboard.set_active_market_context(market)
+    dashboard.set_active_group(initial_gid)
     dashboard.toggle_sidebar(ui_prefs.sidebar_visible)
     dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
     history_bridge.catalog_loaded.connect(dashboard.set_catalog, Qt.ConnectionType.QueuedConnection)
@@ -212,7 +263,10 @@ def run_desktop_ui(
         threading.Thread(target=_load_catalog_bg, name="trader-catalog", daemon=True).start()
 
     def refresh_paper_ui(event: object) -> None:
-        if isinstance(event, (TradeRecorded, TradeClosed)):
+        if isinstance(event, (PaperPositionUpdated, PaperTradeClosed)):
+            dashboard.set_paper_status(paper_trader.enabled, event.balance)
+            journal_widget.refresh()
+        elif isinstance(event, (TradeRecorded, TradeClosed)):
             dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
             journal_widget.refresh()
 
@@ -265,6 +319,7 @@ def run_desktop_ui(
             timeframes=(tf_to_run,),
             market=target_market,
             on_history=history_bridge.push,
+            active_group_id=vm.active_group_id,
         )
         w.start()
         worker_holder[0] = w
@@ -273,9 +328,35 @@ def run_desktop_ui(
         new_market = MarketType(market_str)
         current_market_holder[0] = new_market
         paper_trader.market = new_market
+        dashboard.set_active_market_context(new_market)
+
+        # Cambio automático al último grupo válido del mercado (protegiendo VWAP en Forex)
+        desired_gid = prefs_holder[0].active_group_for(new_market.value)
+        valid_gid, reason_msg = resolve_valid_group(new_market, desired_gid, vm.active_timeframe)
+        dashboard.set_active_group(valid_gid)
         vm.set_active(new_symbol, vm.active_timeframe)
-        vm.status_message.emit(f"Cambiando mercado a {new_market.value.upper()} ({new_symbol})...")
+        if reason_msg:
+            vm.status_message.emit(reason_msg)
+        else:
+            vm.status_message.emit(
+                f"Cambiando mercado a {new_market.value.upper()} ({new_symbol}) · grupo {valid_gid}..."
+            )
         start_worker(new_market, new_symbol, vm.active_timeframe)
+
+    def switch_group(group_id: str) -> None:
+        cur_mkt = current_market_holder[0]
+        valid_gid, reason_msg = resolve_valid_group(cur_mkt, group_id, vm.active_timeframe)
+        prefs_holder[0] = prefs_holder[0].with_group_for(cur_mkt.value, valid_gid)
+        save_ui_preferences(prefs_holder[0], settings.storage.ui_preferences_path)
+        dashboard.set_active_group(valid_gid)
+        if worker_holder[0] is not None:
+            worker_holder[0].set_active_group(valid_gid)
+        if reason_msg:
+            vm.status_message.emit(reason_msg)
+        else:
+            cfg = settings.strategies.get(valid_gid)
+            g_name = cfg.name if cfg is not None else valid_gid
+            vm.status_message.emit(f"Grupo activo: {g_name} ({cur_mkt.value.upper()}).")
 
     def switch_timeframe(new_tf: str) -> None:
         vm.status_message.emit(f"Cargando velas de {new_tf} para {vm.active_symbol}...")
@@ -293,6 +374,7 @@ def run_desktop_ui(
         sound.enabled = new_prefs.sound_enabled
 
     def persist_preferences(new_prefs: UiPreferences) -> None:
+        prefs_holder[0] = new_prefs
         apply_live_preferences(new_prefs)
         saved_path = save_ui_preferences(new_prefs, settings.storage.ui_preferences_path)
         vm.status_message.emit(f"Preferencias guardadas en {saved_path.name}.")
@@ -318,6 +400,7 @@ def run_desktop_ui(
     dashboard.request_toggle_sound.connect(toggle_sound)
     dashboard.request_change_timeframe.connect(switch_timeframe)
     dashboard.request_switch_market.connect(switch_market)
+    dashboard.request_change_group.connect(switch_group)
     dashboard.request_toggle_paper.connect(toggle_paper)
     dashboard.request_quick_trade.connect(handle_hotkey_action)
     dashboard.request_close_active_trade.connect(close_active_trade)

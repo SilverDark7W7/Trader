@@ -1,4 +1,4 @@
-"""Adaptador de caché histórica de velas en SQLite (modo WAL, portable pathlib)."""
+"""Adaptador de caché histórica de velas en SQLite WAL con escritor único en cola."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import threading
 from collections.abc import Sequence
 from pathlib import Path
 
+from trader.adapters.storage.writer import SqliteWriter
 from trader.domain.models import Candle, MarketType
 
 _SCHEMA_SQL = """
@@ -30,21 +31,37 @@ CREATE INDEX IF NOT EXISTS idx_candles_lookup
 
 
 class SqliteCandleCache:
-    """Implementa CandleCache sobre SQLite en modo WAL."""
+    """Implementa CandleCache sobre SQLite WAL: escritor único en cola + lecturas WAL."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        extra_init_scripts: tuple[str, ...] = (),
+    ) -> None:
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
-        self._conn.execute("PRAGMA foreign_keys=ON;")
-        self._conn.executescript(_SCHEMA_SQL)
-        self._conn.commit()
+        self._writer = SqliteWriter(db_path, init_scripts=(_SCHEMA_SQL, *extra_init_scripts))
+        self._read_lock = threading.RLock()
+        self._read_conn = sqlite3.connect(
+            f"file:{self._db_path}?mode=ro",
+            uri=True,
+            check_same_thread=False,
+            timeout=5.0,
+        )
+        self._read_conn.execute("PRAGMA query_only=ON;")
+        self._read_conn.execute("PRAGMA busy_timeout=5000;")
+
+    def flush(self) -> None:
+        """Garantiza que todas las escrituras encoladas ya fueron confirmadas en disco."""
+        self._writer.flush()
+
+    def _sync_for_read(self) -> None:
+        if self._writer.pending_writes > 0:
+            self._writer.flush()
 
     def journal_mode(self) -> str:
-        row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+        with self._read_lock:
+            row = self._read_conn.execute("PRAGMA journal_mode;").fetchone()
         return str(row[0]).lower() if row else ""
 
     def save_candles(self, candles: Sequence[Candle]) -> int:
@@ -66,8 +83,9 @@ class SqliteCandleCache:
             )
             for c in candles
         ]
-        with self._conn:
-            self._conn.executemany(
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.executemany(
                 """
                 INSERT OR REPLACE INTO candles (
                     market, symbol, timeframe, open_time_ms, close_time_ms,
@@ -76,6 +94,8 @@ class SqliteCandleCache:
                 """,
                 rows,
             )
+
+        self._writer.submit(_write)
         return len(rows)
 
     def load_candles(
@@ -86,6 +106,7 @@ class SqliteCandleCache:
         start_ms: int | None = None,
         end_ms: int | None = None,
     ) -> list[Candle]:
+        self._sync_for_read()
         sym = symbol.upper()
         clauses = ["symbol = ?", "timeframe = ?"]
         params: list[object] = [sym, timeframe]
@@ -97,26 +118,27 @@ class SqliteCandleCache:
             params.append(end_ms)
         where_sql = " AND ".join(clauses)
 
-        if limit > 0 and start_ms is None and end_ms is None:
-            sql = (
-                "SELECT market, symbol, timeframe, open_time_ms, close_time_ms, "
-                "open, high, low, close, volume, is_closed "
-                f"FROM candles WHERE {where_sql} "
-                "ORDER BY open_time_ms DESC LIMIT ?"
-            )
-            params.append(limit)
-            raw_rows = list(reversed(self._conn.execute(sql, params).fetchall()))
-        else:
-            sql = (
-                "SELECT market, symbol, timeframe, open_time_ms, close_time_ms, "
-                "open, high, low, close, volume, is_closed "
-                f"FROM candles WHERE {where_sql} "
-                "ORDER BY open_time_ms ASC"
-            )
-            if limit > 0:
-                sql += " LIMIT ?"
+        with self._read_lock:
+            if limit > 0 and start_ms is None and end_ms is None:
+                sql = (
+                    "SELECT market, symbol, timeframe, open_time_ms, close_time_ms, "
+                    "open, high, low, close, volume, is_closed "
+                    f"FROM candles WHERE {where_sql} "
+                    "ORDER BY open_time_ms DESC LIMIT ?"
+                )
                 params.append(limit)
-            raw_rows = self._conn.execute(sql, params).fetchall()
+                raw_rows = list(reversed(self._read_conn.execute(sql, params).fetchall()))
+            else:
+                sql = (
+                    "SELECT market, symbol, timeframe, open_time_ms, close_time_ms, "
+                    "open, high, low, close, volume, is_closed "
+                    f"FROM candles WHERE {where_sql} "
+                    "ORDER BY open_time_ms ASC"
+                )
+                if limit > 0:
+                    sql += " LIMIT ?"
+                    params.append(limit)
+                raw_rows = self._read_conn.execute(sql, params).fetchall()
 
         return [
             Candle(
@@ -136,20 +158,26 @@ class SqliteCandleCache:
         ]
 
     def candle_bounds(self, symbol: str, timeframe: str) -> tuple[int, int, int] | None:
-        row = self._conn.execute(
-            """
-            SELECT MIN(open_time_ms), MAX(open_time_ms), COUNT(*)
-            FROM candles
-            WHERE symbol = ? AND timeframe = ?
-            """,
-            (symbol.upper(), timeframe),
-        ).fetchone()
+        self._sync_for_read()
+        with self._read_lock:
+            row = self._read_conn.execute(
+                """
+                SELECT MIN(open_time_ms), MAX(open_time_ms), COUNT(*)
+                FROM candles
+                WHERE symbol = ? AND timeframe = ?
+                """,
+                (symbol.upper(), timeframe),
+            ).fetchone()
         if not row or int(row[2]) == 0:
             return None
         return int(row[0]), int(row[1]), int(row[2])
 
     def close(self) -> None:
-        self._conn.close()
+        try:
+            self._writer.close()
+        finally:
+            with self._read_lock:
+                self._read_conn.close()
 
     def __enter__(self) -> SqliteCandleCache:
         return self
