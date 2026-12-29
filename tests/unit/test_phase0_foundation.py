@@ -26,9 +26,16 @@ from trader.runtime import detect_event_loop_name, run_async, select_event_loop_
 FORBIDDEN_CORE_IMPORTS = {
     "PySide6",
     "pyqtgraph",
+    "qtawesome",
     "websockets",
     "sqlite3",
     "mss",
+    "pynput",
+    "orjson",
+    "yaml",
+    "dotenv",
+    "sklearn",
+    "lightgbm",
     "trader.adapters",
 }
 
@@ -147,6 +154,65 @@ def test_core_layers_have_no_forbidden_imports(layer: str) -> None:
                         violations.append(f"{file_path.name}: from {node.module} import ...")
 
     assert not violations, f"Imports prohibidos en {layer}/: {violations}"
+
+
+def test_centralized_config_only_ast_guard() -> None:
+    """Blindaje AST: prohíbe os.environ, os.getenv, dotenv y yaml fuera del cargador central."""
+    src_root = Path(__file__).resolve().parents[2] / "src" / "trader"
+    allowed_config_paths = {
+        (src_root / "config.py").resolve(),
+    }
+    allowed_config_dir = (src_root / "config").resolve()
+
+    violations: list[str] = []
+    for file_path in sorted(src_root.rglob("*.py")):
+        resolved = file_path.resolve()
+        if resolved in allowed_config_paths or allowed_config_dir in resolved.parents:
+            continue
+        rel = file_path.relative_to(src_root)
+        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in {"yaml", "dotenv"} or alias.name.startswith(("yaml.", "dotenv.")):
+                        violations.append(f"{rel}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module in {"yaml", "dotenv"} or node.module.startswith(("yaml.", "dotenv.")):
+                    violations.append(f"{rel}: from {node.module} import ...")
+                for alias in node.names:
+                    if alias.name in {"environ", "getenv", "load_dotenv"}:
+                        violations.append(f"{rel}: from {node.module} import {alias.name}")
+            elif isinstance(node, ast.Attribute):
+                if (
+                    isinstance(node.value, ast.Name)
+                    and node.value.id == "os"
+                    and node.attr in {"environ", "getenv"}
+                ):
+                    violations.append(f"{rel}: os.{node.attr}")
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in {"getenv", "load_dotenv"}:
+                    violations.append(f"{rel}: {node.func.id}()")
+
+    assert not violations, f"Configuración dispersa prohibida detectada: {violations}"
+
+
+def test_load_settings_reads_env_file_and_hides_api_key_in_repr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TWELVEDATA_API_KEY", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text('TWELVEDATA_API_KEY="secret-demo-token"\n', encoding="utf-8")
+
+    settings = load_settings(env_path=env_file)
+    assert settings.feeds.forex.api_key == "secret-demo-token"
+    assert "secret-demo-token" not in repr(settings)
+
+    # La variable de entorno del proceso tiene prioridad sobre .env
+    monkeypatch.setenv("TWELVEDATA_API_KEY", "override-env-token")
+    settings_override = load_settings(env_path=env_file)
+    assert settings_override.feeds.forex.api_key == "override-env-token"
+    assert "override-env-token" not in repr(settings_override)
 
 
 def test_main_entrypoint_returns_zero(capsys: pytest.CaptureFixture[str]) -> None:

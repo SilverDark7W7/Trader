@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 import orjson
@@ -59,24 +57,6 @@ def normalize_forex_symbol(symbol: str) -> str:
 def compact_symbol(symbol: str) -> str:
     """Convierte 'EUR/USD' -> 'EURUSD' para uso interno uniforme."""
     return symbol.strip().upper().replace("/", "")
-
-
-def load_env_value(key: str, env_path: Path | None = None) -> str:
-    """Lee una variable de entorno o un archivo .env local sin dependencias externas."""
-    val = os.environ.get(key, "").strip()
-    if val:
-        return val
-    path = env_path or (Path.cwd() / ".env")
-    if not path.exists():
-        return ""
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        k, v = stripped.split("=", 1)
-        if k.strip() == key:
-            return v.strip().strip('"').strip("'")
-    return ""
 
 
 def _parse_iso_ms(dt_str: str) -> int:
@@ -195,7 +175,7 @@ class TwelveDataForexFeed:
         backoff_jitter_ratio: float = 0.2,
         max_reconnect_attempts: int | None = None,
     ) -> None:
-        self._api_key = (api_key if api_key is not None else load_env_value("TWELVEDATA_API_KEY")).strip()
+        self._api_key = (api_key or "").strip()
         self._rest_base_url = rest_base_url.rstrip("/")
         self._ws_base_url = ws_base_url.rstrip("/")
         self._http_get_json = http_get_json or _default_http_get_json

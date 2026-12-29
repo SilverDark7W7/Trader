@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,7 @@ class ForexFeedConfig:
     watchlist: tuple[str, ...]
     rest_base_url: str
     ws_base_url: str
+    api_key: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,10 +137,39 @@ def _require_section(raw: dict[str, Any], key: str) -> dict[str, Any]:
     return section
 
 
-def load_settings(config_path: Path | None = None) -> Settings:
-    """Lee config/settings.yaml y resuelve rutas portables con pathlib.Path."""
+def _parse_env_file(env_path: Path) -> dict[str, str]:
+    """Lee pares CLAVE=VALOR desde un archivo .env local sin dependencias externas."""
+    if not env_path.exists():
+        return {}
+    values: dict[str, str] = {}
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        values[k.strip()] = v.strip().strip('"').strip("'")
+    return values
+
+
+def _resolve_env_value(key: str, env_file_values: dict[str, str]) -> str:
+    """Prioriza variable de entorno del proceso y cae al archivo .env cargado."""
+    from_os = os.environ.get(key, "").strip()
+    if from_os:
+        return from_os
+    return env_file_values.get(key, "").strip()
+
+
+def load_settings(
+    config_path: Path | None = None,
+    *,
+    env_path: Path | None = None,
+) -> Settings:
+    """Única fuente de verdad: carga .env y config/settings.yaml con rutas portables."""
     root = default_project_root()
     resolved_config = (config_path or root / "config" / "settings.yaml").resolve()
+    resolved_env = (env_path or root / ".env").resolve()
+    env_values = _parse_env_file(resolved_env)
+
     raw = yaml.safe_load(resolved_config.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"Formato YAML inválido en {resolved_config}")
@@ -223,6 +254,7 @@ def load_settings(config_path: Path | None = None) -> Settings:
                 watchlist=tuple(str(item) for item in forex_raw["watchlist"]),
                 rest_base_url=str(forex_raw["rest_base_url"]),
                 ws_base_url=str(forex_raw["ws_base_url"]),
+                api_key=_resolve_env_value("TWELVEDATA_API_KEY", env_values),
             ),
         ),
         backtest=BacktestSettings(

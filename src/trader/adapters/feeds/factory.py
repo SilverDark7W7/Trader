@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from trader.adapters.feeds.binance import BinanceFeed, StatusCallback
 from trader.adapters.feeds.mt5 import Mt5ForexFeed
-from trader.adapters.feeds.twelvedata import TwelveDataForexFeed, load_env_value
+from trader.adapters.feeds.twelvedata import TwelveDataForexFeed
 from trader.adapters.feeds.yahoo_forex import YahooForexFeed
 from trader.config import Settings
 from trader.domain.models import MarketType
@@ -34,8 +34,9 @@ def create_market_feed(
     provider = fcfg.provider.lower()
     if provider == "mt5":
         return Mt5ForexFeed()
-    if provider == "twelvedata" and load_env_value("TWELVEDATA_API_KEY"):
+    if provider == "twelvedata" and fcfg.api_key:
         return TwelveDataForexFeed(
+            api_key=fcfg.api_key,
             rest_base_url=fcfg.rest_base_url,
             ws_base_url=fcfg.ws_base_url,
             backoff_base_s=settings.feeds.binance.backoff_base_seconds,

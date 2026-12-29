@@ -185,3 +185,26 @@ async def test_yahoo_forex_feed_parses_eurusd_without_api_key() -> None:
     assert candles[0].symbol == "EURUSD"
     assert candles[0].is_closed is True
     assert candles[1].close == pytest.approx(1.0691)
+
+
+def test_factory_injects_forex_api_key_from_central_settings(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trader.adapters.feeds.factory import create_market_feed
+    from trader.adapters.feeds.yahoo_forex import YahooForexFeed
+    from trader.config import load_settings
+
+    monkeypatch.delenv("TWELVEDATA_API_KEY", raising=False)
+
+    empty_env = tmp_path / ".env.empty"
+    empty_env.write_text("", encoding="utf-8")
+    settings_no_key = load_settings(env_path=empty_env)
+    assert isinstance(create_market_feed(MarketType.FOREX, settings_no_key), YahooForexFeed)
+
+    key_env = tmp_path / ".env.withkey"
+    key_env.write_text("TWELVEDATA_API_KEY=injected-key-123\n", encoding="utf-8")
+    settings_with_key = load_settings(env_path=key_env)
+    feed = create_market_feed(MarketType.FOREX, settings_with_key)
+    assert isinstance(feed, TwelveDataForexFeed)
+    assert feed._api_key == "injected-key-123"
