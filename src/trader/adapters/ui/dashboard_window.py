@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
@@ -169,10 +169,12 @@ class DashboardWindow(QMainWindow):
         timeframes: Sequence[str],
         journal_widget: QWidget | None = None,
         backtest_widget: QWidget | None = None,
+        gym_widget: QWidget | None = None,
         favorites: Sequence[tuple[str, str]] | None = None,
         engine_params: EngineParams | None = None,
         preferences: UiPreferences | None = None,
         settings: Settings | None = None,
+        study_badge_provider: Callable[[str, str, str], str | None] | None = None,
     ) -> None:
         super().__init__()
         self._vm = vm
@@ -222,6 +224,10 @@ class DashboardWindow(QMainWindow):
         )
         self._loading_symbol: str | None = None
         self._tf_buttons: dict[str, QPushButton] = {}
+        self._live_chart_paused: bool = False
+        self._gym_widget = gym_widget
+        self._gym_page_idx: int = 4
+        self._journal_page_idx: int = 5
 
         self.setWindowTitle("Trader — Copiloto de Estudio (Cripto & Forex)")
         self.setWindowIcon(app_icon("live", ACCENT_CYAN))
@@ -255,6 +261,7 @@ class DashboardWindow(QMainWindow):
             catalog=self._strategies_catalog,
             suggest_regime_switch=self._prefs.suggest_regime_switch,
             show_experimental=self._prefs.show_experimental_groups,
+            study_badge_provider=study_badge_provider,
         )
         self._strategy_widget.request_activate_group.connect(self._on_group_selected_id)
         self._strategy_widget.request_toggle_suggest_switch.connect(self._on_toggle_suggest_switch)
@@ -277,9 +284,17 @@ class DashboardWindow(QMainWindow):
             backtest_widget
             if backtest_widget is not None
             else self._build_placeholder_page(
-                "Backtesting Histórico",
+                "Backtesting Histórico y Auto-Estudio",
                 "Ejecuta simulaciones reproducibles desde terminal: "
-                "uv run trader backtest --symbol BTCUSDT --timeframe 15m --days 120 --compare-groups",
+                "uv run trader study --symbol BTCUSDT --timeframe 15m",
+            )
+        )
+        self._pages.addWidget(
+            gym_widget
+            if gym_widget is not None
+            else self._build_placeholder_page(
+                "Modo Gimnasio (Replay Interactivo)",
+                "Conecta GymService para practicar vela por vela sobre velas cacheadas.",
             )
         )
         self._pages.addWidget(
@@ -434,6 +449,7 @@ class DashboardWindow(QMainWindow):
             ("Alertas", "alerts"),
             ("Estrategia", "strategy"),
             ("Backtest", "backtest"),
+            ("Gimnasio", "gym"),
             ("Diario", "journal"),
             ("Configuración", "settings"),
         )
@@ -465,9 +481,18 @@ class DashboardWindow(QMainWindow):
         self.toggle_sidebar(not self._sidebar.isVisible())
 
     def _select_page(self, index: int) -> None:
+        was_gym = self._pages.currentIndex() == self._gym_page_idx
         self._pages.setCurrentIndex(index)
         for i, btn in enumerate(self._nav_buttons):
             btn.setChecked(i == index)
+        # Regla de rendimiento: pausar repintados del gráfico En Vivo dentro de Gimnasio
+        in_gym = index == self._gym_page_idx
+        self._live_chart_paused = in_gym
+        if was_gym and not in_gym:
+            if self._gym_widget is not None and hasattr(self._gym_widget, "pause_playback"):
+                self._gym_widget.pause_playback()
+            if index == 0:
+                self.refresh_chart()
 
     def _build_alerts_page(self) -> QWidget:
         panel = QFrame()
@@ -665,9 +690,36 @@ class DashboardWindow(QMainWindow):
         rb_lay.addWidget(btn_ignore)
         self._regime_banner.hide()
 
+        # Banner compacto Swing: avisa si usas 1m–3m con Playbook orientado a Swing (15m/1h/4h)
+        self._swing_tf_banner = QFrame()
+        self._swing_tf_banner.setObjectName("Card")
+        self._swing_tf_banner.setMinimumWidth(0)
+        self._swing_tf_banner.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        self._swing_tf_banner.setStyleSheet(
+            f"QFrame#Card {{ background-color: rgba(56, 189, 248, 0.10); "
+            f"border: 1px solid {ACCENT_CYAN}; border-radius: 8px; }}"
+        )
+        sw_lay = QHBoxLayout(self._swing_tf_banner)
+        sw_lay.setContentsMargins(10, 5, 10, 5)
+        sw_lay.setSpacing(6)
+        self._lbl_swing_hint = QLabel("")
+        self._lbl_swing_hint.setWordWrap(True)
+        self._lbl_swing_hint.setMinimumWidth(0)
+        self._lbl_swing_hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_swing_hint.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 700; background: transparent;")
+        self._btn_swing_15m = QPushButton("Cambiar a 15m")
+        self._btn_swing_15m.clicked.connect(lambda: self._on_tf_changed("15m"))
+        self._btn_swing_1h = QPushButton("Cambiar a 1h")
+        self._btn_swing_1h.clicked.connect(lambda: self._on_tf_changed("1h"))
+        sw_lay.addWidget(self._lbl_swing_hint, 1)
+        sw_lay.addWidget(self._btn_swing_15m)
+        sw_lay.addWidget(self._btn_swing_1h)
+        self._swing_tf_banner.hide()
+
         self._chart = LiveChartWidget()
         c_lay.addWidget(self._chart, 1)
         # Banners debajo del gráfico con ancho mínimo 0 para nunca bloquear pantalla completa
+        c_lay.addWidget(self._swing_tf_banner)
         c_lay.addWidget(self._regime_banner)
 
         # Banner de notificación en tiempo real al tocar SL o TP
@@ -684,7 +736,7 @@ class DashboardWindow(QMainWindow):
         self._lbl_hit_msg.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._btn_hit_journal = QPushButton("Ver en Diario")
         self._btn_hit_journal.setIcon(app_icon("journal", TEXT_PRIMARY))
-        self._btn_hit_journal.clicked.connect(lambda: self._select_page(4))
+        self._btn_hit_journal.clicked.connect(lambda: self._select_page(self._journal_page_idx))
         btn_hit_close = QPushButton("×")
         btn_hit_close.setFixedWidth(28)
         btn_hit_close.clicked.connect(self._sl_tp_hit_banner.hide)
@@ -737,7 +789,7 @@ class DashboardWindow(QMainWindow):
 
         self._btn_pos_journal = QPushButton("Diario")
         self._btn_pos_journal.setIcon(app_icon("journal", TEXT_PRIMARY))
-        self._btn_pos_journal.clicked.connect(lambda: self._select_page(4))
+        self._btn_pos_journal.clicked.connect(lambda: self._select_page(self._journal_page_idx))
 
         self._btn_pos_close = QPushButton("Cerrar")
         self._btn_pos_close.setIcon(app_icon("close", COLOR_RED))
@@ -889,6 +941,16 @@ class DashboardWindow(QMainWindow):
         tc_lay.addWidget(self._lbl_levels_summary)
         tc_lay.addWidget(self._btn_adjust_levels)
         i_lay.addWidget(timer_card)
+
+        self._lbl_bias_notice = QLabel("")
+        self._lbl_bias_notice.setWordWrap(True)
+        self._lbl_bias_notice.setStyleSheet(
+            f"background-color: rgba(245, 158, 11, 0.14); color: {COLOR_AMBER}; "
+            f"border: 1px solid {COLOR_AMBER}; border-radius: 6px; padding: 6px 8px; "
+            "font-size: 11px; font-weight: 700;"
+        )
+        self._lbl_bias_notice.hide()
+        i_lay.addWidget(self._lbl_bias_notice)
 
         i_lay.addStretch(1)
 
@@ -1069,7 +1131,8 @@ class DashboardWindow(QMainWindow):
         self.set_active_group(group_id)
         self._regime_banner.hide()
         self._chart.reset_series_focus()
-        # Redibujar overlays de inmediato sin esperar al próximo tick del mercado
+        # Redibujar overlays y banners (Swing/contexto) de inmediato sin esperar al próximo tick
+        self.refresh_state()
         self.refresh_chart()
         self.request_change_group.emit(group_id)
 
@@ -1320,7 +1383,18 @@ class DashboardWindow(QMainWindow):
         while self._alerts_list.count() > 50:
             self._alerts_list.takeItem(self._alerts_list.count() - 1)
 
+    def set_bias_notice(self, message: str) -> None:
+        """Muestra u oculta un aviso proactivo de sesgo emocional en el panel de acción."""
+        clean = message.strip()
+        if clean:
+            self._lbl_bias_notice.setText(f"⚠ {clean}")
+            self._lbl_bias_notice.show()
+        else:
+            self._lbl_bias_notice.hide()
+
     def refresh_chart(self) -> None:
+        if self._live_chart_paused:
+            return
         candles = self._vm.active_candles()
         if candles:
             if self._loading_symbol == self._vm.active_symbol:
@@ -1408,6 +1482,19 @@ class DashboardWindow(QMainWindow):
         entry, sl, tp, is_pos = self._vm.active_levels_info()
         self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
         self._refresh_position_banner()
+
+        # Aviso ligero Swing (0 escaneo multi-TF): solo reglas sobre Playbook activo y TF actual
+        swing_groups = {"tendencia_institucional", "ruptura_volatilidad"}
+        if self._vm.active_group_id in swing_groups and self._vm.active_timeframe in ("1m", "2m", "3m"):
+            g_cfg = self._strategies_catalog.get(self._vm.active_group_id)
+            g_name = g_cfg.name if g_cfg is not None else self._vm.active_group_id
+            self._lbl_swing_hint.setText(
+                f"Playbook Swing ({g_name}) en velas de {self._vm.active_timeframe}: "
+                "el ruido intradía es alto; rinde mucho mejor en 15m, 1h o 4h."
+            )
+            self._swing_tf_banner.show()
+        else:
+            self._swing_tf_banner.hide()
 
         # Actualizar contexto de estrategia, MTF, recomendación y mentor en vivo
         ctx = self._vm.strategy_context

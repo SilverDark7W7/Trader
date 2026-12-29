@@ -13,12 +13,13 @@ from trader.domain.events import (
     TradeRecorded,
     TradeSlTpHit,
 )
+from trader.domain.journal.context import normalize_origin
 from trader.domain.journal.levels import HitLevel, check_sl_tp_hit
-from trader.domain.models import TradeRecord
+from trader.domain.models import Side, TradeRecord
 
 
 class ManualPositionWatcher:
-    """Evalúa operaciones manuales abiertas por tick fuera del hilo Qt."""
+    """Evalúa operaciones manuales abiertas por tick fuera del hilo Qt (con tracking MAE/MFE)."""
 
     def __init__(
         self,
@@ -34,20 +35,29 @@ class ManualPositionWatcher:
         self._default_risk_amount = default_risk_amount
         self._lock = threading.RLock()
         self._open_manual: dict[str, TradeRecord] = {}
+        self._excursions: dict[str, list[float]] = {}  # trade_id -> [worst_price, best_price]
         self._alerted_hits: set[tuple[str, str]] = set()
 
     def track_existing(self, trades: list[TradeRecord]) -> None:
         with self._lock:
             for t in trades:
-                if t.closed_at is None and not t.origin.startswith("paper"):
+                if t.closed_at is None and normalize_origin(t.origin) == "manual":
                     self._open_manual[t.trade_id] = t
+                    self._excursions.setdefault(t.trade_id, [t.entry_price, t.entry_price])
+
+    def excursions_for(self, trade_id: str) -> tuple[float, float] | None:
+        """Devuelve (worst_price, best_price) acumulados en memoria para el cierre manual."""
+        with self._lock:
+            pair = self._excursions.get(trade_id)
+            return (pair[0], pair[1]) if pair is not None else None
 
     def handle(self, event: object) -> None:
         if isinstance(event, TradeRecorded):
             t = event.trade
-            if t.closed_at is None and not t.origin.startswith("paper"):
+            if t.closed_at is None and normalize_origin(t.origin) == "manual":
                 with self._lock:
                     self._open_manual[t.trade_id] = t
+                    self._excursions[t.trade_id] = [t.entry_price, t.entry_price]
             return
 
         if isinstance(event, TradeLevelsUpdated):
@@ -64,6 +74,7 @@ class ManualPositionWatcher:
             tid = event.trade.trade_id
             with self._lock:
                 self._open_manual.pop(tid, None)
+                self._excursions.pop(tid, None)
                 self._alerted_hits.discard((tid, HitLevel.SL.value))
                 self._alerted_hits.discard((tid, HitLevel.TP.value))
             return
@@ -79,6 +90,22 @@ class ManualPositionWatcher:
                 return
 
             for trade in candidates:
+                # Tracking O(1) de MAE/MFE en memoria (< 0.3 µs)
+                with self._lock:
+                    pair = self._excursions.get(trade.trade_id)
+                    if pair is not None:
+                        if trade.side is Side.BUY:
+                            if c.low < pair[0]:
+                                pair[0] = c.low
+                            if c.high > pair[1]:
+                                pair[1] = c.high
+                        else:
+                            if c.high > pair[0]:
+                                pair[0] = c.high
+                            if c.low < pair[1]:
+                                pair[1] = c.low
+                    worst_p, best_p = (pair[0], pair[1]) if pair is not None else (c.close, c.close)
+
                 hit = check_sl_tp_hit(
                     side=trade.side,
                     stop_loss=trade.stop_loss,
@@ -96,10 +123,13 @@ class ManualPositionWatcher:
                         if trade.trade_id not in self._open_manual:
                             continue
                         self._open_manual.pop(trade.trade_id, None)
+                        self._excursions.pop(trade.trade_id, None)
                     closed = self._journal.close_trade(
                         trade.trade_id,
                         exit_price=hit_price,
                         risk_amount=self._default_risk_amount,
+                        worst_price=worst_p,
+                        best_price=best_p,
                     )
                     self._publish(
                         TradeSlTpHit(

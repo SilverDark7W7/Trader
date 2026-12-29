@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from datetime import date
 from typing import Protocol
 
+from trader.domain.journal.context import LearnedInsight
 from trader.domain.models import Candle, DailyReview, TradeRecord
 
 
@@ -69,4 +70,30 @@ class StorageRepository(CandleCache, Protocol):
 
     def load_favorites(self) -> list[tuple[str, str]]:
         """Carga los pares favoritos guardados (symbol, market)."""
+        ...
+
+    def save_learned_insights(self, insights: Sequence[LearnedInsight]) -> None:
+        """Guarda o actualiza fichas validadas por el Auto-Estudio."""
+        ...
+
+    def list_learned_insights(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        strategy_group_id: str | None = None,
+        verdict: str | None = None,
+    ) -> list[LearnedInsight]:
+        """Consulta fichas aprendidas filtradas opcionalmente por activo/temporalidad/grupo."""
+        ...
+
+    def list_closed_trades_for_stats(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        strategy_group_id: str | None = None,
+        origins: Sequence[str] = ("manual", "paper"),
+    ) -> list[TradeRecord]:
+        """Lista operaciones cerradas con MAE/MFE para respaldo estadístico de solo lectura."""
         ...

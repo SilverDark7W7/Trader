@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -62,6 +64,7 @@ class StrategyOverviewWidget(QWidget):
         catalog: StrategiesCatalog | None = None,
         suggest_regime_switch: bool = True,
         show_experimental: bool = False,
+        study_badge_provider: Callable[[str, str, str], str | None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -70,6 +73,7 @@ class StrategyOverviewWidget(QWidget):
         self._catalog = catalog or load_strategies_catalog()
         self._active_market = MarketType.CRYPTO
         self._show_experimental = show_experimental
+        self._study_badge_provider = study_badge_provider
 
         metas = tuple(
             GroupMetadata(
@@ -237,11 +241,18 @@ class StrategyOverviewWidget(QWidget):
             lbl_rec.setStyleSheet(
                 f"color: {COLOR_GREEN}; border: 1px solid {COLOR_GREEN}; border-radius: 6px; padding: 2px 8px; font-weight: 800;"
             )
+            lbl_study_badge = QLabel("")
+            lbl_study_badge.setStyleSheet(
+                f"color: {ACCENT_CYAN}; background-color: rgba(56, 189, 248, 0.12); "
+                f"border: 1px solid {ACCENT_CYAN}; border-radius: 6px; padding: 2px 8px; font-weight: 700;"
+            )
+            lbl_study_badge.hide()
             btn_act = QPushButton("Activar")
             btn_act.setIcon(app_icon("confirm", ACCENT_CYAN))
             btn_act.clicked.connect(lambda _c, gid=cfg.id: self.request_activate_group.emit(gid))
             hdr.addWidget(lbl_title)
             hdr.addWidget(lbl_rec)
+            hdr.addWidget(lbl_study_badge)
             hdr.addStretch(1)
             hdr.addWidget(btn_act)
             c_lay.addLayout(hdr)
@@ -308,6 +319,7 @@ class StrategyOverviewWidget(QWidget):
             self._card_widgets[cfg.id] = {
                 "frame": card,
                 "badge": lbl_rec,
+                "study_badge": lbl_study_badge,
                 "reason": lbl_rec_reason,
                 "button": btn_act,
             }
@@ -387,9 +399,22 @@ class StrategyOverviewWidget(QWidget):
             )
             badge_txt, badge_color = _badge_style(rec.status)
             badge_lbl = refs["badge"]
+            study_lbl = refs.get("study_badge")
             reason_lbl = refs["reason"]
             btn = refs["button"]
             frame = refs["frame"]
+
+            if isinstance(study_lbl, QLabel):
+                study_txt = (
+                    self._study_badge_provider(sym, tf, gid)
+                    if self._study_badge_provider is not None
+                    else None
+                )
+                if study_txt:
+                    study_lbl.setText(f"✓ {study_txt}")
+                    study_lbl.show()
+                else:
+                    study_lbl.hide()
 
             if isinstance(badge_lbl, QLabel):
                 badge_lbl.setText(badge_txt)

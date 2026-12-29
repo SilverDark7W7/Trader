@@ -354,14 +354,15 @@ def test_dashboard_phase1_tools_menu_alerts_tab_and_quick_trade() -> None:
     )
     dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m"])
 
-    # Menú compacto Herramientas y pestañas (incluyendo Alertas, Estrategia y Configuración)
+    # Menú compacto Herramientas y pestañas (incluyendo Alertas, Estrategia, Gimnasio y Configuración)
     assert len(dash._tools_menu.actions()) >= 4
-    assert dash._pages.count() == 6
+    assert dash._pages.count() == 7
     assert [b.text().strip() for b in dash._nav_buttons] == [
         "En Vivo",
         "Alertas",
         "Estrategia",
         "Backtest",
+        "Gimnasio",
         "Diario",
         "Configuración",
     ]
@@ -998,3 +999,80 @@ def test_strategy_dropdown_colors_recommendations_and_instant_overlay_refresh() 
     assert dash._chart._overlay_curves["bb_upper"].isVisible()
     assert not dash._chart._overlay_curves["ema_20"].isVisible()
     dash.close()
+
+
+def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path) -> None:
+    from trader.adapters.storage.sqlite import SqliteStorageRepository
+    from trader.adapters.ui.gym_widget import GymWidget
+    from trader.adapters.ui.journal_widget import JournalWidget
+    from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
+    from trader.application.gym_service import GymService
+    from trader.application.journal_service import JournalService
+    from trader.config import UiPreferences
+    from trader.domain.journal.risk_advisor import HistoricalRiskHint, RiskContext
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "1m")
+    candles = [_candle(i, 45_000.0 + i * 2.0) for i in range(80)]
+    vm.load_history("BTCUSDT", "1m", candles)
+
+    with SqliteStorageRepository(tmp_path / "p3_ui.db") as repo:
+        repo.save_candles(candles)
+        repo.flush()
+        j_svc = JournalService(repo=repo)
+        gym_svc = GymService(repo=repo, journal=j_svc)
+        j_widget = JournalWidget(j_svc, vm)
+        g_widget = GymWidget(gym_svc, vm)
+        dash = DashboardWindow(
+            vm,
+            ["BTCUSDT"],
+            ["1m", "5m", "15m", "1h", "4h"],
+            journal_widget=j_widget,
+            gym_widget=g_widget,
+        )
+
+        # 1) Aviso Swing aparece al usar Playbook Swing (tendencia_institucional) en 1m
+        dash._on_group_selected_id("tendencia_institucional")
+        assert not dash._swing_tf_banner.isHidden()
+
+        # 2) Al entrar a pestaña Gimnasio, el gráfico En Vivo se pausa automáticamente
+        assert not dash._live_chart_paused
+        dash._select_page(dash._gym_page_idx)
+        assert dash._live_chart_paused
+        # Cargar sesión en Gimnasio y avanzar +1 vela
+        g_widget.load_current_asset_session()
+        assert gym_svc.active
+        g_widget.step_one()
+        # Al volver a En Vivo, se reanuda el gráfico
+        dash._select_page(0)
+        assert not dash._live_chart_paused
+
+        # 3) TradeLevelsDialog muestra respaldo MAE/MFE real cuando HistoricalRiskHint está presente
+        dlg = TradeLevelsDialog(
+            symbol="BTCUSDT",
+            side=Side.BUY,
+            entry_price=45_000.0,
+            stop_loss=44_700.0,
+            take_profit=45_600.0,
+            atr=200.0,
+            is_open_trade=False,
+            current_price=45_000.0,
+            prefs=UiPreferences(),
+            risk_context=RiskContext(
+                regime="trending",
+                historical_hint=HistoricalRiskHint(
+                    sl_atr_mult=1.25,
+                    rr_reward=2.1,
+                    sample_size=42,
+                    note="Respaldado por 42 trades: 75% de ganadoras retrocedió hasta 1.15× ATR.",
+                ),
+            ),
+        )
+        assert dlg._recommendation.source == "mae_mfe"
+        assert "Respaldado por 42 trades" in dlg._lbl_rec_reason.text()
+        dlg.close()
+
+        # 4) JournalWidget expone selector de carril/origen y bloque Duelo
+        assert j_widget._cmb_origin_filter.count() == 4
+        assert "Tú (Manual)" in j_widget._lbl_duel_summary.text()
+        dash.close()

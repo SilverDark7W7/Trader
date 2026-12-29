@@ -10,6 +10,7 @@ from pathlib import Path
 import orjson
 
 from trader.adapters.storage.candle_cache import SqliteCandleCache
+from trader.domain.journal.context import LearnedInsight
 from trader.domain.models import DailyReview, DayVerdict, MarketType, Side, TradeRecord
 
 _JOURNAL_SCHEMA_SQL = """
@@ -67,6 +68,58 @@ CREATE TABLE IF NOT EXISTS favorites (
     market TEXT NOT NULL,
     position INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS learned_insights (
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    strategy_group_id TEXT NOT NULL,
+    session TEXT NOT NULL DEFAULT 'ALL',
+    regime TEXT NOT NULL DEFAULT 'ALL',
+    verdict TEXT NOT NULL,
+    study_trades INTEGER NOT NULL DEFAULT 0,
+    oos_trades INTEGER NOT NULL DEFAULT 0,
+    win_rate_oos REAL NOT NULL DEFAULT 0.0,
+    profit_factor_oos REAL NOT NULL DEFAULT 0.0,
+    expectancy_r_oos REAL NOT NULL DEFAULT 0.0,
+    bayesian_r REAL NOT NULL DEFAULT 0.0,
+    max_dd_oos REAL NOT NULL DEFAULT 0.0,
+    mae_p75_atr REAL NOT NULL DEFAULT 0.0,
+    mfe_p65_atr REAL NOT NULL DEFAULT 0.0,
+    recommended_sl_atr REAL NOT NULL DEFAULT 1.5,
+    recommended_rr REAL NOT NULL DEFAULT 2.0,
+    updated_at TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (symbol, timeframe, strategy_group_id, session, regime)
+);
+
+CREATE INDEX IF NOT EXISTS idx_learned_insights_lookup
+    ON learned_insights (symbol, timeframe, verdict);
+"""
+
+_TRADE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("strategy_group_id", "TEXT NOT NULL DEFAULT ''"),
+    ("regime", "TEXT NOT NULL DEFAULT ''"),
+    ("adx", "REAL"),
+    ("atr_pct", "REAL"),
+    ("mtf_trend", "TEXT NOT NULL DEFAULT ''"),
+    ("mtf_aligned", "INTEGER"),
+    ("session", "TEXT NOT NULL DEFAULT ''"),
+    ("hour_utc", "INTEGER"),
+    ("has_real_volume", "INTEGER NOT NULL DEFAULT 1"),
+    ("mae_atr", "REAL"),
+    ("mfe_atr", "REAL"),
+    ("mae_r", "REAL"),
+    ("mfe_r", "REAL"),
+)
+
+_TRADE_SELECT_COLS = """
+    trade_id, market, symbol, timeframe, side, origin,
+    opened_at, closed_at, entry_price, stop_loss, take_profit,
+    exit_price, pnl, r_multiple, execution_score, notes,
+    before_screenshot, after_screenshot, indicators_json,
+    strategy_group_id, regime, adx, atr_pct, mtf_trend,
+    mtf_aligned, session, hour_utc, has_real_volume,
+    mae_atr, mfe_atr, mae_r, mfe_r
 """
 
 
@@ -75,6 +128,25 @@ class SqliteStorageRepository(SqliteCandleCache):
 
     def __init__(self, db_path: Path) -> None:
         super().__init__(db_path, extra_init_scripts=(_JOURNAL_SCHEMA_SQL,))
+        self._ensure_phase3_migrations()
+
+    def _ensure_phase3_migrations(self) -> None:
+        """Migración idempotente de columnas Fase 3 sin tocar ni perder datos previos."""
+
+        def _migrate(conn: sqlite3.Connection) -> None:
+            existing = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(trades)").fetchall()
+            }
+            for col_name, col_def in _TRADE_MIGRATION_COLUMNS:
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE trades ADD COLUMN {col_name} {col_def}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_trades_origin_sym "
+                "ON trades (origin, symbol, timeframe)"
+            )
+
+        self._writer.execute_sync(_migrate)
 
     def ensure_error_tags(self, tags: Sequence[str]) -> None:
         cleaned = [(t.strip(),) for t in tags if t.strip()]
@@ -120,6 +192,19 @@ class SqliteStorageRepository(SqliteCandleCache):
             str(trade.before_screenshot) if trade.before_screenshot is not None else None,
             str(trade.after_screenshot) if trade.after_screenshot is not None else None,
             indicators_json,
+            trade.strategy_group_id,
+            trade.regime,
+            trade.adx,
+            trade.atr_pct,
+            trade.mtf_trend,
+            None if trade.mtf_aligned is None else (1 if trade.mtf_aligned else 0),
+            trade.session,
+            trade.hour_utc,
+            1 if trade.has_real_volume else 0,
+            trade.mae_atr,
+            trade.mfe_atr,
+            trade.mae_r,
+            trade.mfe_r,
         )
 
         def _write(conn: sqlite3.Connection) -> None:
@@ -129,8 +214,14 @@ class SqliteStorageRepository(SqliteCandleCache):
                     trade_id, market, symbol, timeframe, side, origin,
                     opened_at, closed_at, entry_price, stop_loss, take_profit,
                     exit_price, pnl, r_multiple, execution_score, notes,
-                    before_screenshot, after_screenshot, indicators_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    before_screenshot, after_screenshot, indicators_json,
+                    strategy_group_id, regime, adx, atr_pct, mtf_trend,
+                    mtf_aligned, session, hour_utc, has_real_volume,
+                    mae_atr, mfe_atr, mae_r, mfe_r
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
                 """,
                 params,
             )
@@ -182,20 +273,26 @@ class SqliteStorageRepository(SqliteCandleCache):
             after_screenshot=Path(str(row[17])) if row[17] else None,
             error_tags=self._tags_for_trade_locked(trade_id),
             indicators_snapshot=indicators,
+            strategy_group_id=str(row[19] or ""),
+            regime=str(row[20] or ""),
+            adx=float(row[21]) if row[21] is not None else None,
+            atr_pct=float(row[22]) if row[22] is not None else None,
+            mtf_trend=str(row[23] or ""),
+            mtf_aligned=None if row[24] is None else bool(int(row[24])),
+            session=str(row[25] or ""),
+            hour_utc=int(row[26]) if row[26] is not None else None,
+            has_real_volume=bool(int(row[27])) if row[27] is not None else True,
+            mae_atr=float(row[28]) if row[28] is not None else None,
+            mfe_atr=float(row[29]) if row[29] is not None else None,
+            mae_r=float(row[30]) if row[30] is not None else None,
+            mfe_r=float(row[31]) if row[31] is not None else None,
         )
 
     def get_trade(self, trade_id: str) -> TradeRecord | None:
         self._sync_for_read()
         with self._read_lock:
             row = self._read_conn.execute(
-                """
-                SELECT trade_id, market, symbol, timeframe, side, origin,
-                       opened_at, closed_at, entry_price, stop_loss, take_profit,
-                       exit_price, pnl, r_multiple, execution_score, notes,
-                       before_screenshot, after_screenshot, indicators_json
-                FROM trades
-                WHERE trade_id = ?
-                """,
+                f"SELECT {_TRADE_SELECT_COLS} FROM trades WHERE trade_id = ?",
                 (trade_id,),
             ).fetchone()
             return self._row_to_trade_locked(row) if row is not None else None
@@ -209,15 +306,9 @@ class SqliteStorageRepository(SqliteCandleCache):
         end_prefix = f"{end_day.isoformat()}T99:99:99"
         with self._read_lock:
             rows = self._read_conn.execute(
-                """
-                SELECT trade_id, market, symbol, timeframe, side, origin,
-                       opened_at, closed_at, entry_price, stop_loss, take_profit,
-                       exit_price, pnl, r_multiple, execution_score, notes,
-                       before_screenshot, after_screenshot, indicators_json
-                FROM trades
-                WHERE opened_at >= ? AND opened_at <= ?
-                ORDER BY opened_at ASC
-                """,
+                f"SELECT {_TRADE_SELECT_COLS} FROM trades "
+                "WHERE opened_at >= ? AND opened_at <= ? "
+                "ORDER BY opened_at ASC",
                 (start_prefix, end_prefix),
             ).fetchall()
             return [self._row_to_trade_locked(r) for r in rows]
@@ -301,3 +392,136 @@ class SqliteStorageRepository(SqliteCandleCache):
                 "SELECT symbol, market FROM favorites ORDER BY position ASC"
             ).fetchall()
         return [(str(r[0]), str(r[1])) for r in rows]
+
+    def save_learned_insights(self, insights: Sequence[LearnedInsight]) -> None:
+        if not insights:
+            return
+        rows = [
+            (
+                ins.symbol.upper(),
+                ins.timeframe,
+                ins.strategy_group_id,
+                ins.session,
+                ins.regime,
+                ins.verdict,
+                int(ins.study_trades),
+                int(ins.oos_trades),
+                float(ins.win_rate_oos),
+                float(ins.profit_factor_oos),
+                float(ins.expectancy_r_oos),
+                float(ins.bayesian_r),
+                float(ins.max_dd_oos),
+                float(ins.mae_p75_atr),
+                float(ins.mfe_p65_atr),
+                float(ins.recommended_sl_atr),
+                float(ins.recommended_rr),
+                ins.updated_at.isoformat(),
+                ins.summary,
+            )
+            for ins in insights
+        ]
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO learned_insights (
+                    symbol, timeframe, strategy_group_id, session, regime,
+                    verdict, study_trades, oos_trades, win_rate_oos,
+                    profit_factor_oos, expectancy_r_oos, bayesian_r,
+                    max_dd_oos, mae_p75_atr, mfe_p65_atr,
+                    recommended_sl_atr, recommended_rr, updated_at, summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+        self._writer.submit(_write)
+
+    def list_learned_insights(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        strategy_group_id: str | None = None,
+        verdict: str | None = None,
+    ) -> list[LearnedInsight]:
+        self._sync_for_read()
+        clauses: list[str] = []
+        params: list[object] = []
+        if symbol is not None:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if timeframe is not None:
+            clauses.append("timeframe = ?")
+            params.append(timeframe)
+        if strategy_group_id is not None:
+            clauses.append("strategy_group_id = ?")
+            params.append(strategy_group_id)
+        if verdict is not None:
+            clauses.append("verdict = ?")
+            params.append(verdict)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                f"""
+                SELECT symbol, timeframe, strategy_group_id, session, regime,
+                       verdict, study_trades, oos_trades, win_rate_oos,
+                       profit_factor_oos, expectancy_r_oos, bayesian_r,
+                       max_dd_oos, mae_p75_atr, mfe_p65_atr,
+                       recommended_sl_atr, recommended_rr, updated_at, summary
+                FROM learned_insights
+                {where_sql}
+                ORDER BY bayesian_r DESC, oos_trades DESC
+                """,
+                params,
+            ).fetchall()
+        return [
+            LearnedInsight(
+                symbol=str(r[0]),
+                timeframe=str(r[1]),
+                strategy_group_id=str(r[2]),
+                session=str(r[3]),
+                regime=str(r[4]),
+                verdict=str(r[5]),
+                study_trades=int(r[6]),
+                oos_trades=int(r[7]),
+                win_rate_oos=float(r[8]),
+                profit_factor_oos=float(r[9]),
+                expectancy_r_oos=float(r[10]),
+                bayesian_r=float(r[11]),
+                max_dd_oos=float(r[12]),
+                mae_p75_atr=float(r[13]),
+                mfe_p65_atr=float(r[14]),
+                recommended_sl_atr=float(r[15]),
+                recommended_rr=float(r[16]),
+                updated_at=datetime.fromisoformat(str(r[17])),
+                summary=str(r[18] or ""),
+            )
+            for r in rows
+        ]
+
+    def list_closed_trades_for_stats(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        strategy_group_id: str | None = None,
+        origins: Sequence[str] = ("manual", "paper"),
+    ) -> list[TradeRecord]:
+        self._sync_for_read()
+        clauses = ["symbol = ?", "timeframe = ?", "closed_at IS NOT NULL"]
+        params: list[object] = [symbol.upper(), timeframe]
+        if strategy_group_id:
+            clauses.append("(strategy_group_id = ? OR strategy_group_id = '')")
+            params.append(strategy_group_id)
+        if origins:
+            placeholders = ",".join("?" for _ in origins)
+            clauses.append(f"origin IN ({placeholders})")
+            params.extend(origins)
+        where_sql = " AND ".join(clauses)
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                f"SELECT {_TRADE_SELECT_COLS} FROM trades WHERE {where_sql} ORDER BY opened_at ASC",
+                params,
+            ).fetchall()
+            return [self._row_to_trade_locked(r) for r in rows]

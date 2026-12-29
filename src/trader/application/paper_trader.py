@@ -11,6 +11,7 @@ from trader.domain.events import (
     PaperPositionUpdated,
     PaperTradeClosed,
     SignalConfirmed,
+    StrategyContextUpdated,
     TradeLevelsUpdated,
 )
 from trader.domain.journal.levels import HitLevel, check_sl_tp_hit
@@ -28,6 +29,20 @@ class PaperAccountConfig:
 class _PaperPosition:
     trade: TradeRecord
     risk_amount: float
+    worst_price: float = 0.0
+    best_price: float = 0.0
+
+    def update_excursions(self, high: float, low: float) -> None:
+        if self.trade.side is Side.BUY:
+            if low < self.worst_price:
+                self.worst_price = low
+            if high > self.best_price:
+                self.best_price = high
+        else:
+            if high > self.worst_price:
+                self.worst_price = high
+            if low < self.best_price:
+                self.best_price = low
 
 
 class PaperTrader:
@@ -47,6 +62,7 @@ class PaperTrader:
         self.enabled: bool = True
         self.balance: float = self._cfg.initial_balance
         self._open_positions: dict[str, _PaperPosition] = {}
+        self._last_ctx_by_symbol: dict[str, StrategyContextUpdated] = {}
 
     @property
     def open_positions(self) -> dict[str, TradeRecord]:
@@ -77,7 +93,12 @@ class PaperTrader:
             origin="paper_manual",
             indicators_snapshot=indicators_snapshot,
         )
-        self._open_positions[sym] = _PaperPosition(trade=trade, risk_amount=risk_amount)
+        self._open_positions[sym] = _PaperPosition(
+            trade=trade,
+            risk_amount=risk_amount,
+            worst_price=entry_price,
+            best_price=entry_price,
+        )
         self._publish(
             PaperPositionUpdated(
                 trade=trade,
@@ -96,6 +117,8 @@ class PaperTrader:
             pos.trade.trade_id,
             exit_price=exit_price,
             risk_amount=pos.risk_amount,
+            worst_price=pos.worst_price if pos.worst_price > 0.0 else exit_price,
+            best_price=pos.best_price if pos.best_price > 0.0 else exit_price,
         )
         if closed.pnl is not None:
             self.balance += closed.pnl
@@ -113,6 +136,10 @@ class PaperTrader:
         if not self.enabled:
             return
 
+        if isinstance(event, StrategyContextUpdated):
+            self._last_ctx_by_symbol[event.symbol.upper()] = event
+            return
+
         if isinstance(event, TradeLevelsUpdated):
             sym = event.trade.symbol.upper()
             pos = self._open_positions.get(sym)
@@ -120,6 +147,8 @@ class PaperTrader:
                 self._open_positions[sym] = _PaperPosition(
                     trade=event.trade,
                     risk_amount=pos.risk_amount,
+                    worst_price=pos.worst_price,
+                    best_price=pos.best_price,
                 )
             return
 
@@ -129,6 +158,7 @@ class PaperTrader:
             pos = self._open_positions.get(sym)
             if pos is None:
                 return
+            pos.update_excursions(c.high, c.low)
             t = pos.trade
             hit = check_sl_tp_hit(
                 side=t.side,
@@ -154,6 +184,7 @@ class PaperTrader:
             if sl is None or tp is None:
                 return
             risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0)
+            ctx = self._last_ctx_by_symbol.get(sym)
             trade = self._journal.open_trade(
                 market=self.market,
                 symbol=sym,
@@ -164,8 +195,17 @@ class PaperTrader:
                 take_profit=tp,
                 origin="paper_signal",
                 indicators_snapshot=sig.indicators,
+                strategy_group_id=ctx.group_id if ctx is not None else "",
+                regime=ctx.regime if ctx is not None else "",
+                mtf_trend=ctx.mtf_direction if ctx is not None else "",
+                mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
             )
-            self._open_positions[sym] = _PaperPosition(trade=trade, risk_amount=risk_amount)
+            self._open_positions[sym] = _PaperPosition(
+                trade=trade,
+                risk_amount=risk_amount,
+                worst_price=sig.price,
+                best_price=sig.price,
+            )
             self._publish(
                 PaperPositionUpdated(
                     trade=trade,

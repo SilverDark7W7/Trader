@@ -62,6 +62,13 @@ class SimulatedTrade:
     r_multiple: float
     bars_held: int
     exit_reason: ExitReason
+    mae_atr: float = 0.0
+    mfe_atr: float = 0.0
+    mae_r: float = 0.0
+    mfe_r: float = 0.0
+    regime: str = ""
+    session: str = ""
+    hour_utc: int = 0
 
 
 @dataclass(frozen=True, slots=True)

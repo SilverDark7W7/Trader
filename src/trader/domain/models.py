@@ -140,6 +140,20 @@ class TradeRecord:
     before_screenshot: Path | None = None
     after_screenshot: Path | None = None
     indicators_snapshot: dict[str, float] = field(default_factory=dict)
+    # Fase 3: Snapshot de contexto al abrir y excursiones MAE/MFE al cerrar
+    strategy_group_id: str = ""
+    regime: str = ""
+    adx: float | None = None
+    atr_pct: float | None = None
+    mtf_trend: str = ""
+    mtf_aligned: bool | None = None
+    session: str = ""
+    hour_utc: int | None = None
+    has_real_volume: bool = True
+    mae_atr: float | None = None
+    mfe_atr: float | None = None
+    mae_r: float | None = None
+    mfe_r: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,24 +1,95 @@
 {
-  "id": "trader_fase2_sl_tp_checklist_v2",
+  "id": "trader_fase3_checklist_v1",
   "mode": "checklist",
-  "title": "Checklist Interactivo de Pruebas — Fase 2 + Modal SL/TP y Cierre Automático",
-  "subtitle": "Verifica el selector estilo broker (1m a 12h sin días), Modal SL/TP exclusivo (0% costo FPS) con asesor contextual, candado disciplinario, cierre automático, concurrencia y los 5 playbooks.",
-  "updated_at": "2026-12-29 17:02",
+  "title": "Checklist Interactivo de Pruebas — Fase 3 (Aprendizaje Mutuo, Auto-Estudio, Gimnasio y Duelo)",
+  "subtitle": "Verifica Memoria MAE/MFE + HistoricalRiskHint, Auto-Estudio Walk-Forward en subproceso spawn, Modo Gimnasio interactivo, Duelo Humano vs. Sistema + Sesgos, y controles previos.",
+  "updated_at": "2026-12-29 17:35",
   "launch_cmd": "uv run trader ui",
   "badges": [
-    { "text": "Fase 2 + Asesor SL/TP (0% FPS)", "tone": "cyan" },
-    { "text": "114 Tests · AST Blindado", "tone": "green" },
-    { "text": "Select Coloreado · Candado · Auto-Cierre", "tone": "amber" }
+    { "text": "Fase 3 Completa", "tone": "cyan" },
+    { "text": "120 Tests · AST Blindado", "tone": "green" },
+    { "text": "Walk-Forward Spawn · Gimnasio · Duelo", "tone": "amber" }
   ],
   "map_zones": [
-    { "label": "SL/TP, Candado & Auto-Cierre", "desc": "Modal, Breakeven y 0% costo FPS", "target": "sec-sl-tp", "tone": "green" },
-    { "label": "Concurrencia & Paper", "desc": "SqliteWriter sin 'Sin conexión'", "target": "sec-concurrency", "tone": "cyan" },
-    { "label": "5 Playbooks & Guía", "desc": "Tarjetas didácticas en Estrategia", "target": "sec-playbooks", "tone": "cyan" },
-    { "label": "Cripto ↔ Forex Auto", "desc": "Bloqueo VWAP + fallback ATR", "target": "sec-markets", "tone": "amber" },
-    { "label": "Régimen, MTF & Mentor", "desc": "ADX, MTF 4h y sugerencias", "target": "sec-mtf", "tone": "cyan" },
-    { "label": "Overlays & Backtest", "desc": "SMA/Fib/BB/VWAP y 5 grupos", "target": "sec-backtest", "tone": "green" }
+    { "label": "Memoria MAE/MFE & 4h", "desc": "HistoricalRiskHint + aviso Swing", "target": "sec-p3-memory", "tone": "green" },
+    { "label": "Auto-Estudio (Spawn)", "desc": "Walk-Forward 70/30 sin red", "target": "sec-p3-study", "tone": "cyan" },
+    { "label": "Modo Gimnasio", "desc": "Replay sin look-ahead (gym)", "target": "sec-p3-gym", "tone": "amber" },
+    { "label": "Duelo & Sesgos", "desc": "Tú vs. Sistema + filtro carril", "target": "sec-p3-duel", "tone": "cyan" },
+    { "label": "SL/TP, Velas & Select", "desc": "1m–12h, candado y colores", "target": "sec-sl-tp", "tone": "green" },
+    { "label": "Concurrencia & Backtest", "desc": "SqliteWriter y Puerta Calidad", "target": "sec-backtest", "tone": "green" }
   ],
   "sections": [
+    {
+      "id": "sec-p3-memory",
+      "title": "Fase 3 (Bloque A) — Memoria Limpia (Contexto + MAE/MFE), HistoricalRiskHint y Guía Swing 4h",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "p3-mae-mfe-save",
+          "title": "Registro automático de contexto y MAE/MFE al cerrar operación",
+          "desc": "Abre y cierra una operación manual (o Paper) y revisa la lista de operaciones del Diario.",
+          "expected": "Muestra el origen ([manual]/[paper_signal]) y las excursiones MAE/MFE en R junto a la operación, sin perder trades previos en data/trader.db."
+        },
+        {
+          "id": "p3-swing-hint",
+          "title": "Guía ligera Swing al usar 1m–3m con Playbook de estructura lenta",
+          "desc": "En 'En Vivo' elige velas de 1m y activa 'Tendencia Institucional (SMA + Fib)'.",
+          "expected": "Aparece un banner azul compacto debajo del gráfico con botones de 1 clic 'Cambiar a 15m' y 'Cambiar a 1h' sin escanear múltiples temporalidades."
+        }
+      ]
+    },
+    {
+      "id": "sec-p3-study",
+      "title": "Fase 3 (Bloque B) — Motor de Auto-Estudio Walk-Forward (Subproceso Spawn Aislado)",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "p3-study-ui",
+          "title": "Botón 'Auto-estudiar (Offline)' en pestaña Backtest sin congelar la UI",
+          "desc": "Abre 'Backtest' y pulsa 'Auto-estudiar (Offline)'. Mientras avanza la barra de progreso, navega o mueve la ventana (y prueba 'Cancelar' si deseas).",
+          "expected": "Corre en subproceso spawn leyendo solo SQLite (0 red), muestra progreso 0%→100%, despliega la Ficha de Conocimiento Aprendido (VALIDADO / SOBREAJUSTADO / MUESTRA INSUFICIENTE) y guarda en learned_insights."
+        },
+        {
+          "id": "p3-study-cli",
+          "title": "Comando CLI 'uv run trader study' sobre caché local (o --sync)",
+          "desc": "Ejecuta el Auto-Estudio desde terminal y revisa las insignias '✓ Validado por Auto-Estudio' en las tarjetas de Estrategia y el respaldo MAE/MFE en TradeLevelsDialog.",
+          "expected": "Imprime estudio 70% vs examen a ciegas 30%, MAE p75/MFE p65 y persiste fichas en SQLite.",
+          "cmd": "uv run trader study --symbol BTCUSDT --timeframe 15m --days 60"
+        }
+      ]
+    },
+    {
+      "id": "sec-p3-gym",
+      "title": "Fase 3 (Bloque C) — Modo Gimnasio (Replay Interactivo Vela por Vela)",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "p3-gym-replay",
+          "title": "Práctica paso a paso ocultando velas futuras y pausa automática del gráfico En Vivo",
+          "desc": "Abre la pestaña 'Gimnasio', pulsa 'Cargar sesión', prueba '+1 Vela', 'Reproducir / Pausar' y 'Saltar a próxima alerta'.",
+          "expected": "Revela solo velas pasadas, se detiene en alertas CASI LISTO/CONFIRMADA y pausa los repintados del gráfico En Vivo mientras estás en Gimnasio."
+        },
+        {
+          "id": "p3-gym-trades",
+          "title": "Entrar Compra/Venta (con modal SL/TP), Pasar (anotar motivo) y aislamiento origin='gym'",
+          "desc": "Registra una entrada en Gimnasio, avanza hasta tocar SL/TP, anota una pasada y revisa luego el Diario.",
+          "expected": "Auto-cierra al tocar SL/TP con MAE/MFE y resumen de sesión; en el Diario el trade aparece SOLO al filtrar carril 'Gimnasio (Replay)', sin contaminar el Diario Manual."
+        }
+      ]
+    },
+    {
+      "id": "sec-p3-duel",
+      "title": "Fase 3 (Bloque D) — Duelo Humano vs. Sistema + Detector de Sesgos en el Diario",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "p3-duel-filter",
+          "title": "Filtro por carril (Manual | Paper | Gimnasio | Todos) y bloque Duelo (7d / 30d)",
+          "desc": "En 'Diario' cambia el selector 'Carril' y la ventana 'Últimos 7/30 días' en el bloque 'Duelo: Tú vs. Sistema'.",
+          "expected": "Separa limpiamente las métricas por origen, compara Tú (Manual) vs. Sistema (Paper) con diagnósticos claros en español y muestra alertas de sesgos (FOMO/Moví el SL/horario) si aplican."
+        }
+      ]
+    },
     {
       "id": "sec-sl-tp",
       "title": "Nuevo — Selector de Velas (1m–12h), Modal SL/TP, Candado Disciplinario y Cierre Automático",

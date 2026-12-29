@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -39,6 +39,7 @@ from trader.adapters.ui.theme import (
 )
 from trader.adapters.ui.view_model import MarketViewModel
 from trader.application.journal_service import JournalService
+from trader.domain.journal.duel import compute_human_vs_system_duel, detect_behavioral_biases
 from trader.domain.journal.levels import (
     compute_sl_from_atr,
     compute_tp_from_rr,
@@ -69,6 +70,8 @@ class JournalWidget(QWidget):
         self._vm = vm
         self._capture_cb = capture_cb
         self._active_day: date = datetime.now(tz=UTC).date()
+        self._origin_filter: str = "manual"
+        self._duel_days: int = 30
         self._trades: list[TradeRecord] = []
         self._selected_trade_id: str | None = None
 
@@ -89,6 +92,21 @@ class JournalWidget(QWidget):
         left_vb.addWidget(lbl_q)
         left_vb.addWidget(self._lbl_verdict_sub)
         vb_lay.addLayout(left_vb, 1)
+
+        # Filtro estricto por carril/origen para no mezclar Manual, Paper y Gimnasio
+        lbl_orig = QLabel("Carril:")
+        lbl_orig.setObjectName("Muted")
+        self._cmb_origin_filter = QComboBox()
+        self._cmb_origin_filter.addItem("Manual (En Vivo)", "manual")
+        self._cmb_origin_filter.addItem("Paper Trading", "paper")
+        self._cmb_origin_filter.addItem("Gimnasio (Replay)", "gym")
+        self._cmb_origin_filter.addItem("Todos", "all")
+        self._cmb_origin_filter.setToolTip(
+            "Separa estadísticas por origen para que Gimnasio o Paper no contaminen tu Diario manual."
+        )
+        self._cmb_origin_filter.currentIndexChanged.connect(self._on_origin_filter_changed)
+        vb_lay.addWidget(lbl_orig)
+        vb_lay.addWidget(self._cmb_origin_filter)
 
         self._lbl_verdict_pill = QLabel("DÍA REGULAR • Disciplina 100%")
         self._lbl_verdict_pill.setStyleSheet(
@@ -137,6 +155,41 @@ class JournalWidget(QWidget):
 
         # Barra rápida de registro / cierre
         root.addWidget(self._build_quick_trade_bar())
+
+        # Duelo Humano vs. Sistema + Detector Proactivo de Sesgos
+        self._duel_card = QFrame()
+        self._duel_card.setObjectName("Panel")
+        duel_lay = QVBoxLayout(self._duel_card)
+        duel_lay.setContentsMargins(12, 8, 12, 8)
+        duel_lay.setSpacing(6)
+
+        d_hdr = QHBoxLayout()
+        lbl_duel_t = QLabel("Duelo: Tú vs. Sistema + Sesgos y MAE/MFE")
+        lbl_duel_t.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 800;")
+        self._cmb_duel_window = QComboBox()
+        self._cmb_duel_window.addItem("Últimos 7 días", 7)
+        self._cmb_duel_window.addItem("Últimos 30 días", 30)
+        self._cmb_duel_window.setCurrentIndex(1)
+        self._cmb_duel_window.currentIndexChanged.connect(self._on_duel_window_changed)
+        d_hdr.addWidget(lbl_duel_t)
+        d_hdr.addStretch(1)
+        d_hdr.addWidget(self._cmb_duel_window)
+        duel_lay.addLayout(d_hdr)
+
+        self._lbl_duel_summary = QLabel("")
+        self._lbl_duel_summary.setWordWrap(True)
+        self._lbl_duel_summary.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 600;")
+        duel_lay.addWidget(self._lbl_duel_summary)
+
+        self._lbl_bias_alerts = QLabel("")
+        self._lbl_bias_alerts.setWordWrap(True)
+        self._lbl_bias_alerts.setStyleSheet(
+            f"background-color: rgba(245, 158, 11, 0.14); color: {COLOR_AMBER}; "
+            f"border: 1px solid {COLOR_AMBER}; border-radius: 6px; padding: 6px 8px; font-weight: 700;"
+        )
+        self._lbl_bias_alerts.hide()
+        duel_lay.addWidget(self._lbl_bias_alerts)
+        root.addWidget(self._duel_card)
 
         # Cuerpo dividido: Operaciones + Antes/Después (izquierda) | Auditoría + Errores (derecha)
         body = QHBoxLayout()
@@ -388,6 +441,7 @@ class JournalWidget(QWidget):
             tp = compute_tp_from_rr(side, price, sl, rr_risk, rr_reward)
 
         indicators.setdefault("original_sl", sl)
+        ctx = self._vm.strategy_context
         trade = self._service.open_trade(
             market=market,
             symbol=self._vm.active_symbol,
@@ -399,6 +453,10 @@ class JournalWidget(QWidget):
             origin="signal" if sig is not None else "hotkey",
             before_screenshot=before_path,
             indicators_snapshot=indicators,
+            strategy_group_id=self._vm.active_group_id,
+            regime=ctx.regime if ctx is not None else "",
+            mtf_trend=ctx.mtf_direction if ctx is not None else "",
+            mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
         )
         self._selected_trade_id = trade.trade_id
         self.refresh()
@@ -416,6 +474,7 @@ class JournalWidget(QWidget):
         side = Side.BUY if self._cmb_side.currentText() == "COMPRA" else Side.SELL
         before_path = self._capture_cb("antes") if self._capture_cb is not None else None
         sig = self._vm.signal
+        ctx = self._vm.strategy_context
         trade = self._service.open_trade(
             market=MarketType.CRYPTO,
             symbol=self._vm.active_symbol,
@@ -427,6 +486,10 @@ class JournalWidget(QWidget):
             origin="manual",
             before_screenshot=before_path,
             indicators_snapshot=dict(sig.indicators) if sig is not None else {},
+            strategy_group_id=self._vm.active_group_id,
+            regime=ctx.regime if ctx is not None else "",
+            mtf_trend=ctx.mtf_direction if ctx is not None else "",
+            mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
         )
         self._selected_trade_id = trade.trade_id
         self.refresh()
@@ -437,6 +500,8 @@ class JournalWidget(QWidget):
         *,
         exit_price: float | None = None,
         confirm: bool = True,
+        worst_price: float | None = None,
+        best_price: float | None = None,
     ) -> TradeRecord | None:
         """Cierra una operación mostrando un modal claro de confirmación y consecuencias."""
         trade = next((t for t in self._trades if t.trade_id == trade_id), None)
@@ -490,6 +555,8 @@ class JournalWidget(QWidget):
             trade_id,
             exit_price=resolved_exit,
             after_screenshot=after_path,
+            worst_price=worst_price,
+            best_price=best_price,
         )
         self.refresh()
         return closed
@@ -592,9 +659,58 @@ class JournalWidget(QWidget):
             r_lay.addWidget(bar, 1)
             self._weekly_errors_box.addWidget(row_w)
 
+    def _on_origin_filter_changed(self, _index: int) -> None:
+        val = self._cmb_origin_filter.currentData()
+        self._origin_filter = str(val) if isinstance(val, str) else "manual"
+        self.refresh()
+
+    def _on_duel_window_changed(self, _index: int) -> None:
+        val = self._cmb_duel_window.currentData()
+        self._duel_days = int(val) if isinstance(val, int) else 30
+        self.refresh()
+
+    def latest_bias_notice(self) -> str:
+        """Devuelve el aviso de sesgo más prioritario para mostrar en el panel En Vivo."""
+        start_day = self._active_day - timedelta(days=self._duel_days - 1)
+        window_trades = self._service.list_trades_range(start_day, self._active_day)
+        biases = detect_behavioral_biases(
+            window_trades,
+            current_hour_utc=datetime.now(tz=UTC).hour,
+        )
+        return biases[0].message if biases else ""
+
     def refresh(self) -> None:
-        review = self._service.evaluate_day(self._active_day)
-        self._trades = self._service.list_day_trades(self._active_day)
+        review = self._service.evaluate_day(
+            self._active_day,
+            origin_filter=self._origin_filter,
+        )
+        self._trades = self._service.list_day_trades(
+            self._active_day,
+            origin_filter=self._origin_filter,
+        )
+
+        # Actualizar Duelo Humano vs. Sistema + Detector de Sesgos
+        start_day = self._active_day - timedelta(days=self._duel_days - 1)
+        window_trades = self._service.list_trades_range(start_day, self._active_day)
+        duel = compute_human_vs_system_duel(window_trades)
+        m, s = duel.manual, duel.system
+        diag_txt = " ".join(duel.diagnostics[:2])
+        self._lbl_duel_summary.setText(
+            f"Tú (Manual): {m.closed_trades} cerradas · WR {m.win_rate_pct:.0f}% · "
+            f"{m.avg_r:+.2f}R · Plan {m.plan_adherence_pct:.0f}% · MAE/MFE {m.avg_mae_r:.2f}/{m.avg_mfe_r:.2f}R   |   "
+            f"Sistema (Paper): {s.closed_trades} cerradas · WR {s.win_rate_pct:.0f}% · "
+            f"{s.avg_r:+.2f}R · MAE/MFE {s.avg_mae_r:.2f}/{s.avg_mfe_r:.2f}R\n"
+            f"Diagnóstico: {diag_txt}"
+        )
+        biases = detect_behavioral_biases(
+            window_trades,
+            current_hour_utc=datetime.now(tz=UTC).hour,
+        )
+        if biases:
+            self._lbl_bias_alerts.setText("\n".join(f"⚠ {b.message}" for b in biases[:2]))
+            self._lbl_bias_alerts.show()
+        else:
+            self._lbl_bias_alerts.hide()
 
         label_txt, color = _VERDICT_META.get(review.verdict, ("DÍA REGULAR", COLOR_NEUTRAL))
         self._lbl_verdict_pill.setText(
@@ -623,9 +739,16 @@ class JournalWidget(QWidget):
         for idx, t in enumerate(self._trades):
             side_txt = "COMPRA" if t.side is Side.BUY else "VENTA"
             status = f"{t.r_multiple:+.2f}R (${t.pnl:+,.2f})" if t.r_multiple is not None and t.pnl is not None else "ABIERTA"
+            mae_mfe = (
+                f" · MAE/MFE {t.mae_r:.1f}/{t.mfe_r:.1f}R"
+                if (t.mae_r is not None and t.mfe_r is not None)
+                else ""
+            )
             tags_txt = f" · [{', '.join(t.error_tags)}]" if t.error_tags else ""
             self._trades_list.addItem(
-                QListWidgetItem(f"{t.symbol} {t.timeframe} · {side_txt} · {status}{tags_txt}")
+                QListWidgetItem(
+                    f"[{t.origin}] {t.symbol} {t.timeframe} · {side_txt} · {status}{mae_mfe}{tags_txt}"
+                )
             )
             if t.trade_id == self._selected_trade_id:
                 selected_row = idx
@@ -641,4 +764,6 @@ class JournalWidget(QWidget):
         if review.reflection and not self._txt_reflection.toPlainText().strip():
             self._txt_reflection.setPlainText(review.reflection)
 
-        self._render_weekly_errors(self._service.weekly_error_ranking(self._active_day))
+        self._render_weekly_errors(
+            self._service.weekly_error_ranking(self._active_day, origin_filter=self._origin_filter)
+        )

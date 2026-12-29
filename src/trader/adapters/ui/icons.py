@@ -50,6 +50,7 @@ ICON_MAP: dict[str, str] = {
     "reset": "mdi6.restore",
     "font": "mdi6.format-size",
     "test_sound": "mdi6.volume-source",
+    "gym": "mdi6.dumbbell",
 }
 
 

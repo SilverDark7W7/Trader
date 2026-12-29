@@ -597,6 +597,97 @@ def _cmd_backtest(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_study(settings: Settings, args: argparse.Namespace) -> int:
+    from trader.adapters.study.worker import SpawnStudyRunner
+    from trader.application.self_study_service import SelfStudyService
+
+    market = MarketType(args.market or settings.markets.default_market)
+    default_sym = (
+        settings.markets.default_symbol
+        if market is MarketType.CRYPTO
+        else settings.feeds.forex.default_symbol
+    )
+    symbol = (args.symbol or default_sym).upper()
+    timeframe = args.timeframe
+    days = int(args.days)
+
+    if args.sync:
+        if market is MarketType.CRYPTO:
+            now_ms = wall_clock_ms()
+            start_ms = now_ms - days * 86_400_000
+            feed = BinanceFeed(
+                rest_base_url=settings.feeds.binance.rest_base_url,
+                ws_base_url=settings.feeds.binance.ws_base_url,
+            )
+            with SqliteCandleCache(settings.storage.db_path) as cache:
+                candles = run_async(
+                    sync_historical_cache(feed, cache, symbol, timeframe, start_ms, now_ms)
+                )
+            print(f"[SYNC] {len(candles)} velas cacheadas para {symbol} {timeframe}.")
+        else:
+            fx_feed = create_market_feed(market=MarketType.FOREX, settings=settings)
+            candles = run_async(fx_feed.fetch_historical(symbol, timeframe, 500))
+            with SqliteCandleCache(settings.storage.db_path) as cache:
+                cache.save_candles(candles)
+                cache.flush()
+            print(f"[SYNC] {len(candles)} velas Forex cacheadas para {symbol} {timeframe}.")
+
+    bt_cfg = BacktestConfig(
+        initial_capital=settings.backtest.initial_capital,
+        risk_per_trade_pct=settings.backtest.risk_per_trade_pct,
+        commission_bps=settings.backtest.commission_bps,
+        spread_bps=settings.backtest.spread_bps,
+        max_hold_candles=settings.backtest.max_hold_candles,
+        close_on_opposite_signal=settings.backtest.close_on_opposite_signal,
+        warmup_candles=settings.backtest.warmup_candles,
+    )
+    print(
+        f"Iniciando Auto-Estudio Walk-Forward (subproceso spawn, solo caché SQLite) "
+        f"para {symbol} {timeframe} [{market.value.upper()}]..."
+    )
+    t0 = time.perf_counter()
+    with SqliteStorageRepository(settings.storage.db_path) as repo:
+        service = SelfStudyService(repo=repo, runner=SpawnStudyRunner(), db_path=settings.storage.db_path)
+        try:
+            report = service.run_and_persist(
+                symbol=symbol,
+                timeframe=timeframe,
+                market=market,
+                engine_params=engine_params_from(settings),
+                backtest_config=bt_cfg,
+                min_study_trades=int(args.min_study),
+                min_oos_trades=int(args.min_oos),
+                on_progress=lambda pct, msg: print(f"  [{pct:>3}%] {msg}", flush=True),
+            )
+            repo.flush()
+        except Exception as exc:
+            print(f"[ERROR] {exc}")
+            return 1
+
+    elapsed_s = time.perf_counter() - t0
+    print(
+        f"\n--- Ficha de Auto-Estudio ({report.symbol} {report.timeframe} · "
+        f"{report.study_candles} estudio / {report.oos_candles} OOS · {elapsed_s:.2f}s) ---"
+    )
+    for r in report.results:
+        print(
+            f"  [{r.verdict.value:<20}] {r.strategy_group_id:<24} | "
+            f"Est={r.study_trades:>3} ({r.study_expectancy_r:+.2f}R) | "
+            f"OOS={r.oos_trades:>3} ({r.oos_expectancy_r:+.2f}R, Bayes={r.bayesian_r:+.2f}R, PF={r.oos_pf:.2f}) | "
+            f"MAE p75={r.mae_p75_atr:.2f}×ATR MFE p65={r.mfe_p65_atr:.2f}×ATR"
+        )
+    if report.best_validated is not None:
+        b = report.best_validated
+        print(
+            f"\nGANADOR VALIDADO: {b.strategy_group_id} — {b.summary} "
+            f"(SL sugerido {b.recommended_sl_atr:g}× ATR · R:R 1:{b.recommended_rr:g})"
+        )
+    else:
+        print("\nNingún Playbook superó el Examen a Ciegas con muestra suficiente.")
+    print(f"Fichas persistidas en learned_insights: {len(report.insights)}")
+    return 0
+
+
 def _cmd_profile(settings: Settings, args: argparse.Namespace) -> int:
     iters = max(200, int(args.iterations))
     rep = run_end_to_end_profile(iterations=iters, params=engine_params_from(settings))
@@ -696,6 +787,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     prof = sub.add_parser("profile", help="Perfila latencia extremo a extremo y uso de memoria.")
     prof.add_argument("--iterations", type=int, default=5_000, help="Número de ticks sintéticos.")
+
+    study = sub.add_parser(
+        "study",
+        help="Ejecuta Auto-Estudio Walk-Forward en subproceso spawn (solo caché local por defecto).",
+    )
+    study.add_argument("--market", choices=["crypto", "forex"], default=None, help="Mercado (crypto|forex).")
+    study.add_argument("--symbol", default=None, help="Par (ej. BTCUSDT o EURUSD).")
+    study.add_argument("--timeframe", default="15m", help="Temporalidad (ej. 15m, 1h, 4h).")
+    study.add_argument("--days", type=int, default=60, help="Días a sincronizar si se pasa --sync.")
+    study.add_argument("--sync", action="store_true", help="Descarga histórico a SQLite antes de estudiar.")
+    study.add_argument("--min-study", type=int, default=25, help="Mínimo de trades en bloque Estudio.")
+    study.add_argument("--min-oos", type=int, default=8, help="Mínimo de trades en Examen a Ciegas OOS.")
     return parser
 
 
@@ -710,6 +813,8 @@ def main(argv: Sequence[str] | None = None, config_path: Path | None = None) -> 
         return _cmd_bench(settings, args)
     if args.command == "backtest":
         return _cmd_backtest(settings, args)
+    if args.command == "study":
+        return _cmd_study(settings, args)
     if args.command == "profile":
         return _cmd_profile(settings, args)
     if args.command == "ui":

@@ -9,6 +9,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from trader.domain.events import AntiTiltAlert, TradeClosed, TradeLevelsUpdated, TradeRecorded
+from trader.domain.journal.context import (
+    build_historical_risk_hint,
+    classify_market_session,
+    compute_excursions,
+    normalize_origin,
+)
 from trader.domain.journal.levels import (
     SlAdjustmentKind,
     audit_sl_adjustment,
@@ -21,6 +27,7 @@ from trader.domain.journal.metrics import (
     compute_daily_review,
     evaluate_anti_tilt,
 )
+from trader.domain.journal.risk_advisor import HistoricalRiskHint
 from trader.domain.models import DailyReview, MarketType, Side, TradeRecord
 from trader.ports.storage import StorageRepository
 
@@ -44,8 +51,79 @@ class JournalService:
     def list_error_tags(self) -> list[str]:
         return self._repo.list_error_tags()
 
-    def list_day_trades(self, day: date) -> list[TradeRecord]:
-        return self._repo.list_trades_by_day(day)
+    def list_day_trades(self, day: date, *, origin_filter: str | None = None) -> list[TradeRecord]:
+        trades = self._repo.list_trades_by_day(day)
+        if not origin_filter or origin_filter == "all":
+            return trades
+        target = normalize_origin(origin_filter)
+        return [t for t in trades if normalize_origin(t.origin) == target]
+
+    def list_trades_range(
+        self,
+        start_day: date,
+        end_day: date,
+        *,
+        origin_filter: str | None = None,
+    ) -> list[TradeRecord]:
+        trades = self._repo.list_trades_range(start_day, end_day)
+        if not origin_filter or origin_filter == "all":
+            return trades
+        target = normalize_origin(origin_filter)
+        return [t for t in trades if normalize_origin(t.origin) == target]
+
+    def historical_risk_hint_for(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        strategy_group_id: str,
+        min_samples: int = 20,
+    ) -> HistoricalRiskHint | None:
+        """Consulta estadísticas MAE/MFE validadas (Auto-Estudio primero, luego historial real)."""
+        insights = self._repo.list_learned_insights(
+            symbol=symbol,
+            timeframe=timeframe,
+            strategy_group_id=strategy_group_id,
+            verdict="VALIDADO",
+        )
+        global_ins = next(
+            (i for i in insights if i.session == "ALL" and i.regime == "ALL"),
+            insights[0] if insights else None,
+        )
+        if global_ins is not None and (global_ins.study_trades + global_ins.oos_trades) >= min_samples:
+            total = global_ins.study_trades + global_ins.oos_trades
+            note = (
+                f"Respaldado por Auto-Estudio ({total} trades, OOS {global_ins.expectancy_r_oos:+.2f}R): "
+                f"75% de ganadoras retrocedió hasta {global_ins.mae_p75_atr:.2f}× ATR "
+                f"y alcanzó {global_ins.mfe_p65_atr:.2f}× ATR."
+            )
+            return HistoricalRiskHint(
+                sl_atr_mult=global_ins.recommended_sl_atr,
+                rr_reward=global_ins.recommended_rr,
+                sample_size=total,
+                note=note,
+            )
+
+        closed = self._repo.list_closed_trades_for_stats(
+            symbol=symbol,
+            timeframe=timeframe,
+            strategy_group_id=strategy_group_id,
+            origins=("manual", "signal", "hotkey", "paper", "paper_signal", "paper_manual"),
+        )
+        winners = [
+            t
+            for t in closed
+            if (t.r_multiple or 0.0) > 0.0
+            and t.mae_atr is not None
+            and t.mfe_atr is not None
+        ]
+        return build_historical_risk_hint(
+            winner_mae_atrs=[float(t.mae_atr) for t in winners if t.mae_atr is not None],
+            winner_mfe_atrs=[float(t.mfe_atr) for t in winners if t.mfe_atr is not None],
+            total_samples=len(closed),
+            min_samples=min_samples,
+            source_label="manual/paper",
+        )
 
     def open_trade(
         self,
@@ -61,7 +139,23 @@ class JournalService:
         opened_at: datetime | None = None,
         before_screenshot: Path | None = None,
         indicators_snapshot: dict[str, float] | None = None,
+        strategy_group_id: str = "",
+        regime: str = "",
+        adx: float | None = None,
+        atr_pct: float | None = None,
+        mtf_trend: str = "",
+        mtf_aligned: bool | None = None,
+        has_real_volume: bool | None = None,
     ) -> TradeRecord:
+        ts_open = opened_at or datetime.now(tz=UTC)
+        ind = dict(indicators_snapshot or {})
+        resolved_adx = adx if adx is not None else (float(ind["adx"]) if "adx" in ind else None)
+        atr_val = float(ind.get("atr", 0.0))
+        resolved_atr_pct = (
+            atr_pct
+            if atr_pct is not None
+            else ((atr_val / entry_price) * 100.0 if (entry_price > 0.0 and atr_val > 0.0) else None)
+        )
         trade = TradeRecord(
             trade_id=uuid4().hex[:12],
             market=market,
@@ -69,12 +163,21 @@ class JournalService:
             timeframe=timeframe,
             side=side,
             origin=origin,
-            opened_at=opened_at or datetime.now(tz=UTC),
+            opened_at=ts_open,
             entry_price=entry_price,
             stop_loss=stop_loss,
             take_profit=take_profit,
             before_screenshot=before_screenshot,
-            indicators_snapshot=dict(indicators_snapshot or {}),
+            indicators_snapshot=ind,
+            strategy_group_id=strategy_group_id,
+            regime=regime,
+            adx=resolved_adx,
+            atr_pct=resolved_atr_pct,
+            mtf_trend=mtf_trend,
+            mtf_aligned=mtf_aligned,
+            session=classify_market_session(ts_open),
+            hour_utc=ts_open.astimezone(UTC).hour if ts_open.tzinfo is not None else ts_open.hour,
+            has_real_volume=(market is MarketType.CRYPTO) if has_real_volume is None else bool(has_real_volume),
         )
         self._repo.save_trade(trade)
         self._publish(TradeRecorded(trade=trade))
@@ -88,6 +191,13 @@ class JournalService:
         risk_amount: float = 100.0,
         closed_at: datetime | None = None,
         after_screenshot: Path | None = None,
+        worst_price: float | None = None,
+        best_price: float | None = None,
+        atr: float | None = None,
+        mae_atr: float | None = None,
+        mfe_atr: float | None = None,
+        mae_r: float | None = None,
+        mfe_r: float | None = None,
     ) -> TradeRecord:
         existing = self._repo.get_trade(trade_id)
         if existing is None:
@@ -99,6 +209,33 @@ class JournalService:
             exit_price=exit_price,
             risk_amount=risk_amount,
         )
+        if mae_r is None or mfe_r is None:
+            w_p = exit_price if worst_price is None else worst_price
+            b_p = exit_price if best_price is None else best_price
+            if existing.side is Side.BUY:
+                w_p = min(w_p, existing.entry_price, exit_price)
+                b_p = max(b_p, existing.entry_price, exit_price)
+            else:
+                w_p = max(w_p, existing.entry_price, exit_price)
+                b_p = min(b_p, existing.entry_price, exit_price)
+            atr_used = (
+                atr
+                if atr is not None and atr > 0.0
+                else float(existing.indicators_snapshot.get("atr", 0.0))
+            )
+            exc = compute_excursions(
+                side=existing.side,
+                entry_price=existing.entry_price,
+                stop_loss=existing.stop_loss,
+                worst_price=w_p,
+                best_price=b_p,
+                atr=atr_used,
+            )
+            mae_atr = exc.mae_atr if mae_atr is None else mae_atr
+            mfe_atr = exc.mfe_atr if mfe_atr is None else mfe_atr
+            mae_r = exc.mae_r if mae_r is None else mae_r
+            mfe_r = exc.mfe_r if mfe_r is None else mfe_r
+
         updated = replace(
             existing,
             closed_at=closed_at or datetime.now(tz=UTC),
@@ -106,10 +243,15 @@ class JournalService:
             pnl=pnl,
             r_multiple=r_mult,
             after_screenshot=after_screenshot or existing.after_screenshot,
+            mae_atr=mae_atr,
+            mfe_atr=mfe_atr,
+            mae_r=mae_r,
+            mfe_r=mfe_r,
         )
         self._repo.save_trade(updated)
         self._publish(TradeClosed(trade=updated))
-        self._emit_anti_tilt_if_needed(updated.opened_at.date())
+        if normalize_origin(updated.origin) not in ("gym", "self_study", "backtest"):
+            self._emit_anti_tilt_if_needed(updated.opened_at.date())
         return updated
 
     def update_trade_levels(
@@ -219,7 +361,11 @@ class JournalService:
         return updated
 
     def check_anti_tilt(self, day: date) -> AntiTiltAlert | None:
-        trades = self._repo.list_trades_by_day(day)
+        trades = [
+            t
+            for t in self._repo.list_trades_by_day(day)
+            if normalize_origin(t.origin) not in ("gym", "self_study", "backtest")
+        ]
         return evaluate_anti_tilt(
             trades,
             consecutive_losses_limit=self._anti_tilt_limit,
@@ -236,8 +382,19 @@ class JournalService:
         *,
         reflection: str | None = None,
         improvement_action: str | None = None,
+        origin_filter: str | None = None,
     ) -> DailyReview:
-        trades = self._repo.list_trades_by_day(day)
+        all_trades = self._repo.list_trades_by_day(day)
+        if origin_filter and origin_filter != "all":
+            target = normalize_origin(origin_filter)
+            trades = [t for t in all_trades if normalize_origin(t.origin) == target]
+        else:
+            # Nunca contaminar la evaluación diaria en vivo con prácticas de Gimnasio o Auto-Estudio
+            trades = [
+                t
+                for t in all_trades
+                if normalize_origin(t.origin) not in ("gym", "self_study", "backtest")
+            ]
         existing = self._repo.get_daily_review(day)
         final_reflection = (
             reflection
@@ -255,10 +412,22 @@ class JournalService:
             reflection=final_reflection,
             improvement_action=final_action,
         )
-        self._repo.save_daily_review(review)
+        if not origin_filter or origin_filter == "all":
+            self._repo.save_daily_review(review)
         return review
 
-    def weekly_error_ranking(self, end_day: date) -> tuple[tuple[str, int], ...]:
+    def weekly_error_ranking(
+        self,
+        end_day: date,
+        *,
+        origin_filter: str | None = None,
+    ) -> tuple[tuple[str, int], ...]:
         start_day = end_day - timedelta(days=6)
-        trades = self._repo.list_trades_range(start_day, end_day)
+        trades = self.list_trades_range(start_day, end_day, origin_filter=origin_filter)
+        if not origin_filter or origin_filter == "all":
+            trades = [
+                t
+                for t in trades
+                if normalize_origin(t.origin) not in ("gym", "self_study", "backtest")
+            ]
         return aggregate_error_counts(trades)

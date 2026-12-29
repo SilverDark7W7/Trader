@@ -1,0 +1,447 @@
+"""Pestaña Gimnasio: práctica interactiva vela por vela sobre velas cacheadas (origin='gym')."""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from trader.adapters.ui.chart_widget import LiveChartWidget, format_price_label
+from trader.adapters.ui.icons import app_icon, app_pixmap
+from trader.adapters.ui.theme import (
+    ACCENT_CYAN,
+    COLOR_AMBER,
+    COLOR_GREEN,
+    COLOR_RED,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+)
+from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
+from trader.adapters.ui.view_model import MarketViewModel
+from trader.application.gym_service import GymService, GymStepResult
+from trader.config import StrategiesCatalog, UiPreferences, load_strategies_catalog
+from trader.domain.engine.indicators import IncrementalEMA
+from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr
+from trader.domain.journal.risk_advisor import RiskContext
+from trader.domain.models import Side, SignalStage
+
+
+class GymWidget(QWidget):
+    """Simulador interactivo paso a paso (vela futura oculta, auto-cierre SL/TP, origin='gym')."""
+
+    def __init__(
+        self,
+        gym_service: GymService,
+        vm: MarketViewModel,
+        *,
+        catalog: StrategiesCatalog | None = None,
+        prefs: UiPreferences | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._gym = gym_service
+        self._vm = vm
+        self._catalog = catalog or load_strategies_catalog()
+        self._prefs = (prefs or UiPreferences()).normalized()
+        self._planned_sl_tp: tuple[Side, float, float] | None = None
+        self._playing = False
+
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(700)
+        self._play_timer.timeout.connect(self._on_play_tick)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
+
+        # Barra superior de sesión y controles de replay
+        bar = QFrame()
+        bar.setObjectName("Panel")
+        b_lay = QHBoxLayout(bar)
+        b_lay.setContentsMargins(12, 8, 12, 8)
+        b_lay.setSpacing(8)
+
+        ico = QLabel()
+        ico.setPixmap(app_pixmap("gym", ACCENT_CYAN, 20))
+        lbl_t = QLabel("Modo Gimnasio (Práctica Sin Look-Ahead)")
+        lbl_t.setObjectName("Title")
+
+        self._cmb_group = QComboBox()
+        for g in self._catalog.groups:
+            if g.tier == "core":
+                self._cmb_group.addItem(g.name, g.id)
+
+        self._btn_load = QPushButton(" Cargar sesión")
+        self._btn_load.setIcon(app_icon("reset", ACCENT_CYAN))
+        self._btn_load.setStyleSheet(
+            f"background-color: rgba(56, 189, 248, 0.16); color: {ACCENT_CYAN}; "
+            f"border: 1px solid {ACCENT_CYAN}; font-weight: 800;"
+        )
+        self._btn_load.clicked.connect(self.load_current_asset_session)
+
+        self._btn_step = QPushButton(" +1 Vela")
+        self._btn_step.clicked.connect(self.step_one)
+        self._btn_play = QPushButton(" Reproducir")
+        self._btn_play.clicked.connect(self.toggle_play)
+        self._cmb_speed = QComboBox()
+        for label, ms in (("0.5×", 1200), ("1×", 700), ("2×", 350), ("4×", 160)):
+            self._cmb_speed.addItem(label, ms)
+        self._cmb_speed.setCurrentIndex(1)
+        self._cmb_speed.currentIndexChanged.connect(self._on_speed_changed)
+
+        self._btn_skip = QPushButton(" Saltar a próxima alerta")
+        self._btn_skip.setIcon(app_icon("alerts", COLOR_AMBER))
+        self._btn_skip.setStyleSheet(
+            f"background-color: rgba(245, 158, 11, 0.16); color: {COLOR_AMBER}; "
+            f"border: 1px solid {COLOR_AMBER}; font-weight: 800;"
+        )
+        self._btn_skip.clicked.connect(self.skip_to_signal)
+
+        self._lbl_remaining = QLabel("Sin sesión")
+        self._lbl_remaining.setObjectName("Muted")
+
+        b_lay.addWidget(ico)
+        b_lay.addWidget(lbl_t)
+        b_lay.addWidget(self._cmb_group)
+        b_lay.addWidget(self._btn_load)
+        b_lay.addStretch(1)
+        b_lay.addWidget(self._btn_step)
+        b_lay.addWidget(self._btn_play)
+        b_lay.addWidget(self._cmb_speed)
+        b_lay.addWidget(self._btn_skip)
+        b_lay.addWidget(self._lbl_remaining)
+        root.addWidget(bar)
+
+        # Cuerpo: Gráfico Replay (izquierda) + Panel de Decisión (derecha)
+        body = QHBoxLayout()
+        body.setSpacing(10)
+
+        chart_frame = QFrame()
+        chart_frame.setObjectName("Panel")
+        cf_lay = QVBoxLayout(chart_frame)
+        cf_lay.setContentsMargins(8, 8, 8, 8)
+        self._chart = LiveChartWidget()
+        cf_lay.addWidget(self._chart, 1)
+        body.addWidget(chart_frame, 1)
+
+        right = QFrame()
+        right.setObjectName("Panel")
+        right.setFixedWidth(310)
+        r_lay = QVBoxLayout(right)
+        r_lay.setContentsMargins(14, 12, 14, 14)
+        r_lay.setSpacing(10)
+
+        self._lbl_stage = QLabel("CARGA UNA SESIÓN")
+        self._lbl_stage.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._lbl_stage.setStyleSheet(
+            f"color: {ACCENT_CYAN}; background-color: #0f172a; border: 1px solid #263244; "
+            "border-radius: 8px; padding: 10px; font-weight: 900; font-size: 16px;"
+        )
+        r_lay.addWidget(self._lbl_stage)
+
+        self._lbl_mentor = QLabel(
+            "Pulsa 'Cargar sesión' para practicar sobre las velas cacheadas del activo actual. "
+            "Los trades se guardan aparte con origin='gym'."
+        )
+        self._lbl_mentor.setWordWrap(True)
+        self._lbl_mentor.setStyleSheet(f"color: {TEXT_PRIMARY};")
+        r_lay.addWidget(self._lbl_mentor)
+
+        self._lbl_position = QLabel("Sin posición abierta en Gimnasio.")
+        self._lbl_position.setWordWrap(True)
+        self._lbl_position.setStyleSheet(
+            f"color: {TEXT_MUTED}; background-color: #0f172a; border: 1px solid #263244; "
+            "border-radius: 6px; padding: 8px;"
+        )
+        r_lay.addWidget(self._lbl_position)
+
+        self._btn_levels = QPushButton(" Ajustar SL/TP (Modal)")
+        self._btn_levels.setIcon(app_icon("shield", ACCENT_CYAN))
+        self._btn_levels.clicked.connect(self._open_levels_modal)
+        r_lay.addWidget(self._btn_levels)
+
+        self._btn_buy = QPushButton(" Entrar Compra")
+        self._btn_buy.setIcon(app_icon("buy", COLOR_GREEN))
+        self._btn_buy.setStyleSheet(
+            f"background-color: rgba(16, 185, 129, 0.20); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; font-weight: 800; padding: 8px;"
+        )
+        self._btn_buy.clicked.connect(lambda: self.enter_trade(Side.BUY))
+
+        self._btn_sell = QPushButton(" Entrar Venta")
+        self._btn_sell.setIcon(app_icon("sell", COLOR_RED))
+        self._btn_sell.setStyleSheet(
+            f"background-color: rgba(239, 68, 68, 0.20); color: {COLOR_RED}; "
+            f"border: 1px solid {COLOR_RED}; font-weight: 800; padding: 8px;"
+        )
+        self._btn_sell.clicked.connect(lambda: self.enter_trade(Side.SELL))
+
+        self._btn_close = QPushButton(" Cerrar posición actual")
+        self._btn_close.setIcon(app_icon("close", COLOR_AMBER))
+        self._btn_close.clicked.connect(self.close_open_trade)
+        self._btn_close.setEnabled(False)
+
+        r_lay.addWidget(self._btn_buy)
+        r_lay.addWidget(self._btn_sell)
+        r_lay.addWidget(self._btn_close)
+
+        # Pasar (anotar por qué)
+        self._inp_pass = QLineEdit()
+        self._inp_pass.setPlaceholderText("Motivo para pasar (ej. contra MTF, poco volumen)...")
+        self._btn_pass = QPushButton(" Pasar (anotar motivo)")
+        self._btn_pass.clicked.connect(self.pass_current)
+        r_lay.addWidget(self._inp_pass)
+        r_lay.addWidget(self._btn_pass)
+
+        # Resumen de la sesión de práctica
+        self._lbl_summary = QLabel("Sesión: 0 trades · 0.00R · 0 pasadas")
+        self._lbl_summary.setWordWrap(True)
+        self._lbl_summary.setStyleSheet(
+            f"color: {TEXT_MUTED}; background-color: #0f172a; border: 1px solid #263244; "
+            "border-radius: 6px; padding: 8px; font-weight: 700;"
+        )
+        r_lay.addStretch(1)
+        r_lay.addWidget(self._lbl_summary)
+        body.addWidget(right, 0)
+        root.addLayout(body, 1)
+
+        self._set_controls_enabled(False)
+
+    def _set_controls_enabled(self, enabled: bool) -> None:
+        for w in (
+            self._btn_step,
+            self._btn_play,
+            self._btn_skip,
+            self._btn_levels,
+            self._btn_buy,
+            self._btn_sell,
+            self._btn_pass,
+        ):
+            w.setEnabled(enabled)
+
+    def pause_playback(self) -> None:
+        self._playing = False
+        self._play_timer.stop()
+        self._btn_play.setText(" Reproducir")
+
+    def load_current_asset_session(self) -> None:
+        self.pause_playback()
+        gid = self._cmb_group.currentData() or self._vm.active_group_id
+        sym = self._vm.active_symbol
+        tf = self._vm.active_timeframe
+        live_fallback = [c for c in self._vm.active_candles() if c.is_closed]
+        try:
+            rem = self._gym.start_session(symbol=sym, timeframe=tf, group_id=str(gid))
+        except ValueError:
+            if len(live_fallback) >= 25:
+                rem = self._gym.start_session(
+                    symbol=sym,
+                    timeframe=tf,
+                    group_id=str(gid),
+                    candles=live_fallback,
+                )
+            else:
+                self._lbl_mentor.setText(
+                    f"No hay suficientes velas cerradas en caché para {sym} {tf}. "
+                    "Espera a que cargue el gráfico En Vivo o corre un backtest."
+                )
+                return
+        self._planned_sl_tp = None
+        self._chart.reset_series_focus()
+        self._set_controls_enabled(True)
+        self._lbl_remaining.setText(f"{rem} velas ocultas")
+        self._refresh_view()
+
+    def _on_speed_changed(self) -> None:
+        ms = self._cmb_speed.currentData()
+        if isinstance(ms, int):
+            self._play_timer.setInterval(ms)
+
+    def toggle_play(self) -> None:
+        if not self._gym.active:
+            return
+        if self._playing:
+            self.pause_playback()
+        else:
+            self._playing = True
+            self._btn_play.setText(" Pausar")
+            self._play_timer.start()
+
+    def _on_play_tick(self) -> None:
+        res = self.step_one()
+        if res.finished or res.closed_trade is not None:
+            self.pause_playback()
+        elif res.signal is not None and res.signal.stage in (
+            SignalStage.PREPARING,
+            SignalStage.CONFIRMED,
+        ):
+            self.pause_playback()
+
+    def step_one(self) -> GymStepResult:
+        res = self._gym.step_one()
+        self._refresh_view(step=res)
+        return res
+
+    def skip_to_signal(self) -> GymStepResult:
+        self.pause_playback()
+        res = self._gym.skip_to_next_signal()
+        self._refresh_view(step=res)
+        return res
+
+    def _open_levels_modal(self) -> None:
+        candle = self._gym.current_candle()
+        if candle is None:
+            return
+        sig = self._gym.last_signal
+        ctx = self._gym.last_context
+        side = sig.side if (sig is not None and sig.side is not None) else Side.BUY
+        atr = float(sig.indicators.get("atr", 0.0)) if sig is not None else 0.0
+        sl = compute_sl_from_atr(side, candle.close, atr, self._prefs.default_sl_atr_mult)
+        tp = compute_tp_from_rr(
+            side, candle.close, sl, self._prefs.default_rr_risk, self._prefs.default_rr_reward
+        )
+        dlg = TradeLevelsDialog(
+            symbol=candle.symbol,
+            side=side,
+            entry_price=candle.close,
+            stop_loss=sl,
+            take_profit=tp,
+            atr=atr,
+            is_open_trade=False,
+            current_price=candle.close,
+            prefs=self._prefs,
+            risk_context=RiskContext(
+                regime=ctx.regime if ctx is not None else "unknown",
+                mtf_trend=ctx.mtf_direction if ctx is not None else "neutral",
+                strategy_group_id=ctx.group_id if ctx is not None else "impulso_rapido",
+                timeframe=candle.timeframe,
+            ),
+            parent=self,
+        )
+        try:
+            if dlg.exec():
+                new_sl, new_tp, *_ = dlg.result_levels()
+                self._planned_sl_tp = (side, new_sl, new_tp)
+                self._lbl_position.setText(
+                    f"Niveles listos ({side.value.upper()}): "
+                    f"SL {format_price_label(new_sl)} · TP {format_price_label(new_tp)}"
+                )
+        finally:
+            dlg.deleteLater()
+
+    def enter_trade(self, side: Side) -> None:
+        if not self._gym.active:
+            return
+        self.pause_playback()
+        sl = tp = None
+        if self._planned_sl_tp is not None and self._planned_sl_tp[0] is side:
+            sl, tp = self._planned_sl_tp[1], self._planned_sl_tp[2]
+        try:
+            self._gym.enter_trade(
+                side,
+                stop_loss=sl,
+                take_profit=tp,
+                rr_risk=self._prefs.default_rr_risk,
+                rr_reward=self._prefs.default_rr_reward,
+                sl_atr_mult=self._prefs.default_sl_atr_mult,
+            )
+            self._planned_sl_tp = None
+        except RuntimeError as exc:
+            self._lbl_position.setText(str(exc))
+        self._refresh_view()
+
+    def close_open_trade(self) -> None:
+        closed = self._gym.close_open_trade()
+        if closed is not None:
+            self._lbl_position.setText(
+                f"Cerrada manualmente: {closed.r_multiple or 0.0:+.2f}R "
+                f"(MAE {closed.mae_r or 0.0:.2f}R · MFE {closed.mfe_r or 0.0:.2f}R)"
+            )
+        self._refresh_view()
+
+    def pass_current(self) -> None:
+        note = self._gym.pass_signal(self._inp_pass.text())
+        self._inp_pass.clear()
+        self._lbl_position.setText(f"Pasada anotada: '{note.reason}'. Avanzando +1 vela...")
+        self.step_one()
+
+    def _refresh_view(self, step: GymStepResult | None = None) -> None:
+        visible = self._gym.visible_candles()
+        ema_f_calc = IncrementalEMA(20)
+        ema_s_calc = IncrementalEMA(50)
+        ef = [ema_f_calc.update(c.close) for c in visible]
+        es = [ema_s_calc.update(c.close) for c in visible]
+        self._chart.update_chart(visible, ef, es, [], force_focus=False)
+
+        open_t = self._gym.open_trade
+        if open_t is not None:
+            self._chart.set_price_levels(
+                open_t.entry_price,
+                open_t.stop_loss,
+                open_t.take_profit,
+                is_position=True,
+            )
+            side_txt = "COMPRA" if open_t.side is Side.BUY else "VENTA"
+            cur = self._gym.current_candle()
+            cur_p = cur.close if cur is not None else open_t.entry_price
+            self._lbl_position.setText(
+                f"ABIERTA (gym): {side_txt} @ {format_price_label(open_t.entry_price)} | "
+                f"Actual: {format_price_label(cur_p)} | "
+                f"SL {format_price_label(open_t.stop_loss)} · TP {format_price_label(open_t.take_profit)}"
+            )
+            self._btn_buy.setEnabled(False)
+            self._btn_sell.setEnabled(False)
+            self._btn_close.setEnabled(True)
+        else:
+            self._chart.set_price_levels(None, None, None, is_position=False)
+            self._btn_buy.setEnabled(self._gym.active)
+            self._btn_sell.setEnabled(self._gym.active)
+            self._btn_close.setEnabled(False)
+            if step is not None and step.closed_trade is not None:
+                ct = step.closed_trade
+                self._lbl_position.setText(
+                    f"Auto-cerrada por {step.hit_level}: {ct.r_multiple or 0.0:+.2f}R "
+                    f"(MAE {ct.mae_r or 0.0:.2f}R · MFE {ct.mfe_r or 0.0:.2f}R)"
+                )
+
+        sig = self._gym.last_signal
+        ctx = self._gym.last_context
+        if sig is not None and sig.stage is SignalStage.CONFIRMED:
+            st = "COMPRAR AHORA" if sig.side is Side.BUY else "VENDER AHORA"
+            col = COLOR_GREEN if sig.side is Side.BUY else COLOR_RED
+            self._lbl_stage.setText(f"{st} ({sig.confluences}/{sig.max_confluences})")
+            self._lbl_stage.setStyleSheet(
+                f"color: {col}; border: 2px solid {col}; border-radius: 8px; padding: 10px; font-weight: 900;"
+            )
+        elif sig is not None and sig.stage is SignalStage.PREPARING:
+            st = "CASI LISTO · COMPRA" if sig.side is Side.BUY else "CASI LISTO · VENTA"
+            self._lbl_stage.setText(f"{st} ({sig.confluences}/{sig.max_confluences})")
+            self._lbl_stage.setStyleSheet(
+                f"color: {COLOR_AMBER}; border: 2px solid {COLOR_AMBER}; border-radius: 8px; padding: 10px; font-weight: 900;"
+            )
+        else:
+            self._lbl_stage.setText("ESPERA (REPLAY)")
+            self._lbl_stage.setStyleSheet(
+                f"color: {TEXT_MUTED}; border: 1px solid #263244; border-radius: 8px; padding: 10px; font-weight: 800;"
+            )
+
+        if ctx is not None and ctx.mentor_message:
+            self._lbl_mentor.setText(f"Régimen: {ctx.regime.upper()} · {ctx.mentor_message}")
+        elif sig is not None:
+            self._lbl_mentor.setText(sig.reason)
+
+        self._lbl_remaining.setText(f"{self._gym.remaining_bars} velas restantes")
+        s = self._gym.session_summary()
+        self._lbl_summary.setText(
+            f"Sesión Gimnasio (origin='gym'): {s.total_trades} trades ({s.wins}G / {s.losses}P) · "
+            f"Neto {s.total_r:+.2f}R (prom {s.avg_r:+.2f}R) · Pasadas: {s.passes_count}\n"
+            f"MAE prom: {s.avg_mae_r:.2f}R · MFE prom: {s.avg_mfe_r:.2f}R"
+        )

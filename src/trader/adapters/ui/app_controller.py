@@ -15,9 +15,11 @@ from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.storage.signal_log import JsonlSignalLogger
 from trader.adapters.storage.sqlite import SqliteStorageRepository
+from trader.adapters.study.worker import SpawnStudyRunner
 from trader.adapters.ui.backtest_widget import BacktestWidget
 from trader.adapters.ui.dashboard_window import DashboardWindow
 from trader.adapters.ui.data_thread import DataWorkerThread, _groups_metadata_from
+from trader.adapters.ui.gym_widget import GymWidget
 from trader.adapters.ui.hotkeys import GlobalHotkeys
 from trader.adapters.ui.journal_widget import JournalWidget
 from trader.adapters.ui.overlay_window import OverlayWindow
@@ -26,9 +28,11 @@ from trader.adapters.ui.region_selector import RegionSelectorOverlay
 from trader.adapters.ui.sound import SoundPlayer
 from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
+from trader.application.gym_service import GymService
 from trader.application.journal_service import JournalService
 from trader.application.paper_trader import PaperAccountConfig, PaperTrader
 from trader.application.position_watcher import ManualPositionWatcher
+from trader.application.self_study_service import SelfStudyService
 from trader.config import Settings, UiPreferences, load_ui_preferences, save_ui_preferences
 from trader.domain.backtest.models import BacktestConfig
 from trader.domain.engine.rules import EngineParams
@@ -225,6 +229,22 @@ def run_desktop_ui(
     vm.active_group_id = initial_gid
 
     journal_widget = JournalWidget(journal_service, vm, capture_cb=perform_capture)
+    study_service = SelfStudyService(
+        repo=repo,
+        runner=SpawnStudyRunner(),
+        db_path=settings.storage.db_path,
+    )
+    gym_service = GymService(
+        repo=repo,
+        journal=journal_service,
+        engine_params=engine_params,
+    )
+    gym_widget = GymWidget(
+        gym_service=gym_service,
+        vm=vm,
+        catalog=settings.strategies,
+        prefs=ui_prefs,
+    )
     backtest_widget = BacktestWidget(
         vm=vm,
         db_path=settings.storage.db_path,
@@ -239,6 +259,7 @@ def run_desktop_ui(
             warmup_candles=settings.backtest.warmup_candles,
         ),
         group_names={g.id: g.name for g in settings.strategies.groups},
+        study_service=study_service,
     )
     watchlist = tuple(dict.fromkeys((*settings.markets.watchlist, *settings.feeds.forex.watchlist)))
     saved_favs = repo.load_favorites()
@@ -253,11 +274,15 @@ def run_desktop_ui(
         active_tfs,
         journal_widget=journal_widget,
         backtest_widget=backtest_widget,
+        gym_widget=gym_widget,
         favorites=saved_favs,
         engine_params=engine_params,
         preferences=ui_prefs,
         settings=settings,
+        study_badge_provider=study_service.validated_badge_for,
     )
+    backtest_widget.study_completed.connect(dashboard._strategy_widget.refresh_live)
+    dashboard.set_bias_notice(journal_widget.latest_bias_notice())
     dashboard.set_active_market_context(market)
     dashboard.set_active_group(initial_gid)
     dashboard.toggle_sidebar(ui_prefs.sidebar_visible)
@@ -289,9 +314,11 @@ def run_desktop_ui(
         if isinstance(event, (PaperPositionUpdated, PaperTradeClosed)):
             dashboard.set_paper_status(paper_trader.enabled, event.balance)
             journal_widget.refresh()
+            dashboard.set_bias_notice(journal_widget.latest_bias_notice())
         elif isinstance(event, (TradeRecorded, TradeClosed, TradeLevelsUpdated)):
             dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
             journal_widget.refresh()
+            dashboard.set_bias_notice(journal_widget.latest_bias_notice())
 
     bridge.event_received.connect(refresh_paper_ui, Qt.ConnectionType.QueuedConnection)
 
@@ -462,6 +489,11 @@ def run_desktop_ui(
 
         def _build_risk_context(ref_entry: float, target_market: MarketType, tf_str: str) -> RiskContext:
             atr_pct = (atr / ref_entry) * 100.0 if (ref_entry > 0.0 and atr > 0.0) else 0.0
+            hist_hint = journal_service.historical_risk_hint_for(
+                symbol=vm.active_symbol,
+                timeframe=tf_str,
+                strategy_group_id=vm.active_group_id,
+            )
             return RiskContext(
                 regime=ctx.regime if ctx is not None else "unknown",
                 mtf_trend=ctx.mtf_direction if ctx is not None else "neutral",
@@ -470,7 +502,7 @@ def run_desktop_ui(
                 strategy_group_id=vm.active_group_id,
                 timeframe=tf_str,
                 atr_pct=atr_pct,
-                historical_hint=None,
+                historical_hint=hist_hint,
             )
 
         if target_trade is not None:
@@ -574,7 +606,13 @@ def run_desktop_ui(
         vm.status_message.emit("Sonido de prueba reproducido.")
 
     def close_active_trade(trade_id: str) -> None:
-        closed = journal_widget.close_trade_with_confirmation(trade_id, confirm=True)
+        exc = position_watcher.excursions_for(trade_id)
+        closed = journal_widget.close_trade_with_confirmation(
+            trade_id,
+            confirm=True,
+            worst_price=exc[0] if exc is not None else None,
+            best_price=exc[1] if exc is not None else None,
+        )
         if closed is not None:
             vm.status_message.emit(
                 f"Operación {closed.symbol} cerrada ({closed.r_multiple or 0.0:+.2f}R)."

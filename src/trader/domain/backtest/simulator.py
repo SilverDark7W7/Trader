@@ -14,7 +14,8 @@ from trader.domain.backtest.models import (
 )
 from trader.domain.engine.rules import EngineParams
 from trader.domain.engine.signal_engine import SignalEngine
-from trader.domain.events import SignalConfirmed
+from trader.domain.events import SignalConfirmed, StrategyContextUpdated
+from trader.domain.journal.context import compute_excursions, session_from_ms
 from trader.domain.models import Candle, Side, SignalSnapshot
 
 
@@ -28,7 +29,25 @@ class _OpenPosition:
     take_profit: float
     quantity: float
     risk_amount: float
+    atr: float = 0.0
+    worst_price: float = 0.0
+    best_price: float = 0.0
+    regime: str = ""
+    session: str = ""
+    hour_utc: int = 0
     bars_held: int = 0
+
+    def update_excursions(self, high: float, low: float) -> None:
+        if self.side is Side.BUY:
+            if low < self.worst_price:
+                self.worst_price = low
+            if high > self.best_price:
+                self.best_price = high
+        else:
+            if high > self.worst_price:
+                self.worst_price = high
+            if low < self.best_price:
+                self.best_price = low
 
 
 def compute_metrics(
@@ -121,6 +140,14 @@ def _close_position(
     fees = (pos.entry_price + exit_price) * pos.quantity * commission_rate
     net_pnl = gross_pnl - fees
     r_multiple = net_pnl / pos.risk_amount if pos.risk_amount > 0.0 else 0.0
+    exc = compute_excursions(
+        side=pos.side,
+        entry_price=pos.entry_price,
+        stop_loss=pos.stop_loss,
+        worst_price=pos.worst_price if pos.worst_price > 0.0 else exit_price,
+        best_price=pos.best_price if pos.best_price > 0.0 else exit_price,
+        atr=pos.atr,
+    )
     return SimulatedTrade(
         trade_id=pos.trade_id,
         symbol=symbol,
@@ -140,6 +167,13 @@ def _close_position(
         r_multiple=r_multiple,
         bars_held=pos.bars_held,
         exit_reason=exit_reason,
+        mae_atr=exc.mae_atr,
+        mfe_atr=exc.mfe_atr,
+        mae_r=exc.mae_r,
+        mfe_r=exc.mfe_r,
+        regime=pos.regime,
+        session=pos.session,
+        hour_utc=pos.hour_utc,
     )
 
 
@@ -231,6 +265,7 @@ def run_backtest(
             sl_dist = abs(entry_fill - stop_loss)
             risk_amount = equity * (cfg.risk_per_trade_pct / 100.0)
             if sl_dist > 0.0 and risk_amount > 0.0 and equity > 0.0:
+                sess, h_utc = session_from_ms(candle.open_time_ms)
                 position = _OpenPosition(
                     trade_id=next_trade_id,
                     side=side,
@@ -240,6 +275,11 @@ def run_backtest(
                     take_profit=take_profit,
                     quantity=risk_amount / sl_dist,
                     risk_amount=risk_amount,
+                    atr=atr,
+                    worst_price=entry_fill,
+                    best_price=entry_fill,
+                    session=sess,
+                    hour_utc=h_utc,
                 )
                 next_trade_id += 1
             pending_signal = None
@@ -247,6 +287,7 @@ def run_backtest(
         # 2. Comprobar SL / TP dentro de la vela actual (desempate conservador: SL gana si ambos tocan)
         if position is not None:
             position.bars_held += 1
+            position.update_excursions(candle.high, candle.low)
             if position.side is Side.BUY:
                 hit_sl = candle.low <= position.stop_loss
                 hit_tp = candle.high >= position.take_profit
@@ -367,6 +408,9 @@ def run_group_backtest(
     group_id: str,
     engine_params: EngineParams | None = None,
     config: BacktestConfig | None = None,
+    *,
+    override_sl_atr_mult: float | None = None,
+    override_rr_reward: float | None = None,
 ) -> BacktestResult:
     """Simulador determinista sin look-ahead usando IndicatorHub + StrategyComposer."""
     from trader.domain.strategies.composer import StrategyComposer
@@ -427,6 +471,8 @@ def run_group_backtest(
     trades: list[SimulatedTrade] = []
     position: _OpenPosition | None = None
     pending_signal: SignalSnapshot | None = None
+    pending_regime: str = ""
+    last_regime: str = ""
     next_trade_id = 1
 
     for candle in eval_candles:
@@ -438,28 +484,35 @@ def run_group_backtest(
                 else candle.open * (1.0 - half_spread)
             )
             atr = float(pending_signal.indicators.get("atr", 0.0))
-            raw_sl = pending_signal.indicators.get("stop_suggest")
-            raw_tp = pending_signal.indicators.get("target_suggest")
-            if raw_sl is not None and raw_tp is not None:
-                sl_offset = abs(pending_signal.price - raw_sl)
-                tp_offset = abs(raw_tp - pending_signal.price)
+            if override_sl_atr_mult is not None and override_rr_reward is not None and atr > 0.0:
+                sl_offset = atr * override_sl_atr_mult
+                tp_offset = sl_offset * override_rr_reward
                 stop_loss = entry_fill - sl_offset if side is Side.BUY else entry_fill + sl_offset
                 take_profit = entry_fill + tp_offset if side is Side.BUY else entry_fill - tp_offset
             else:
-                stop_loss = (
-                    entry_fill - atr * params.atr_stop_multiplier
-                    if side is Side.BUY
-                    else entry_fill + atr * params.atr_stop_multiplier
-                )
-                take_profit = (
-                    entry_fill + atr * params.atr_target_multiplier
-                    if side is Side.BUY
-                    else entry_fill - atr * params.atr_target_multiplier
-                )
+                raw_sl = pending_signal.indicators.get("stop_suggest")
+                raw_tp = pending_signal.indicators.get("target_suggest")
+                if raw_sl is not None and raw_tp is not None:
+                    sl_offset = abs(pending_signal.price - raw_sl)
+                    tp_offset = abs(raw_tp - pending_signal.price)
+                    stop_loss = entry_fill - sl_offset if side is Side.BUY else entry_fill + sl_offset
+                    take_profit = entry_fill + tp_offset if side is Side.BUY else entry_fill - tp_offset
+                else:
+                    stop_loss = (
+                        entry_fill - atr * params.atr_stop_multiplier
+                        if side is Side.BUY
+                        else entry_fill + atr * params.atr_stop_multiplier
+                    )
+                    take_profit = (
+                        entry_fill + atr * params.atr_target_multiplier
+                        if side is Side.BUY
+                        else entry_fill - atr * params.atr_target_multiplier
+                    )
 
             sl_dist = abs(entry_fill - stop_loss)
             risk_amount = equity * (cfg.risk_per_trade_pct / 100.0)
             if sl_dist > 0.0 and risk_amount > 0.0 and equity > 0.0:
+                sess, h_utc = session_from_ms(candle.open_time_ms)
                 position = _OpenPosition(
                     trade_id=next_trade_id,
                     side=side,
@@ -469,12 +522,19 @@ def run_group_backtest(
                     take_profit=take_profit,
                     quantity=risk_amount / sl_dist,
                     risk_amount=risk_amount,
+                    atr=atr,
+                    worst_price=entry_fill,
+                    best_price=entry_fill,
+                    regime=pending_regime,
+                    session=sess,
+                    hour_utc=h_utc,
                 )
                 next_trade_id += 1
             pending_signal = None
 
         if position is not None:
             position.bars_held += 1
+            position.update_excursions(candle.high, candle.low)
             if position.side is Side.BUY:
                 hit_sl = candle.low <= position.stop_loss
                 hit_tp = candle.high >= position.take_profit
@@ -499,7 +559,11 @@ def run_group_backtest(
                 equity += trade.net_pnl
                 position = None
 
-        confirmed = _extract_confirmed_signal(composer.on_candle(candle))
+        out_events = composer.on_candle(candle)
+        for ev in out_events:
+            if isinstance(ev, StrategyContextUpdated):
+                last_regime = ev.regime
+        confirmed = _extract_confirmed_signal(out_events)
 
         if position is not None:
             exit_reason: ExitReason | None = None
@@ -511,6 +575,7 @@ def run_group_backtest(
             ):
                 exit_reason = ExitReason.OPPOSITE_SIGNAL
                 pending_signal = confirmed
+                pending_regime = last_regime
             elif cfg.max_hold_candles > 0 and position.bars_held >= cfg.max_hold_candles:
                 exit_reason = ExitReason.TIME_STOP
 
@@ -528,6 +593,7 @@ def run_group_backtest(
                 position = None
         elif confirmed is not None and confirmed.side is not None:
             pending_signal = confirmed
+            pending_regime = last_regime
 
         equity_curve.append(equity)
 
