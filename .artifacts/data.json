@@ -3,7 +3,7 @@
   "mode": "checklist",
   "title": "Checklist Interactivo de Pruebas — Fase 2 + Modal SL/TP y Cierre Automático",
   "subtitle": "Verifica el selector estilo broker (1m a 12h sin días), Modal SL/TP exclusivo (0% costo FPS) con asesor contextual, candado disciplinario, cierre automático, concurrencia y los 5 playbooks.",
-  "updated_at": "2026-12-29 17:00",
+  "updated_at": "2026-12-29 17:02",
   "launch_cmd": "uv run trader ui",
   "badges": [
     { "text": "Fase 2 + Asesor SL/TP (0% FPS)", "tone": "cyan" },
@@ -201,9 +201,9 @@
         },
         {
           "id": "bt-gate",
-          "title": "Puerta de calidad completa (113 tests, AST, bench y profile)",
+          "title": "Puerta de calidad completa (114 tests, AST, bench y profile)",
           "desc": "Opcional: re-confirmar todas las pruebas automatizadas y latencias.",
-          "expected": "113 passed (0 warnings), bench ~7.5 µs, profile ~67.6 µs/tick local y SQLite ~9.5 µs.",
+          "expected": "114 passed (0 warnings), bench ~10.9 µs, profile ~92.9 µs/tick local y SQLite ~10.9 µs.",
           "cmd": "uv run pytest -v && uv run trader bench --candles 20000 && uv run trader profile --iterations 5000"
         }
       ]
