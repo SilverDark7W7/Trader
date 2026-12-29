@@ -11,7 +11,9 @@ from trader.domain.events import (
     PaperPositionUpdated,
     PaperTradeClosed,
     SignalConfirmed,
+    TradeLevelsUpdated,
 )
+from trader.domain.journal.levels import HitLevel, check_sl_tp_hit
 from trader.domain.models import MarketType, Side, TradeRecord
 
 
@@ -111,6 +113,16 @@ class PaperTrader:
         if not self.enabled:
             return
 
+        if isinstance(event, TradeLevelsUpdated):
+            sym = event.trade.symbol.upper()
+            pos = self._open_positions.get(sym)
+            if pos is not None and pos.trade.trade_id == event.trade.trade_id:
+                self._open_positions[sym] = _PaperPosition(
+                    trade=event.trade,
+                    risk_amount=pos.risk_amount,
+                )
+            return
+
         if isinstance(event, CandleUpdated):
             c = event.candle
             sym = c.symbol.upper()
@@ -118,16 +130,17 @@ class PaperTrader:
             if pos is None:
                 return
             t = pos.trade
-            if t.side is Side.BUY:
-                hit_sl = c.low <= t.stop_loss
-                hit_tp = c.high >= t.take_profit
-            else:
-                hit_sl = c.high >= t.stop_loss
-                hit_tp = c.low <= t.take_profit
-
-            if hit_sl:
+            hit = check_sl_tp_hit(
+                side=t.side,
+                stop_loss=t.stop_loss,
+                take_profit=t.take_profit,
+                price=c.close,
+                high=c.high,
+                low=c.low,
+            )
+            if hit is HitLevel.SL:
                 self.close_position(sym, t.stop_loss)
-            elif hit_tp:
+            elif hit is HitLevel.TP:
                 self.close_position(sym, t.take_profit)
             return
 

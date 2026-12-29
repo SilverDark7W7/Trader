@@ -33,6 +33,7 @@ class PositionMonitorWindow(QWidget):
     """Ventana independiente para vigilar operaciones abiertas en vivo (PnL, R, SL/TP y cierre)."""
 
     request_close_trade = Signal(str)
+    request_edit_trade_levels = Signal(str)
 
     def __init__(self, vm: MarketViewModel, font_size: int = 14) -> None:
         super().__init__(None, Qt.WindowType.Window)
@@ -141,6 +142,10 @@ class PositionMonitorWindow(QWidget):
         lbl_tp = QLabel("TP")
         lbl_tp.setStyleSheet(f"color: {COLOR_GREEN}; font-weight: 700; background: transparent;")
 
+        btn_edit = QPushButton(" Editar SL/TP")
+        btn_edit.setIcon(app_icon("shield", ACCENT_CYAN))
+        btn_edit.clicked.connect(lambda _c, tid=trade.trade_id: self.request_edit_trade_levels.emit(tid))
+
         btn_close = QPushButton(" Cerrar operación")
         btn_close.setIcon(app_icon("close", COLOR_RED))
         btn_close.setStyleSheet(
@@ -153,6 +158,7 @@ class PositionMonitorWindow(QWidget):
         bot.addWidget(bar, 1)
         bot.addWidget(lbl_tp)
         bot.addSpacing(8)
+        bot.addWidget(btn_edit)
         bot.addWidget(btn_close)
         lay.addLayout(bot)
         return card

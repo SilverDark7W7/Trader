@@ -143,6 +143,10 @@ class UiPreferences:
     active_group_forex: str = "impulso_rapido"
     suggest_regime_switch: bool = True
     show_experimental_groups: bool = False
+    default_rr_risk: float = 1.0
+    default_rr_reward: float = 2.0
+    default_sl_atr_mult: float = 1.5
+    auto_close_manual_sl_tp: bool = True
 
     def active_group_for(self, market_value: str) -> str:
         return (
@@ -152,41 +156,29 @@ class UiPreferences:
         )
 
     def with_group_for(self, market_value: str, group_id: str) -> UiPreferences:
+        from dataclasses import replace
+
         if market_value.lower() == "forex":
-            return UiPreferences(
-                font_size=self.font_size,
-                icon_size=self.icon_size,
-                sidebar_visible=self.sidebar_visible,
-                visible_bars=self.visible_bars,
-                show_grid=self.show_grid,
-                show_levels=self.show_levels,
-                default_timeframe=self.default_timeframe,
-                show_overlay_on_start=self.show_overlay_on_start,
-                overlay_opacity=self.overlay_opacity,
-                ghost_opacity=self.ghost_opacity,
-                sound_enabled=self.sound_enabled,
-                active_group_crypto=self.active_group_crypto,
-                active_group_forex=group_id,
-                suggest_regime_switch=self.suggest_regime_switch,
-                show_experimental_groups=self.show_experimental_groups,
-            )
-        return UiPreferences(
-            font_size=self.font_size,
-            icon_size=self.icon_size,
-            sidebar_visible=self.sidebar_visible,
-            visible_bars=self.visible_bars,
-            show_grid=self.show_grid,
-            show_levels=self.show_levels,
-            default_timeframe=self.default_timeframe,
-            show_overlay_on_start=self.show_overlay_on_start,
-            overlay_opacity=self.overlay_opacity,
-            ghost_opacity=self.ghost_opacity,
-            sound_enabled=self.sound_enabled,
-            active_group_crypto=group_id,
-            active_group_forex=self.active_group_forex,
-            suggest_regime_switch=self.suggest_regime_switch,
-            show_experimental_groups=self.show_experimental_groups,
-        )
+            return replace(self, active_group_forex=group_id)
+        return replace(self, active_group_crypto=group_id)
+
+    def with_sl_tp_prefs(
+        self,
+        *,
+        rr_risk: float,
+        rr_reward: float,
+        sl_atr_mult: float,
+        auto_close_manual_sl_tp: bool,
+    ) -> UiPreferences:
+        from dataclasses import replace
+
+        return replace(
+            self,
+            default_rr_risk=rr_risk,
+            default_rr_reward=rr_reward,
+            default_sl_atr_mult=sl_atr_mult,
+            auto_close_manual_sl_tp=auto_close_manual_sl_tp,
+        ).normalized()
 
     def normalized(self) -> UiPreferences:
         return UiPreferences(
@@ -205,6 +197,10 @@ class UiPreferences:
             active_group_forex=str(self.active_group_forex or "impulso_rapido"),
             suggest_regime_switch=bool(self.suggest_regime_switch),
             show_experimental_groups=bool(self.show_experimental_groups),
+            default_rr_risk=max(0.1, min(10.0, float(self.default_rr_risk))),
+            default_rr_reward=max(0.1, min(20.0, float(self.default_rr_reward))),
+            default_sl_atr_mult=max(0.2, min(10.0, float(self.default_sl_atr_mult))),
+            auto_close_manual_sl_tp=bool(self.auto_close_manual_sl_tp),
         )
 
 
@@ -252,6 +248,14 @@ def load_ui_preferences(path: Path) -> UiPreferences:
             ),
             show_experimental_groups=bool(
                 raw.get("show_experimental_groups", defaults.show_experimental_groups)
+            ),
+            default_rr_risk=float(raw.get("default_rr_risk", defaults.default_rr_risk)),
+            default_rr_reward=float(raw.get("default_rr_reward", defaults.default_rr_reward)),
+            default_sl_atr_mult=float(
+                raw.get("default_sl_atr_mult", defaults.default_sl_atr_mult)
+            ),
+            auto_close_manual_sl_tp=bool(
+                raw.get("auto_close_manual_sl_tp", defaults.auto_close_manual_sl_tp)
             ),
         ).normalized()
     except (OSError, ValueError, TypeError):

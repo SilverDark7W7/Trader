@@ -1,0 +1,125 @@
+"""Vigilante en tiempo real (hilo de datos) de toque de SL/TP para operaciones manuales."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable
+
+from trader.application.journal_service import JournalService
+from trader.domain.events import (
+    CandleUpdated,
+    TradeClosed,
+    TradeLevelsUpdated,
+    TradeRecorded,
+    TradeSlTpHit,
+)
+from trader.domain.journal.levels import HitLevel, check_sl_tp_hit
+from trader.domain.models import TradeRecord
+
+
+class ManualPositionWatcher:
+    """Evalúa operaciones manuales abiertas por tick fuera del hilo Qt."""
+
+    def __init__(
+        self,
+        journal: JournalService,
+        publish: Callable[[object], None],
+        *,
+        auto_close_enabled: bool = True,
+        default_risk_amount: float = 100.0,
+    ) -> None:
+        self._journal = journal
+        self._publish = publish
+        self.auto_close_enabled: bool = auto_close_enabled
+        self._default_risk_amount = default_risk_amount
+        self._lock = threading.RLock()
+        self._open_manual: dict[str, TradeRecord] = {}
+        self._alerted_hits: set[tuple[str, str]] = set()
+
+    def track_existing(self, trades: list[TradeRecord]) -> None:
+        with self._lock:
+            for t in trades:
+                if t.closed_at is None and not t.origin.startswith("paper"):
+                    self._open_manual[t.trade_id] = t
+
+    def handle(self, event: object) -> None:
+        if isinstance(event, TradeRecorded):
+            t = event.trade
+            if t.closed_at is None and not t.origin.startswith("paper"):
+                with self._lock:
+                    self._open_manual[t.trade_id] = t
+            return
+
+        if isinstance(event, TradeLevelsUpdated):
+            t = event.trade
+            with self._lock:
+                if t.trade_id in self._open_manual:
+                    self._open_manual[t.trade_id] = t
+                    # Al editar niveles, permitir nueva alerta si se alcanza el nuevo SL/TP
+                    self._alerted_hits.discard((t.trade_id, HitLevel.SL.value))
+                    self._alerted_hits.discard((t.trade_id, HitLevel.TP.value))
+            return
+
+        if isinstance(event, TradeClosed):
+            tid = event.trade.trade_id
+            with self._lock:
+                self._open_manual.pop(tid, None)
+                self._alerted_hits.discard((tid, HitLevel.SL.value))
+                self._alerted_hits.discard((tid, HitLevel.TP.value))
+            return
+
+        if isinstance(event, CandleUpdated):
+            c = event.candle
+            sym = c.symbol.upper()
+            with self._lock:
+                candidates = [
+                    t for t in self._open_manual.values() if t.symbol.upper() == sym
+                ]
+            if not candidates:
+                return
+
+            for trade in candidates:
+                hit = check_sl_tp_hit(
+                    side=trade.side,
+                    stop_loss=trade.stop_loss,
+                    take_profit=trade.take_profit,
+                    price=c.close,
+                    high=c.high,
+                    low=c.low,
+                )
+                if hit is None:
+                    continue
+
+                hit_price = trade.stop_loss if hit is HitLevel.SL else trade.take_profit
+                if self.auto_close_enabled:
+                    with self._lock:
+                        if trade.trade_id not in self._open_manual:
+                            continue
+                        self._open_manual.pop(trade.trade_id, None)
+                    closed = self._journal.close_trade(
+                        trade.trade_id,
+                        exit_price=hit_price,
+                        risk_amount=self._default_risk_amount,
+                    )
+                    self._publish(
+                        TradeSlTpHit(
+                            trade=closed,
+                            hit_level=hit.value,
+                            hit_price=hit_price,
+                            auto_closed=True,
+                        )
+                    )
+                else:
+                    alert_key = (trade.trade_id, hit.value)
+                    with self._lock:
+                        if alert_key in self._alerted_hits:
+                            continue
+                        self._alerted_hits.add(alert_key)
+                    self._publish(
+                        TradeSlTpHit(
+                            trade=trade,
+                            hit_level=hit.value,
+                            hit_price=hit_price,
+                            auto_closed=False,
+                        )
+                    )

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -24,12 +24,15 @@ from trader.adapters.ui.overlay_window import OverlayWindow
 from trader.adapters.ui.position_monitor_window import PositionMonitorWindow
 from trader.adapters.ui.region_selector import RegionSelectorOverlay
 from trader.adapters.ui.sound import SoundPlayer
+from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
 from trader.application.journal_service import JournalService
 from trader.application.paper_trader import PaperAccountConfig, PaperTrader
+from trader.application.position_watcher import ManualPositionWatcher
 from trader.config import Settings, UiPreferences, load_ui_preferences, save_ui_preferences
 from trader.domain.backtest.models import BacktestConfig
 from trader.domain.engine.rules import EngineParams
+from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr
 from trader.domain.regime.classifier import MarketRegime
 from trader.domain.strategies.recommender import StrategyRecommender
 from trader.domain.events import (
@@ -40,7 +43,9 @@ from trader.domain.events import (
     SignalConfirmed,
     SignalPreparing,
     TradeClosed,
+    TradeLevelsUpdated,
     TradeRecorded,
+    TradeSlTpHit,
 )
 from trader.domain.models import Candle, LatencyStatus, MarketType, Side
 from trader.ports.capture import CaptureRegion
@@ -137,8 +142,23 @@ def run_desktop_ui(
         publish=bus.publish,
     )
     paper_trader.enabled = enable_paper
-    # PaperTrader corre en el hilo de datos (bus) y escribe sin bloquear vía SqliteWriter
+    # PaperTrader y ManualPositionWatcher corren en el hilo de datos (bus) sin bloquear Qt
     bus.subscribe(object, paper_trader.handle)
+
+    position_watcher = ManualPositionWatcher(
+        journal=journal_service,
+        publish=bus.publish,
+        auto_close_enabled=ui_prefs.auto_close_manual_sl_tp,
+    )
+    today_open_trades = [
+        t
+        for t in journal_service.list_day_trades(datetime.now(tz=UTC).date())
+        if t.closed_at is None
+    ]
+    position_watcher.track_existing(today_open_trades)
+    for open_t in today_open_trades:
+        vm.on_event(TradeRecorded(trade=open_t))
+    bus.subscribe(object, position_watcher.handle)
 
     overlay = OverlayWindow(vm)
     overlay.apply_preferences(ui_prefs)
@@ -268,11 +288,24 @@ def run_desktop_ui(
         if isinstance(event, (PaperPositionUpdated, PaperTradeClosed)):
             dashboard.set_paper_status(paper_trader.enabled, event.balance)
             journal_widget.refresh()
-        elif isinstance(event, (TradeRecorded, TradeClosed)):
+        elif isinstance(event, (TradeRecorded, TradeClosed, TradeLevelsUpdated)):
             dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
             journal_widget.refresh()
 
     bridge.event_received.connect(refresh_paper_ui, Qt.ConnectionType.QueuedConnection)
+
+    def on_sl_tp_hit(event: object) -> None:
+        if not isinstance(event, TradeSlTpHit):
+            return
+        sound.play("buy" if event.hit_level.upper() == "TP" else "critical")
+        if event.auto_closed:
+            after_shot = perform_capture(f"despues_{event.hit_level.lower()}")
+            if after_shot is not None:
+                journal_service.attach_after_screenshot(event.trade.trade_id, after_shot)
+            journal_widget.refresh()
+        dashboard.show_sl_tp_hit_notice(event)
+
+    bridge.event_received.connect(on_sl_tp_hit, Qt.ConnectionType.QueuedConnection)
 
     def toggle_overlay(visible: bool) -> None:
         overlay.setVisible(visible)
@@ -288,7 +321,15 @@ def run_desktop_ui(
         elif action in ("buy", "sell"):
             shot = perform_capture(f"{action}_antes")
             side = Side.BUY if action == "buy" else Side.SELL
-            trade = journal_widget.quick_register_from_hotkey(side, shot)
+            p_cur = prefs_holder[0]
+            trade = journal_widget.quick_register_from_hotkey(
+                side,
+                shot,
+                market=current_market_holder[0],
+                rr_risk=p_cur.default_rr_risk,
+                rr_reward=p_cur.default_rr_reward,
+                sl_atr_mult=p_cur.default_sl_atr_mult,
+            )
             vm.status_message.emit(
                 f"Operación {action.upper()} registrada ({trade.trade_id}) con captura Antes."
             )
@@ -375,12 +416,137 @@ def run_desktop_ui(
         overlay.apply_preferences(new_prefs)
         position_monitor.apply_font_size(new_prefs.font_size)
         sound.enabled = new_prefs.sound_enabled
+        position_watcher.auto_close_enabled = new_prefs.auto_close_manual_sl_tp
 
     def persist_preferences(new_prefs: UiPreferences) -> None:
         prefs_holder[0] = new_prefs
         apply_live_preferences(new_prefs)
         saved_path = save_ui_preferences(new_prefs, settings.storage.ui_preferences_path)
         vm.status_message.emit(f"Preferencias guardadas en {saved_path.name}.")
+
+    def _sync_sl_tp_prefs(
+        rr_risk: float,
+        rr_reward: float,
+        sl_atr_mult: float,
+        auto_close: bool,
+    ) -> None:
+        updated_prefs = prefs_holder[0].with_sl_tp_prefs(
+            rr_risk=rr_risk,
+            rr_reward=rr_reward,
+            sl_atr_mult=sl_atr_mult,
+            auto_close_manual_sl_tp=auto_close,
+        )
+        prefs_holder[0] = updated_prefs
+        position_watcher.auto_close_enabled = updated_prefs.auto_close_manual_sl_tp
+        dashboard._settings_widget.load_preferences(updated_prefs)
+        save_ui_preferences(updated_prefs, settings.storage.ui_preferences_path)
+
+    def open_levels_dialog(edit_open: bool, trade_id: str | None = None) -> None:
+        target_trade = None
+        if trade_id is not None:
+            target_trade = next(
+                (t for t in vm.open_positions() if t.trade_id == trade_id),
+                None,
+            )
+        elif edit_open:
+            target_trade = vm.active_position
+
+        sig = vm.signal
+        atr = float(sig.indicators.get("atr", 0.0)) if sig is not None else 0.0
+        cur_prefs = prefs_holder[0]
+
+        if target_trade is not None:
+            live_p = vm.watchlist_prices.get(target_trade.symbol.upper(), target_trade.entry_price)
+            orig_sl = float(
+                target_trade.indicators_snapshot.get("original_sl", target_trade.stop_loss)
+            )
+            dlg = TradeLevelsDialog(
+                symbol=target_trade.symbol,
+                side=target_trade.side,
+                entry_price=target_trade.entry_price,
+                stop_loss=target_trade.stop_loss,
+                take_profit=target_trade.take_profit,
+                atr=atr,
+                is_open_trade=True,
+                current_price=live_p,
+                prefs=cur_prefs,
+                original_sl=orig_sl,
+                parent=dashboard,
+            )
+            if dlg.exec():
+                new_sl, new_tp, r_in, r_out, atr_m, auto_c = dlg.result_levels()
+                _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c)
+                try:
+                    updated, audit_note = journal_service.update_trade_levels(
+                        target_trade.trade_id,
+                        stop_loss=new_sl,
+                        take_profit=new_tp,
+                    )
+                    extra = f" · {audit_note}" if audit_note else ""
+                    vm.status_message.emit(
+                        f"SL/TP actualizados para {updated.symbol}{extra}"
+                    )
+                except ValueError as exc:
+                    vm.status_message.emit(f"No se pudieron guardar los niveles: {exc}")
+            return
+
+        # Pre-operación: configurar SL/TP y R:R antes de registrar Compra/Venta
+        live_p = vm.watchlist_prices.get(vm.active_symbol, sig.price if sig is not None else 0.0)
+        if live_p <= 0.0:
+            vm.status_message.emit("Espera a que cargue el precio actual para ajustar SL/TP.")
+            return
+        side = sig.side if (sig is not None and sig.side is not None) else Side.BUY
+        planned = vm.planned_levels_for(vm.active_symbol, side)
+        sug_sl = (
+            float(sig.indicators["stop_suggest"])
+            if (sig is not None and sig.side is side and "stop_suggest" in sig.indicators)
+            else compute_sl_from_atr(side, live_p, atr, cur_prefs.default_sl_atr_mult)
+        )
+        sug_tp = compute_tp_from_rr(
+            side, live_p, sug_sl, cur_prefs.default_rr_risk, cur_prefs.default_rr_reward
+        )
+        init_sl = planned[0] if planned is not None else sug_sl
+        init_tp = planned[1] if planned is not None else sug_tp
+
+        dlg = TradeLevelsDialog(
+            symbol=vm.active_symbol,
+            side=side,
+            entry_price=live_p,
+            stop_loss=init_sl,
+            take_profit=init_tp,
+            atr=atr,
+            is_open_trade=False,
+            current_price=live_p,
+            prefs=cur_prefs,
+            suggested_sl=sug_sl,
+            suggested_tp=sug_tp,
+            parent=dashboard,
+        )
+        if dlg.exec():
+            new_sl, new_tp, r_in, r_out, atr_m, auto_c = dlg.result_levels()
+            _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c)
+            vm.set_planned_levels(vm.active_symbol, side, new_sl, new_tp)
+            vm.status_message.emit(
+                f"Niveles pre-operación listos para {vm.active_symbol} ({r_in:g}:{r_out:g})."
+            )
+
+    def handle_drag_levels(new_sl: float, new_tp: float) -> None:
+        pos = vm.active_position
+        if pos is None:
+            return
+        try:
+            updated, audit_note = journal_service.update_trade_levels(
+                pos.trade_id,
+                stop_loss=new_sl,
+                take_profit=new_tp,
+            )
+            extra = f" · {audit_note}" if audit_note else ""
+            vm.status_message.emit(
+                f"Niveles actualizados desde gráfico para {updated.symbol}{extra}"
+            )
+        except ValueError as exc:
+            dashboard.refresh_chart()
+            vm.status_message.emit(f"Arrastre revertido: {exc}")
 
     def test_sound() -> None:
         prev = sound.enabled
@@ -403,6 +569,9 @@ def run_desktop_ui(
         position_monitor.activateWindow()
 
     position_monitor.request_close_trade.connect(close_active_trade)
+    position_monitor.request_edit_trade_levels.connect(
+        lambda tid: open_levels_dialog(True, tid)
+    )
 
     dashboard.request_toggle_overlay.connect(toggle_overlay)
     dashboard.request_toggle_ghost.connect(vm.set_ghost_mode)
@@ -416,6 +585,8 @@ def run_desktop_ui(
     dashboard.request_quick_trade.connect(handle_hotkey_action)
     dashboard.request_close_active_trade.connect(close_active_trade)
     dashboard.request_open_position_monitor.connect(open_position_monitor)
+    dashboard.request_open_levels_dialog.connect(lambda edit_open: open_levels_dialog(edit_open))
+    dashboard.request_drag_levels.connect(handle_drag_levels)
     dashboard.request_preferences_changed.connect(apply_live_preferences)
     dashboard.request_save_preferences.connect(persist_preferences)
     dashboard.request_test_sound.connect(test_sound)

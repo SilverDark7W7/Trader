@@ -732,3 +732,104 @@ def test_position_monitor_window_tracks_live_trades_and_dashboard_keeps_compact_
     assert monitor._lbl_count.text() == "0 abiertas"
     monitor.close()
     dash.close()
+
+
+def test_trade_levels_dialog_rr_breakeven_validation_and_movable_chart_lines() -> None:
+    from datetime import UTC, datetime
+
+    from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
+    from trader.config import UiPreferences
+    from trader.domain.events import TradeSlTpHit
+    from trader.domain.models import TradeRecord
+
+    _ensure_app()
+    prefs = UiPreferences(default_rr_risk=1.0, default_rr_reward=2.0, auto_close_manual_sl_tp=True)
+
+    # 1) Modal pre-operación: preset 0.5:1 -> TP = 2x distancia SL
+    dlg_pre = TradeLevelsDialog(
+        symbol="BTCUSDT",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=98.0,
+        take_profit=104.0,
+        atr=1.0,
+        is_open_trade=False,
+        current_price=100.0,
+        prefs=prefs,
+    )
+    dlg_pre._rr_preset_buttons["0.5:1"].click()
+    sl, tp, r_in, r_out, _atr_m, auto_c = dlg_pre.result_levels()
+    assert sl == 98.0
+    assert abs(tp - 104.0) < 1e-6
+    assert r_in == 0.5 and r_out == 1.0
+    assert auto_c is True
+
+    # Editar TP manualmente recalcula R:R mostrado
+    dlg_pre._spin_tp_price.setValue(106.0)
+    assert abs(dlg_pre._spin_rr_reward.value() - 3.0) < 1e-2
+
+    # Lado inválido deshabilita Guardar y muestra error
+    dlg_pre._spin_sl_price.setValue(102.0)
+    assert not dlg_pre._btn_save.isEnabled()
+    assert not dlg_pre._lbl_error.isHidden()
+    dlg_pre.close()
+
+    # 2) Modal operación abierta en ganancia: botón Breakeven habilitado y coloca SL == entrada
+    dlg_open = TradeLevelsDialog(
+        symbol="BTCUSDT",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=98.0,
+        take_profit=104.0,
+        atr=1.0,
+        is_open_trade=True,
+        current_price=102.0,
+        prefs=prefs,
+    )
+    assert dlg_open._btn_breakeven.isEnabled()
+    dlg_open._btn_breakeven.click()
+    sl_be, _tp, _ri, _ro, _am, _ac = dlg_open.result_levels()
+    assert sl_be == 100.0
+    assert dlg_open._btn_save.isEnabled()
+    assert "protegido" in dlg_open._lbl_audit_hint.text().lower()
+    dlg_open.close()
+
+    # 3) Líneas movibles en PyQtGraph solo cuando hay posición abierta + banner de toque SL/TP
+    vm = MarketViewModel("BTCUSDT", "1m")
+    dash = DashboardWindow(vm, ["BTCUSDT"], ["1m", "5m"])
+    dash._chart.set_price_levels(100.0, 98.0, 104.0, is_position=False)
+    assert not dash._chart._sl_line.movable
+    dash._chart.set_price_levels(100.0, 98.0, 104.0, is_position=True)
+    assert dash._chart._sl_line.movable
+    assert dash._chart._tp_line.movable
+
+    # Botón Ajustar SL/TP emite señal
+    opened: list[bool] = []
+    dash.request_open_levels_dialog.connect(opened.append)
+    dash._btn_adjust_levels.click()
+    assert opened == [False]
+
+    # Banner de toque SL/TP
+    closed_t = TradeRecord(
+        trade_id="hit-1",
+        market=MarketType.CRYPTO,
+        symbol="BTCUSDT",
+        timeframe="1m",
+        side=Side.BUY,
+        origin="manual",
+        opened_at=datetime.now(UTC),
+        entry_price=100.0,
+        stop_loss=98.0,
+        take_profit=104.0,
+        closed_at=datetime.now(UTC),
+        exit_price=104.0,
+        pnl=200.0,
+        r_multiple=2.0,
+    )
+    dash.show_sl_tp_hit_notice(
+        TradeSlTpHit(trade=closed_t, hit_level="TP", hit_price=104.0, auto_closed=True)
+    )
+    assert not dash._sl_tp_hit_banner.isHidden()
+    assert "Cerrada automáticamente" in dash._lbl_hit_msg.text()
+    assert "+2.00R" in dash._lbl_hit_msg.text()
+    dash.close()

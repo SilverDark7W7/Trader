@@ -26,6 +26,7 @@ from trader.domain.events import (
     SignalPreparing,
     StrategyContextUpdated,
     TradeClosed,
+    TradeLevelsUpdated,
     TradeRecorded,
 )
 from trader.domain.latency import candle_countdown_ms
@@ -113,6 +114,7 @@ class MarketViewModel(QObject):
         self.active_group_id: str = "impulso_rapido"
         self.active_position: TradeRecord | None = None
         self._open_positions: dict[str, TradeRecord] = {}
+        self._planned_levels: dict[tuple[str, Side], tuple[float, float]] = {}
         self.ghost_mode: bool = False
         self.capture_region: CaptureRegion | None = None
         self.last_capture_ms: float = 0.0
@@ -143,12 +145,42 @@ class MarketViewModel(QObject):
         self.candles_changed.emit()
         self.state_changed.emit()
 
+    def set_planned_levels(self, symbol: str, side: Side, stop_loss: float, take_profit: float) -> None:
+        self._planned_levels[(symbol.upper(), side)] = (stop_loss, take_profit)
+        if symbol.upper() == self.active_symbol:
+            self.candles_changed.emit()
+            self.state_changed.emit()
+
+    def planned_levels_for(self, symbol: str, side: Side) -> tuple[float, float] | None:
+        return self._planned_levels.get((symbol.upper(), side))
+
+    def clear_planned_levels(self, symbol: str | None = None, side: Side | None = None) -> None:
+        if symbol is None:
+            self._planned_levels.clear()
+        elif side is not None:
+            self._planned_levels.pop((symbol.upper(), side), None)
+        else:
+            sym = symbol.upper()
+            for key in [k for k in self._planned_levels if k[0] == sym]:
+                self._planned_levels.pop(key, None)
+
     def active_levels_info(self) -> tuple[float | None, float | None, float | None, bool]:
         """Devuelve (entry, sl, tp, is_open_position) priorizando posición abierta."""
         pos = self._open_positions.get(self.active_symbol)
         if pos is not None:
             return pos.entry_price, pos.stop_loss, pos.take_profit, True
         sig = self.signal
+        pref_side = sig.side if (sig is not None and sig.side is not None) else Side.BUY
+        planned = self._planned_levels.get((self.active_symbol, pref_side))
+        if planned is None:
+            other = Side.SELL if pref_side is Side.BUY else Side.BUY
+            planned = self._planned_levels.get((self.active_symbol, other))
+        if planned is not None:
+            live_p = self.watchlist_prices.get(
+                self.active_symbol, sig.price if sig is not None else 0.0
+            )
+            if live_p > 0.0:
+                return live_p, planned[0], planned[1], False
         if sig is not None and sig.stage in {SignalStage.PREPARING, SignalStage.CONFIRMED}:
             sl = sig.indicators.get("stop_suggest")
             tp = sig.indicators.get("target_suggest")
@@ -436,6 +468,17 @@ class MarketViewModel(QObject):
             return
 
         if isinstance(event, TradeRecorded):
+            sym = event.trade.symbol.upper()
+            self._planned_levels.pop((sym, event.trade.side), None)
+            if event.trade.closed_at is None:
+                self._open_positions[sym] = event.trade
+            if sym == self.active_symbol:
+                self.active_position = self._open_positions.get(sym)
+                self.candles_changed.emit()
+                self.state_changed.emit()
+            return
+
+        if isinstance(event, TradeLevelsUpdated):
             sym = event.trade.symbol.upper()
             if event.trade.closed_at is None:
                 self._open_positions[sym] = event.trade

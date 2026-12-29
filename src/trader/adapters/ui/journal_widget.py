@@ -39,6 +39,11 @@ from trader.adapters.ui.theme import (
 )
 from trader.adapters.ui.view_model import MarketViewModel
 from trader.application.journal_service import JournalService
+from trader.domain.journal.levels import (
+    compute_sl_from_atr,
+    compute_tp_from_rr,
+    validate_sl_tp,
+)
 from trader.domain.models import DayVerdict, MarketType, Side, TradeRecord
 
 _VERDICT_META: dict[DayVerdict, tuple[str, str]] = {
@@ -336,25 +341,55 @@ class JournalWidget(QWidget):
         self._spin_tp.setValue(tp)
         self._spin_exit.setValue(price)
 
-    def quick_register_from_hotkey(self, side: Side, before_path: Path | None) -> TradeRecord:
-        """Registra una operación rápida disparada desde atajo global o botón del overlay."""
+    def quick_register_from_hotkey(
+        self,
+        side: Side,
+        before_path: Path | None,
+        *,
+        custom_sl: float | None = None,
+        custom_tp: float | None = None,
+        market: MarketType = MarketType.CRYPTO,
+        rr_risk: float = 1.0,
+        rr_reward: float = 2.0,
+        sl_atr_mult: float = 1.5,
+    ) -> TradeRecord:
+        """Registra una operación rápida respetando niveles personalizados (SL/TP y R:R)."""
         price = self._vm.watchlist_prices.get(self._vm.active_symbol, 0.0)
         sig = self._vm.signal
-        if sig is not None and sig.price > 0:
+        if price <= 0.0 and sig is not None and sig.price > 0:
             price = sig.price
-        sl = price * (0.995 if side is Side.BUY else 1.005)
-        tp = price * (1.01 if side is Side.BUY else 0.99)
         indicators = dict(sig.indicators) if sig is not None else {}
+        atr = float(indicators.get("atr", 0.0))
+
+        # Prioridad 1: custom_sl/tp explícitos o niveles planeados en ViewModel para este lado
+        planned = self._vm.planned_levels_for(self._vm.active_symbol, side)
+        cand_sl = custom_sl if custom_sl is not None else (planned[0] if planned is not None else None)
+        cand_tp = custom_tp if custom_tp is not None else (planned[1] if planned is not None else None)
+
         if (
+            cand_sl is not None
+            and cand_tp is not None
+            and validate_sl_tp(side, price, cand_sl, cand_tp).valid
+        ):
+            sl, tp = cand_sl, cand_tp
+        elif (
             sig is not None
             and sig.side is side
             and "stop_suggest" in sig.indicators
             and "target_suggest" in sig.indicators
         ):
             sl = sig.indicators["stop_suggest"]
-            tp = sig.indicators["target_suggest"]
+            tp = compute_tp_from_rr(side, price, sl, rr_risk, rr_reward)
+        elif atr > 0.0 and price > 0.0:
+            sl = compute_sl_from_atr(side, price, atr, sl_atr_mult)
+            tp = compute_tp_from_rr(side, price, sl, rr_risk, rr_reward)
+        else:
+            sl = price * (0.995 if side is Side.BUY else 1.005)
+            tp = compute_tp_from_rr(side, price, sl, rr_risk, rr_reward)
+
+        indicators.setdefault("original_sl", sl)
         trade = self._service.open_trade(
-            market=MarketType.CRYPTO,
+            market=market,
             symbol=self._vm.active_symbol,
             timeframe=self._vm.active_timeframe,
             side=side,

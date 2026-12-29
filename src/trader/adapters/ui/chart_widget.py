@@ -8,7 +8,7 @@ import math
 import time
 
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPicture
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
@@ -142,6 +142,8 @@ class CandlestickItem(pg.GraphicsObject):
 class LiveChartWidget(QWidget):
     """Widget de gráfico en vivo con horas reales, precio actual, SL/TP y límites finitos."""
 
+    levels_dragged = Signal(float, float)
+
     def __init__(self, parent: QWidget | None = None, visible_bars: int = 90) -> None:
         super().__init__(parent)
         pg.setConfigOptions(antialias=True)
@@ -155,6 +157,7 @@ class LiveChartWidget(QWidget):
         self._candles: list[Candle] = []
         self._levels: tuple[float | None, float | None, float | None] = (None, None, None)
         self._levels_is_position: bool = False
+        self._updating_levels: bool = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -246,7 +249,15 @@ class LiveChartWidget(QWidget):
             line.hide()
             self._plot.addItem(line)
 
+        self._sl_line.sigPositionChangeFinished.connect(self._on_level_line_dragged)
+        self._tp_line.sigPositionChangeFinished.connect(self._on_level_line_dragged)
+
         layout.addWidget(self._plot)
+
+    def _on_level_line_dragged(self) -> None:
+        if not self._levels_is_position or self._updating_levels:
+            return
+        self.levels_dragged.emit(float(self._sl_line.value()), float(self._tp_line.value()))
 
     def apply_visual_settings(
         self,
@@ -291,27 +302,33 @@ class LiveChartWidget(QWidget):
 
         self._sl_line.setPen(pg.mkPen(COLOR_RED, width=width_sl_tp, style=style_sl_tp))
         self._tp_line.setPen(pg.mkPen(COLOR_GREEN, width=width_sl_tp, style=style_sl_tp))
+        self._sl_line.setMovable(is_position)
+        self._tp_line.setMovable(is_position)
 
-        if entry is not None and entry > 0:
-            self._entry_line.setValue(entry)
-            self._entry_line.label.setFormat(f"{prefix_entry} {format_price_label(entry)}")
-            self._entry_line.show()
-        else:
-            self._entry_line.hide()
+        self._updating_levels = True
+        try:
+            if entry is not None and entry > 0:
+                self._entry_line.setValue(entry)
+                self._entry_line.label.setFormat(f"{prefix_entry} {format_price_label(entry)}")
+                self._entry_line.show()
+            else:
+                self._entry_line.hide()
 
-        if stop_loss is not None and stop_loss > 0:
-            self._sl_line.setValue(stop_loss)
-            self._sl_line.label.setFormat(f"{prefix_sl} {format_price_label(stop_loss)}")
-            self._sl_line.show()
-        else:
-            self._sl_line.hide()
+            if stop_loss is not None and stop_loss > 0:
+                self._sl_line.setValue(stop_loss)
+                self._sl_line.label.setFormat(f"{prefix_sl} {format_price_label(stop_loss)}")
+                self._sl_line.show()
+            else:
+                self._sl_line.hide()
 
-        if take_profit is not None and take_profit > 0:
-            self._tp_line.setValue(take_profit)
-            self._tp_line.label.setFormat(f"{prefix_tp} {format_price_label(take_profit)}")
-            self._tp_line.show()
-        else:
-            self._tp_line.hide()
+            if take_profit is not None and take_profit > 0:
+                self._tp_line.setValue(take_profit)
+                self._tp_line.label.setFormat(f"{prefix_tp} {format_price_label(take_profit)}")
+                self._tp_line.show()
+            else:
+                self._tp_line.hide()
+        finally:
+            self._updating_levels = False
 
     def _apply_bounds(self, candles: Sequence[Candle]) -> None:
         """Restringe el ViewBox alrededor de las velas reales para no perderse en el vacío."""

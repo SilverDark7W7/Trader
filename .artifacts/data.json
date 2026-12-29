@@ -1,0 +1,194 @@
+{
+  "id": "trader_fase2_sl_tp_checklist_v2",
+  "mode": "checklist",
+  "title": "Checklist Interactivo de Pruebas — Fase 2 + Modal SL/TP y Cierre Automático",
+  "subtitle": "Verifica el Refactor de Concurrencia, los 5 playbooks, MTF 4h, Monitor de Operaciones, Modal SL/TP con R:R flexible, arrastre en gráfico y cierre automático en tiempo real.",
+  "updated_at": "2026-12-29 00:25",
+  "launch_cmd": "uv run trader ui",
+  "badges": [
+    { "text": "Fase 2 + SL/TP en Vivo", "tone": "cyan" },
+    { "text": "109 Tests · AST Blindado", "tone": "green" },
+    { "text": "Cierre Auto + Arrastre SL/TP", "tone": "amber" }
+  ],
+  "map_zones": [
+    { "label": "SL/TP, R:R & Auto-Cierre", "desc": "Modal, Breakeven y arrastre", "target": "sec-sl-tp", "tone": "green" },
+    { "label": "Concurrencia & Paper", "desc": "SqliteWriter sin 'Sin conexión'", "target": "sec-concurrency", "tone": "cyan" },
+    { "label": "5 Playbooks & Guía", "desc": "Tarjetas didácticas en Estrategia", "target": "sec-playbooks", "tone": "cyan" },
+    { "label": "Cripto ↔ Forex Auto", "desc": "Bloqueo VWAP + fallback ATR", "target": "sec-markets", "tone": "amber" },
+    { "label": "Régimen, MTF & Mentor", "desc": "ADX, MTF 4h y sugerencias", "target": "sec-mtf", "tone": "cyan" },
+    { "label": "Overlays & Backtest", "desc": "SMA/Fib/BB/VWAP y 5 grupos", "target": "sec-backtest", "tone": "green" }
+  ],
+  "sections": [
+    {
+      "id": "sec-sl-tp",
+      "title": "Nuevo — Modal SL/TP con R:R Flexible, Arrastre en Gráfico y Cierre Automático",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "sltp-pre-modal",
+          "title": "Ajustar SL/TP y R:R antes de operar (panel derecho)",
+          "desc": "En '3 · TIEMPO Y ACCIÓN RÁPIDA' pulsa 'Ajustar SL/TP', prueba presets (0.5:1, 1:1.5, 1:2, 1:3), edición manual de TP, % y múltiplos de ATR, y guarda.",
+          "expected": "Recalcula en vivo el resumen (%, diferencia, R:R), bloquea 'Guardar' si pones SL/TP del lado incorrecto y aplica esos niveles al pulsar Registrar Compra/Venta."
+        },
+        {
+          "id": "sltp-live-edit-be",
+          "title": "Editar SL/TP en vivo, Breakeven y auditoría de disciplina",
+          "desc": "Con una operación abierta, pulsa 'Editar SL/TP' desde el banner inferior (o desde la ventana Monitor). Prueba 'Mover SL a Breakeven' en ganancia y prueba ampliar el SL en contra.",
+          "expected": "Actualiza inmediatamente las líneas en el gráfico y SQLite; ampliar el SL agrega la etiqueta 'Moví el SL' en el Diario, mientras que Breakeven/proteger anota 'Gestión: SL protegido' sin penalizar."
+        },
+        {
+          "id": "sltp-drag",
+          "title": "Arrastre sincronizado de líneas MI SL y MI TP en el gráfico",
+          "desc": "Con una operación abierta, arrastra con el ratón la línea roja 'MI SL' o verde 'MI TP' y suelta. Prueba también arrastrar al lado inválido.",
+          "expected": "Al soltar en zona válida guarda en SQLite y refresca el banner; al soltar del lado inválido revierte suavemente con aviso en la barra inferior."
+        },
+        {
+          "id": "sltp-auto-close",
+          "title": "Cierre automático al tocar SL/TP vs. modo alerta broker real",
+          "desc": "Con 'Auto-cerrar al tocar SL o TP' activado, pon un TP o SL muy cerca del precio actual y observa al cruzarlo. Luego desactívalo y repite.",
+          "expected": "Activado: cierra automáticamente al precio exacto del nivel, guarda en Diario, reproduce sonido y muestra banner con +R/-R. Desactivado: NO cierra, emite una sola alerta visual/sonora sin repetir spam."
+        },
+        {
+          "id": "sltp-monitor-window",
+          "title": "Ventana independiente Monitor de Operaciones y pantalla completa",
+          "desc": "Pulsa 'Ventana' en el banner inferior (o Herramientas → Monitor de Operaciones) y verifica maximizar/pantalla completa en la ventana principal.",
+          "expected": "La ventana principal se maximiza sin trabarse, el banner inferior se puede ocultar/mostrar y la ventana aparte muestra PnL, barra SL→TP, Editar SL/TP y Cerrar."
+        }
+      ]
+    },
+    {
+      "id": "sec-concurrency",
+      "title": "Bloque A — Concurrencia SQLite (SqliteWriter) y PaperTrader fuera de Qt",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "con-paper-live",
+          "title": "Activar Paper Trading en vivo sin falso 'Sin conexión'",
+          "desc": "Activa 'Paper' arriba, navega entre pares (BTCUSDT, EURUSD) y registra/cierra operaciones mientras el feed corre.",
+          "expected": "Cero errores de hilo SQLite, la píldora se mantiene '● En vivo' y el saldo Paper / Diario se actualizan sin congelar la UI."
+        },
+        {
+          "id": "con-close-persist",
+          "title": "Cierre limpio y persistencia de datos pendientes",
+          "desc": "Registra una operación o cambia favoritos/preferencias, cierra la app y vuelve a abrirla.",
+          "expected": "SqliteWriter vacía la cola al cerrar (flush) y todo permanece guardado en data/trader.db."
+        }
+      ]
+    },
+    {
+      "id": "sec-playbooks",
+      "title": "Bloque C/D — 5 Playbooks núcleo y Tarjetas Didácticas ('Cómo se trabaja')",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "pb-cards",
+          "title": "Tarjetas didácticas completas en la pestaña Estrategia",
+          "desc": "Abre 'Estrategia' (o pulsa 'Guía' arriba del gráfico) y revisa los 5 grupos núcleo cargados desde config/strategies.yaml.",
+          "expected": "Cada tarjeta muestra insignia de recomendación en vivo, 'Cómo se trabaja' (1. Filtro · 2. Zona · 3. Gatillo), Dónde usar/evitar, Qué dibuja y Clave de lectura."
+        },
+        {
+          "id": "pb-switch",
+          "title": "Cambio instantáneo de grupo sin reconectar WebSocket",
+          "desc": "Cambia de grupo desde el selector en la cabecera de En Vivo o con el botón 'Activar' en una tarjeta.",
+          "expected": "El grupo cambia al instante (botón pasa a '✓ ACTIVA'), el feed sigue conectado y la insignia de recomendación se actualiza."
+        },
+        {
+          "id": "pb-toggles",
+          "title": "Controles de sugerencia por régimen y filtro de experimentales",
+          "desc": "Verifica los checks 'Sugerir cambio automático al cambiar régimen' y 'Mostrar experimentales' (apagado por defecto).",
+          "expected": "Solo se muestran los 5 grupos core por defecto y el toggle de sugerencia se guarda en data/ui_preferences.json."
+        }
+      ]
+    },
+    {
+      "id": "sec-markets",
+      "title": "Cambio Automático Cripto ↔ Forex y Compatibilidad de Volumen",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "mk-vwap-block",
+          "title": "Protección automática de 'Flujo Intradía (VWAP)' al pasar a Forex",
+          "desc": "En BTCUSDT activa 'Flujo Intradía (VWAP + Pivotes)' y luego busca y abre EURUSD (Ctrl+K).",
+          "expected": "Cambia automáticamente a un grupo compatible con Forex (ej. Impulso Rápido) y muestra aviso claro en la barra inferior explicando que VWAP requiere volumen real."
+        },
+        {
+          "id": "mk-memory",
+          "title": "Memoria independiente de grupo por mercado (Cripto vs Forex)",
+          "desc": "Elige un grupo distinto para Cripto (ej. Tendencia Institucional) y otro para Forex (ej. Impulso Rápido), y alterna entre ambos.",
+          "expected": "Cada mercado recuerda automáticamente su último grupo válido al volver."
+        },
+        {
+          "id": "mk-forex-atr",
+          "title": "Sustituto automático de volumen por expansión ATR en Forex",
+          "desc": "En EURUSD con Impulso Rápido activo, revisa la nota debajo del mensaje del mentor en el panel derecho.",
+          "expected": "Muestra explícitamente que en Forex usa expansión de cuerpo/rango vs ATR en lugar de volumen real."
+        }
+      ]
+    },
+    {
+      "id": "sec-mtf",
+      "title": "Régimen de Mercado, Contexto MTF (4h) y Explicaciones tipo Mentor",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "mtf-strip",
+          "title": "Píldora de Régimen + MTF superior en el panel derecho",
+          "desc": "Prueba en velas de 1m (MTF 15m), 5m (MTF 1h) y 15m/1h (MTF 4h) y mira el bloque '2 · POR QUÉ'.",
+          "expected": "Indica régimen actual (TRENDING / RANGING / SQUEEZE / VOLATILE) y dirección MTF ('A favor' en verde o 'En contra' en ámbar)."
+        },
+        {
+          "id": "mtf-mentor",
+          "title": "Frase estilo Mentor y banner no intrusivo de sugerencia",
+          "desc": "Activa un grupo que contradiga el régimen o temporalidad (ej. Tendencia Institucional en 1m).",
+          "expected": "La insignia marca 'No recomendado aquí', aparece el banner ámbar con 'Cambiar ahora' / 'Ignorar' (nunca cambia sin tu permiso) y la frase explica el riesgo exacto."
+        }
+      ]
+    },
+    {
+      "id": "sec-overlays",
+      "title": "Overlays Dinámicos en PyQtGraph y Fluidez Intravela",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "ov-dynamic",
+          "title": "Dibujado exclusivo de overlays del grupo activo",
+          "desc": "Alterna entre Impulso Rápido (EMA 20/50), Tendencia Institucional (SMA 50/200 + caja Fib), Cazador de Rangos (Bollinger), Squeeze (Bollinger+Keltner+SMA200) y VWAP.",
+          "expected": "El gráfico limpia los overlays anteriores y dibuja solo los del grupo seleccionado sin saturar la pantalla."
+        },
+        {
+          "id": "ov-smooth",
+          "title": "Fluidez al hacer zoom y con ticks rápidos (throttling ~12 FPS)",
+          "desc": "Deja BTCUSDT 1m corriendo y mueve/haz zoom en el gráfico.",
+          "expected": "Respuesta fluida sin tirones ni congelamiento mientras entran ticks."
+        }
+      ]
+    },
+    {
+      "id": "sec-backtest",
+      "title": "Comparativa de los 5 Grupos en UI y Terminal (Sin Look-Ahead)",
+      "kind": "checklist",
+      "items": [
+        {
+          "id": "bt-ui",
+          "title": "Pestaña Backtest interactiva en segundo plano",
+          "desc": "Abre la pestaña 'Backtest' y pulsa 'Comparar los 5 grupos'.",
+          "expected": "Ejecuta en hilo trabajador sin congelar Qt y llena la tabla con Trades, Win Rate, Profit Factor, E[R], Max DD % y Retorno %."
+        },
+        {
+          "id": "bt-cli",
+          "title": "Backtest comparativo desde terminal (--compare-groups)",
+          "desc": "Ejecuta la comparativa de los 5 grupos sobre caché local en terminal.",
+          "expected": "Imprime los resultados de los 5 playbooks núcleo sin errores.",
+          "cmd": "uv run trader backtest --symbol BTCUSDT --timeframe 15m --offline --compare-groups"
+        },
+        {
+          "id": "bt-gate",
+          "title": "Puerta de calidad completa (102 tests, AST, bench y profile)",
+          "desc": "Opcional: re-confirmar todas las pruebas automatizadas y latencias.",
+          "expected": "102 passed (0 warnings), bench ~7.3 µs, profile ~69.2 µs/tick local y SQLite ~7.7 µs.",
+          "cmd": "uv run pytest -v && uv run trader bench --candles 20000 && uv run trader profile --iterations 5000"
+        }
+      ]
+    }
+  ]
+}

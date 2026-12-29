@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -50,6 +51,7 @@ class SettingsWidget(QWidget):
         super().__init__(parent)
         self._settings = settings
         self._timeframes = list(timeframes) or list(INTRADAY_TIMEFRAMES)
+        self._base_prefs = initial_prefs.normalized()
         self._building = True
 
         outer = QVBoxLayout(self)
@@ -242,6 +244,12 @@ class SettingsWidget(QWidget):
         ov_row3.addStretch(1)
         ov_row3.addWidget(self._btn_test_sound)
         sec_ov_lay.addLayout(ov_row3)
+
+        self._chk_auto_close = QCheckBox(
+            "Auto-cerrar operaciones manuales al tocar SL o TP en tiempo real (desmarcar para solo alerta tipo broker real)"
+        )
+        self._chk_auto_close.toggled.connect(self._emit_live)
+        sec_ov_lay.addWidget(self._chk_auto_close)
         lay.addWidget(sec_ov)
 
         # Sección 4: Estado de Conexión y Rutas (solo lectura)
@@ -295,6 +303,7 @@ class SettingsWidget(QWidget):
 
     def load_preferences(self, prefs: UiPreferences) -> None:
         clean = prefs.normalized()
+        self._base_prefs = clean
         prev_building = self._building
         self._building = True
         try:
@@ -317,13 +326,15 @@ class SettingsWidget(QWidget):
             self._lbl_ghost_pct.setText(f"{self._slider_ghost_opacity.value()}%")
             self._chk_show_overlay.setChecked(clean.show_overlay_on_start)
             self._chk_sound.setChecked(clean.sound_enabled)
+            self._chk_auto_close.setChecked(clean.auto_close_manual_sl_tp)
             self._update_preset_checks(clean.font_size)
         finally:
             self._building = prev_building
 
     def current_preferences(self) -> UiPreferences:
         icon_sz = self._cmb_icon_size.currentData()
-        return UiPreferences(
+        return replace(
+            self._base_prefs,
             font_size=self._spin_font.value(),
             icon_size=int(icon_sz) if icon_sz is not None else 18,
             sidebar_visible=self._chk_sidebar.isChecked(),
@@ -335,6 +346,7 @@ class SettingsWidget(QWidget):
             overlay_opacity=self._slider_ov_opacity.value() / 100.0,
             ghost_opacity=self._slider_ghost_opacity.value() / 100.0,
             sound_enabled=self._chk_sound.isChecked(),
+            auto_close_manual_sl_tp=self._chk_auto_close.isChecked(),
         ).normalized()
 
     def _update_preset_checks(self, px: int) -> None:

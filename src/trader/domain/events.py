@@ -67,6 +67,21 @@ class TradeClosed:
 
 
 @dataclass(frozen=True, slots=True)
+class TradeLevelsUpdated:
+    trade: TradeRecord
+    audit_kind: str
+    audit_note: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class TradeSlTpHit:
+    trade: TradeRecord
+    hit_level: str  # "SL" | "TP"
+    hit_price: float
+    auto_closed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class AntiTiltAlert:
     triggered_at: datetime
     reason: str

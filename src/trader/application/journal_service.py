@@ -8,7 +8,12 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-from trader.domain.events import AntiTiltAlert, TradeClosed, TradeRecorded
+from trader.domain.events import AntiTiltAlert, TradeClosed, TradeLevelsUpdated, TradeRecorded
+from trader.domain.journal.levels import (
+    SlAdjustmentKind,
+    audit_sl_adjustment,
+    validate_sl_tp,
+)
 from trader.domain.journal.metrics import (
     aggregate_error_counts,
     calculate_trade_outcome,
@@ -104,6 +109,75 @@ class JournalService:
         self._repo.save_trade(updated)
         self._publish(TradeClosed(trade=updated))
         self._emit_anti_tilt_if_needed(updated.opened_at.date())
+        return updated
+
+    def update_trade_levels(
+        self,
+        trade_id: str,
+        *,
+        stop_loss: float,
+        take_profit: float,
+    ) -> tuple[TradeRecord, str]:
+        """Actualiza SL y TP de una operación abierta con validación y auditoría de disciplina."""
+        existing = self._repo.get_trade(trade_id)
+        if existing is None:
+            raise KeyError(f"Operación no encontrada: {trade_id}")
+        val = validate_sl_tp(
+            existing.side,
+            existing.entry_price,
+            stop_loss,
+            take_profit,
+            allow_breakeven_or_profit_sl=True,
+        )
+        if not val.valid:
+            raise ValueError(val.reason)
+
+        ind = dict(existing.indicators_snapshot)
+        original_sl = float(ind.get("original_sl", existing.stop_loss))
+        ind.setdefault("original_sl", original_sl)
+
+        audit = audit_sl_adjustment(
+            existing.side,
+            existing.entry_price,
+            original_sl,
+            stop_loss,
+        )
+        tags = list(existing.error_tags)
+        notes = existing.notes.strip()
+        if audit.kind is SlAdjustmentKind.WIDENED and audit.suggest_error_tag:
+            if audit.suggest_error_tag not in tags:
+                tags.append(audit.suggest_error_tag)
+            if audit.note and audit.note not in notes:
+                notes = f"{notes}\n{audit.note}".strip()
+        elif audit.kind in (SlAdjustmentKind.PROTECTED, SlAdjustmentKind.BREAKEVEN):
+            if audit.note and audit.note not in notes:
+                notes = f"{notes}\n{audit.note}".strip()
+
+        updated = replace(
+            existing,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            error_tags=tuple(tags),
+            notes=notes,
+            indicators_snapshot=ind,
+        )
+        self._repo.save_trade(updated)
+        self._publish(
+            TradeLevelsUpdated(
+                trade=updated,
+                audit_kind=audit.kind.value,
+                audit_note=audit.note,
+            )
+        )
+        return updated, audit.note
+
+    def attach_after_screenshot(self, trade_id: str, after_screenshot: Path) -> TradeRecord | None:
+        """Asocia la captura 'Después' a una operación ya cerrada (sin bloquear el hilo datos)."""
+        existing = self._repo.get_trade(trade_id)
+        if existing is None:
+            return None
+        updated = replace(existing, after_screenshot=after_screenshot)
+        self._repo.save_trade(updated)
         return updated
 
     def audit_trade(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
@@ -46,6 +47,7 @@ from trader.adapters.ui.theme import (
 from trader.adapters.ui.view_model import AlertEntry, MarketViewModel
 from trader.config import Settings, StrategiesCatalog, UiPreferences, load_strategies_catalog
 from trader.domain.engine.rules import EngineParams
+from trader.domain.events import TradeSlTpHit
 from trader.domain.models import LatencyStatus, MarketType, Side, SignalStage
 from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
 
@@ -144,6 +146,8 @@ class DashboardWindow(QMainWindow):
     request_quick_trade = Signal(str)
     request_close_active_trade = Signal(str)
     request_open_position_monitor = Signal()
+    request_open_levels_dialog = Signal(bool)
+    request_drag_levels = Signal(float, float)
     request_change_group = Signal(str)
     request_preferences_changed = Signal(object)
     request_save_preferences = Signal(object)
@@ -610,9 +614,34 @@ class DashboardWindow(QMainWindow):
         self._regime_banner.hide()
 
         self._chart = LiveChartWidget()
+        self._chart.levels_dragged.connect(self.request_drag_levels.emit)
         c_lay.addWidget(self._chart, 1)
-        # Ambos banners van debajo del gráfico y con ancho mínimo 0 para no bloquear pantalla completa
+        # Banners debajo del gráfico con ancho mínimo 0 para nunca bloquear pantalla completa
         c_lay.addWidget(self._regime_banner)
+
+        # Banner de notificación en tiempo real al tocar SL o TP
+        self._sl_tp_hit_banner = QFrame()
+        self._sl_tp_hit_banner.setObjectName("Card")
+        self._sl_tp_hit_banner.setMinimumWidth(0)
+        self._sl_tp_hit_banner.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        hit_lay = QHBoxLayout(self._sl_tp_hit_banner)
+        hit_lay.setContentsMargins(10, 6, 10, 6)
+        hit_lay.setSpacing(8)
+        self._lbl_hit_msg = QLabel("")
+        self._lbl_hit_msg.setWordWrap(True)
+        self._lbl_hit_msg.setMinimumWidth(0)
+        self._lbl_hit_msg.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._btn_hit_journal = QPushButton("Ver en Diario")
+        self._btn_hit_journal.setIcon(app_icon("journal", TEXT_PRIMARY))
+        self._btn_hit_journal.clicked.connect(lambda: self._select_page(4))
+        btn_hit_close = QPushButton("×")
+        btn_hit_close.setFixedWidth(28)
+        btn_hit_close.clicked.connect(self._sl_tp_hit_banner.hide)
+        hit_lay.addWidget(self._lbl_hit_msg, 1)
+        hit_lay.addWidget(self._btn_hit_journal)
+        hit_lay.addWidget(btn_hit_close)
+        self._sl_tp_hit_banner.hide()
+        c_lay.addWidget(self._sl_tp_hit_banner)
 
         # Banner de Posición Abierta en Vivo (abajo del gráfico, ocultable y abrible en ventana aparte)
         self._position_banner = QFrame()
@@ -645,6 +674,11 @@ class DashboardWindow(QMainWindow):
         self._pos_progress.setTextVisible(False)
         self._pos_progress.setToolTip("Progreso en vivo desde Stop Loss (0%) hasta Take Profit (100%).")
 
+        self._btn_pos_edit_levels = QPushButton("Editar SL/TP")
+        self._btn_pos_edit_levels.setIcon(app_icon("shield", ACCENT_CYAN))
+        self._btn_pos_edit_levels.setToolTip("Abre el editor en vivo de SL, TP, R:R y Breakeven (también puedes arrastrar las líneas en el gráfico).")
+        self._btn_pos_edit_levels.clicked.connect(lambda: self.request_open_levels_dialog.emit(True))
+
         self._btn_pos_popout = QPushButton("Ventana")
         self._btn_pos_popout.setIcon(app_icon("overlay", ACCENT_CYAN))
         self._btn_pos_popout.setToolTip("Abre el Monitor de Operaciones en una ventana independiente.")
@@ -669,6 +703,7 @@ class DashboardWindow(QMainWindow):
         pb_lay.addWidget(self._lbl_pos_title, 1)
         pb_lay.addWidget(self._lbl_pos_pnl)
         pb_lay.addWidget(self._pos_progress)
+        pb_lay.addWidget(self._btn_pos_edit_levels)
         pb_lay.addWidget(self._btn_pos_popout)
         pb_lay.addWidget(self._btn_pos_journal)
         pb_lay.addWidget(self._btn_pos_close)
@@ -786,8 +821,22 @@ class DashboardWindow(QMainWindow):
         self._lbl_levels_summary.setStyleSheet(
             f"color: {TEXT_MUTED}; font-size: 11px; background: transparent;"
         )
+        self._btn_adjust_levels = QPushButton(" Ajustar SL/TP")
+        self._btn_adjust_levels.setIcon(app_icon("shield", ACCENT_CYAN))
+        self._btn_adjust_levels.setToolTip(
+            "Abre el editor para personalizar Stop Loss, Take Profit, relación R:R y cierre automático."
+        )
+        self._btn_adjust_levels.setStyleSheet(
+            f"QPushButton {{ background-color: rgba(56, 189, 248, 0.12); color: {ACCENT_CYAN}; "
+            f"border: 1px solid #263244; border-radius: 6px; padding: 4px 10px; font-weight: 700; }}"
+            f"QPushButton:hover {{ border-color: {ACCENT_CYAN}; }}"
+        )
+        self._btn_adjust_levels.clicked.connect(
+            lambda: self.request_open_levels_dialog.emit(self._vm.active_position is not None)
+        )
         tc_lay.addWidget(self._lbl_countdown)
         tc_lay.addWidget(self._lbl_levels_summary)
+        tc_lay.addWidget(self._btn_adjust_levels)
         i_lay.addWidget(timer_card)
 
         i_lay.addStretch(1)
@@ -985,46 +1034,42 @@ class DashboardWindow(QMainWindow):
         self._strategy_widget.set_market_context(market)
 
     def _on_toggle_suggest_switch(self, enabled: bool) -> None:
-        self._prefs = UiPreferences(
-            font_size=self._prefs.font_size,
-            icon_size=self._prefs.icon_size,
-            sidebar_visible=self._prefs.sidebar_visible,
-            visible_bars=self._prefs.visible_bars,
-            show_grid=self._prefs.show_grid,
-            show_levels=self._prefs.show_levels,
-            default_timeframe=self._prefs.default_timeframe,
-            show_overlay_on_start=self._prefs.show_overlay_on_start,
-            overlay_opacity=self._prefs.overlay_opacity,
-            ghost_opacity=self._prefs.ghost_opacity,
-            sound_enabled=self._prefs.sound_enabled,
-            active_group_crypto=self._prefs.active_group_crypto,
-            active_group_forex=self._prefs.active_group_forex,
-            suggest_regime_switch=enabled,
-            show_experimental_groups=self._prefs.show_experimental_groups,
-        )
+        self._prefs = replace(self._prefs, suggest_regime_switch=enabled).normalized()
         if not enabled:
             self._regime_banner.hide()
         self.request_save_preferences.emit(self._prefs)
 
     def _on_toggle_experimental_groups(self, enabled: bool) -> None:
-        self._prefs = UiPreferences(
-            font_size=self._prefs.font_size,
-            icon_size=self._prefs.icon_size,
-            sidebar_visible=self._prefs.sidebar_visible,
-            visible_bars=self._prefs.visible_bars,
-            show_grid=self._prefs.show_grid,
-            show_levels=self._prefs.show_levels,
-            default_timeframe=self._prefs.default_timeframe,
-            show_overlay_on_start=self._prefs.show_overlay_on_start,
-            overlay_opacity=self._prefs.overlay_opacity,
-            ghost_opacity=self._prefs.ghost_opacity,
-            sound_enabled=self._prefs.sound_enabled,
-            active_group_crypto=self._prefs.active_group_crypto,
-            active_group_forex=self._prefs.active_group_forex,
-            suggest_regime_switch=self._prefs.suggest_regime_switch,
-            show_experimental_groups=enabled,
-        )
+        self._prefs = replace(self._prefs, show_experimental_groups=enabled).normalized()
         self.request_save_preferences.emit(self._prefs)
+
+    def show_sl_tp_hit_notice(self, event: TradeSlTpHit) -> None:
+        """Muestra aviso claro en tiempo real cuando una operación toca su SL o TP."""
+        is_tp = event.hit_level.upper() == "TP"
+        color = COLOR_GREEN if is_tp else COLOR_RED
+        bg = "rgba(16, 185, 129, 0.16)" if is_tp else "rgba(239, 68, 68, 0.16)"
+        if event.auto_closed:
+            r_val = event.trade.r_multiple or 0.0
+            icon = "✓" if is_tp else "✕"
+            msg = (
+                f"{icon} {event.hit_level} alcanzado en {event.trade.symbol} "
+                f"@ {format_price_label(event.hit_price)} · Cerrada automáticamente en {r_val:+.2f}R"
+            )
+        else:
+            msg = (
+                f"⚠ Precio tocó tu {event.hit_level} en {event.trade.symbol} "
+                f"({format_price_label(event.hit_price)}) — confirma el cierre en tu broker/Diario."
+            )
+            color = COLOR_AMBER
+            bg = "rgba(245, 158, 11, 0.16)"
+
+        self._lbl_hit_msg.setText(msg)
+        self._lbl_hit_msg.setStyleSheet(f"color: {color}; font-weight: 800; background: transparent;")
+        self._sl_tp_hit_banner.setStyleSheet(
+            f"QFrame#Card {{ background-color: {bg}; border: 1px solid {color}; border-radius: 8px; }}"
+        )
+        self._sl_tp_hit_banner.show()
+        self._status_bar.showMessage(msg)
 
     def _accept_regime_suggestion(self) -> None:
         if self._suggested_group_id:
@@ -1321,7 +1366,17 @@ class DashboardWindow(QMainWindow):
             self._pill_rsi.set_state(False, "Esperando velas...")
             self._pill_price.set_state(False, "Esperando velas...")
             self._pill_vol.set_state(False, "Esperando velas...")
-            self._lbl_levels_summary.setText("SL --  ·  TP --  ·  R:R --")
+            if sl is not None and tp is not None and entry is not None and abs(entry - sl) > 0:
+                rr = abs(tp - entry) / abs(entry - sl)
+                self._lbl_levels_summary.setText(
+                    f"SL {format_price_label(sl)}  ·  TP {format_price_label(tp)}  ·  1:{rr:.2f}"
+                )
+            elif sl is not None and tp is not None:
+                self._lbl_levels_summary.setText(
+                    f"SL {format_price_label(sl)} (BE)  ·  TP {format_price_label(tp)}"
+                )
+            else:
+                self._lbl_levels_summary.setText("SL --  ·  TP --  ·  R:R --")
         else:
             border_c, bg_c = signal_colors(sig.stage, sig.side)
             self._action_card.setStyleSheet(
@@ -1403,7 +1458,11 @@ class DashboardWindow(QMainWindow):
             if sl is not None and tp is not None and entry is not None and abs(entry - sl) > 0:
                 rr = abs(tp - entry) / abs(entry - sl)
                 self._lbl_levels_summary.setText(
-                    f"SL {format_price_label(sl)}  ·  TP {format_price_label(tp)}  ·  1:{rr:.1f}"
+                    f"SL {format_price_label(sl)}  ·  TP {format_price_label(tp)}  ·  1:{rr:.2f}"
+                )
+            elif sl is not None and tp is not None:
+                self._lbl_levels_summary.setText(
+                    f"SL {format_price_label(sl)} (BE)  ·  TP {format_price_label(tp)}"
                 )
             else:
                 self._lbl_levels_summary.setText("SL --  ·  TP --  ·  R:R --")
