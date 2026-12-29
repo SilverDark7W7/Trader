@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -18,6 +20,7 @@ from trader.adapters.ui.chart_widget import LiveChartWidget, format_price_label
 from trader.adapters.ui.icons import app_icon, app_pixmap
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
+    BG_DARK,
     COLOR_AMBER,
     COLOR_GREEN,
     COLOR_RED,
@@ -62,19 +65,24 @@ class GymWidget(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
 
-        # Barra superior de sesión y controles de replay
+        # Barra superior compacta en 2 filas (evita inflar minimumSizeHint en X11)
         bar = QFrame()
         bar.setObjectName("Panel")
-        b_lay = QHBoxLayout(bar)
-        b_lay.setContentsMargins(12, 8, 12, 8)
-        b_lay.setSpacing(8)
+        bar.setMinimumWidth(0)
+        b_root = QVBoxLayout(bar)
+        b_root.setContentsMargins(12, 8, 12, 8)
+        b_root.setSpacing(6)
 
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
         ico = QLabel()
         ico.setPixmap(app_pixmap("gym", ACCENT_CYAN, 20))
-        lbl_t = QLabel("Modo Gimnasio (Práctica Sin Look-Ahead)")
+        lbl_t = QLabel("Modo Gimnasio")
         lbl_t.setObjectName("Title")
 
         self._cmb_group = QComboBox()
+        self._cmb_group.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._cmb_group.setMinimumContentsLength(14)
         for g in self._catalog.groups:
             if g.tier == "core":
                 self._cmb_group.addItem(g.name, g.id)
@@ -87,6 +95,18 @@ class GymWidget(QWidget):
         )
         self._btn_load.clicked.connect(self.load_current_asset_session)
 
+        self._lbl_remaining = QLabel("Sin sesión")
+        self._lbl_remaining.setObjectName("Muted")
+
+        row1.addWidget(ico)
+        row1.addWidget(lbl_t)
+        row1.addWidget(self._cmb_group, 1)
+        row1.addWidget(self._btn_load)
+        row1.addWidget(self._lbl_remaining)
+        b_root.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
         self._btn_step = QPushButton(" +1 Vela")
         self._btn_step.clicked.connect(self.step_one)
         self._btn_play = QPushButton(" Reproducir")
@@ -105,39 +125,40 @@ class GymWidget(QWidget):
         )
         self._btn_skip.clicked.connect(self.skip_to_signal)
 
-        self._lbl_remaining = QLabel("Sin sesión")
-        self._lbl_remaining.setObjectName("Muted")
-
-        b_lay.addWidget(ico)
-        b_lay.addWidget(lbl_t)
-        b_lay.addWidget(self._cmb_group)
-        b_lay.addWidget(self._btn_load)
-        b_lay.addStretch(1)
-        b_lay.addWidget(self._btn_step)
-        b_lay.addWidget(self._btn_play)
-        b_lay.addWidget(self._cmb_speed)
-        b_lay.addWidget(self._btn_skip)
-        b_lay.addWidget(self._lbl_remaining)
+        row2.addWidget(self._btn_step)
+        row2.addWidget(self._btn_play)
+        row2.addWidget(self._cmb_speed)
+        row2.addWidget(self._btn_skip)
+        row2.addStretch(1)
+        b_root.addLayout(row2)
         root.addWidget(bar)
 
-        # Cuerpo: Gráfico Replay (izquierda) + Panel de Decisión (derecha)
+        # Cuerpo: Gráfico Replay (izquierda) + Panel de Decisión scrollable (derecha)
         body = QHBoxLayout()
         body.setSpacing(10)
 
         chart_frame = QFrame()
         chart_frame.setObjectName("Panel")
+        chart_frame.setMinimumWidth(0)
         cf_lay = QVBoxLayout(chart_frame)
         cf_lay.setContentsMargins(8, 8, 8, 8)
         self._chart = LiveChartWidget()
         cf_lay.addWidget(self._chart, 1)
         body.addWidget(chart_frame, 1)
 
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_scroll.setFixedWidth(300)
+        right_scroll.setStyleSheet(f"QScrollArea {{ background-color: {BG_DARK}; border: none; }}")
+
         right = QFrame()
         right.setObjectName("Panel")
-        right.setFixedWidth(310)
+        right.setMinimumWidth(0)
         r_lay = QVBoxLayout(right)
-        r_lay.setContentsMargins(14, 12, 14, 14)
-        r_lay.setSpacing(10)
+        r_lay.setContentsMargins(12, 10, 12, 12)
+        r_lay.setSpacing(8)
 
         self._lbl_stage = QLabel("CARGA UNA SESIÓN")
         self._lbl_stage.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -210,7 +231,8 @@ class GymWidget(QWidget):
         )
         r_lay.addStretch(1)
         r_lay.addWidget(self._lbl_summary)
-        body.addWidget(right, 0)
+        right_scroll.setWidget(right)
+        body.addWidget(right_scroll, 0)
         root.addLayout(body, 1)
 
         self._set_controls_enabled(False)

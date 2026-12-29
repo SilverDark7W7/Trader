@@ -20,6 +20,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QTextEdit,
     QVBoxLayout,
@@ -29,6 +31,7 @@ from PySide6.QtWidgets import (
 from trader.adapters.ui.icons import app_icon
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
+    BG_DARK,
     BORDER_SUBTLE,
     COLOR_AMBER,
     COLOR_GREEN,
@@ -75,8 +78,17 @@ class JournalWidget(QWidget):
         self._trades: list[TradeRecord] = []
         self._selected_trade_id: str | None = None
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet(f"QScrollArea {{ background-color: {BG_DARK}; border: none; }}")
+
+        content = QWidget()
+        root = QVBoxLayout(content)
+        root.setContentsMargins(2, 2, 6, 10)
         root.setSpacing(10)
 
         # Banner superior: ¿Hoy fue un buen día?
@@ -198,6 +210,9 @@ class JournalWidget(QWidget):
         body.addWidget(self._build_audit_panel(), 1)
         root.addLayout(body, 1)
 
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+
         self.refresh()
 
     @staticmethod
@@ -219,36 +234,45 @@ class JournalWidget(QWidget):
     def _build_quick_trade_bar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("Panel")
-        lay = QHBoxLayout(bar)
-        lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(8)
+        bar.setMinimumWidth(0)
+        v_lay = QVBoxLayout(bar)
+        v_lay.setContentsMargins(10, 8, 10, 8)
+        v_lay.setSpacing(6)
 
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
         self._cmb_side = QComboBox()
         self._cmb_side.addItems(["COMPRA", "VENTA"])
-        lay.addWidget(self._cmb_side)
+        row1.addWidget(self._cmb_side)
 
         self._spin_entry = self._price_spin("Entrada: ")
         self._spin_sl = self._price_spin("SL: ")
         self._spin_tp = self._price_spin("TP: ")
         self._spin_exit = self._price_spin("Salida: ")
         for sp in (self._spin_entry, self._spin_sl, self._spin_tp):
-            lay.addWidget(sp)
+            row1.addWidget(sp)
 
         btn_prefill = QPushButton("Usar precio actual")
         btn_prefill.setIcon(app_icon("center", ACCENT_CYAN))
         btn_prefill.clicked.connect(self._prefill_from_market)
-        lay.addWidget(btn_prefill)
+        row1.addWidget(btn_prefill)
+        row1.addStretch(1)
+        v_lay.addLayout(row1)
 
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
         btn_open = QPushButton("1. Registrar (Antes)")
         btn_open.setIcon(app_icon("capture", COLOR_GREEN))
         btn_open.clicked.connect(self._on_open_trade)
-        lay.addWidget(btn_open)
+        row2.addWidget(btn_open)
 
-        lay.addWidget(self._spin_exit)
+        row2.addWidget(self._spin_exit)
         btn_close = QPushButton("2. Cerrar (Después)")
         btn_close.setIcon(app_icon("confirm", COLOR_AMBER))
         btn_close.clicked.connect(self._on_close_selected_trade)
-        lay.addWidget(btn_close)
+        row2.addWidget(btn_close)
+        row2.addStretch(1)
+        v_lay.addLayout(row2)
 
         return bar
 

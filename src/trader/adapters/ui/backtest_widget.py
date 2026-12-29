@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -82,24 +83,35 @@ class BacktestWidget(QWidget):
 
         hdr_card = QFrame()
         hdr_card.setObjectName("Panel")
-        h_lay = QHBoxLayout(hdr_card)
-        h_lay.setContentsMargins(16, 12, 16, 12)
-        h_lay.setSpacing(10)
+        hdr_card.setMinimumWidth(0)
+        h_root = QVBoxLayout(hdr_card)
+        h_root.setContentsMargins(14, 10, 14, 10)
+        h_root.setSpacing(8)
 
+        h_top = QHBoxLayout()
+        h_top.setSpacing(10)
         ico = QLabel()
         ico.setPixmap(app_pixmap("backtest", ACCENT_CYAN, 22))
         col = QVBoxLayout()
         lbl_t = QLabel("Backtest Comparativo y Auto-Estudio Walk-Forward")
         lbl_t.setObjectName("Title")
+        lbl_t.setMinimumWidth(0)
         self._lbl_sub = QLabel(
             "Compara los 5 grupos o lanza Auto-Estudio en subproceso aislado (Estudio 70% + "
             "Examen a Ciegas 30% sobre caché local, 0% congelamiento y 0 llamadas de red)."
         )
         self._lbl_sub.setObjectName("Muted")
         self._lbl_sub.setWordWrap(True)
+        self._lbl_sub.setMinimumWidth(0)
+        self._lbl_sub.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         col.addWidget(lbl_t)
         col.addWidget(self._lbl_sub)
+        h_top.addWidget(ico)
+        h_top.addLayout(col, 1)
+        h_root.addLayout(h_top)
 
+        h_btns = QHBoxLayout()
+        h_btns.setSpacing(8)
         self._btn_run = QPushButton(" Comparar los 5 grupos")
         self._btn_run.setIcon(app_icon("confirm", COLOR_GREEN))
         self._btn_run.setStyleSheet(
@@ -124,11 +136,11 @@ class BacktestWidget(QWidget):
         self._btn_cancel_study.clicked.connect(self.cancel_self_study)
         self._btn_cancel_study.hide()
 
-        h_lay.addWidget(ico)
-        h_lay.addLayout(col, 1)
-        h_lay.addWidget(self._btn_run)
-        h_lay.addWidget(self._btn_study)
-        h_lay.addWidget(self._btn_cancel_study)
+        h_btns.addWidget(self._btn_run)
+        h_btns.addWidget(self._btn_study)
+        h_btns.addWidget(self._btn_cancel_study)
+        h_btns.addStretch(1)
+        h_root.addLayout(h_btns)
         lay.addWidget(hdr_card)
 
         # Barra de progreso de Auto-Estudio (oculta cuando está inactiva)
@@ -147,11 +159,15 @@ class BacktestWidget(QWidget):
             "Listo. Pulsa 'Comparar los 5 grupos' o 'Auto-estudiar (Offline)' para evaluar el activo actual."
         )
         self._lbl_status.setObjectName("Muted")
+        self._lbl_status.setMinimumWidth(0)
+        self._lbl_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lay.addWidget(self._lbl_status)
 
         # Ficha de Conocimiento Aprendido (visible tras Auto-Estudio)
         self._study_card = QFrame()
         self._study_card.setObjectName("Card")
+        self._study_card.setMinimumWidth(0)
+        self._study_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
         self._study_card.setStyleSheet(
             f"QFrame#Card {{ background-color: rgba(16, 185, 129, 0.08); "
             f"border: 1px solid {ACCENT_CYAN}; border-radius: 8px; }}"
@@ -165,6 +181,8 @@ class BacktestWidget(QWidget):
         )
         self._lbl_study_body = QLabel("")
         self._lbl_study_body.setWordWrap(True)
+        self._lbl_study_body.setMinimumWidth(0)
+        self._lbl_study_body.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_study_body.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
         sc_lay.addWidget(self._lbl_study_title)
         sc_lay.addWidget(self._lbl_study_body)

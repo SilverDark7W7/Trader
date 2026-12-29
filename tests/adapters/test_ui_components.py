@@ -1075,4 +1075,12 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         # 4) JournalWidget expone selector de carril/origen y bloque Duelo
         assert j_widget._cmb_origin_filter.count() == 4
         assert "Tú (Manual)" in j_widget._lbl_duel_summary.text()
+
+        # 5) Regresión X11/Windows: incluso con fuente grande (18px y 22px) el mínimo de ventana
+        #    nunca supera 1150x600 para no bloquear minimizar/maximizar/pantalla completa
+        for big_px in (18, 22):
+            dash.apply_preferences(UiPreferences(font_size=big_px))
+            ms = dash.minimumSizeHint()
+            assert ms.width() <= 1150, f"Ancho mínimo demasiado grande ({ms.width()}) con {big_px}px"
+            assert ms.height() <= 600, f"Alto mínimo demasiado grande ({ms.height()}) con {big_px}px"
         dash.close()

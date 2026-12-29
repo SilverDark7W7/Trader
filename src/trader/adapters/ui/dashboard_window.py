@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
@@ -38,6 +39,7 @@ from trader.adapters.ui.strategy_widget import StrategyOverviewWidget
 from trader.adapters.ui.symbol_search_dialog import SymbolSearchDialog
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
+    BG_DARK,
     BORDER_SUBTLE,
     COLOR_AMBER,
     COLOR_GREEN,
@@ -231,7 +233,8 @@ class DashboardWindow(QMainWindow):
 
         self.setWindowTitle("Trader — Copiloto de Estudio (Cripto & Forex)")
         self.setWindowIcon(app_icon("live", ACCENT_CYAN))
-        self.resize(1340, 790)
+        self.setMinimumSize(860, 540)
+        self.resize(1280, 740)
         self.setStyleSheet(build_app_qss(self._prefs.font_size))
 
         self._search_dialog = SymbolSearchDialog(
@@ -277,6 +280,8 @@ class DashboardWindow(QMainWindow):
         self._settings_widget.test_sound_requested.connect(self.request_test_sound.emit)
 
         self._pages = QStackedWidget()
+        self._pages.setMinimumSize(0, 0)
+        self._pages.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self._pages.addWidget(self._build_live_page())
         self._pages.addWidget(self._build_alerts_page())
         self._pages.addWidget(self._strategy_widget)
@@ -320,6 +325,9 @@ class DashboardWindow(QMainWindow):
         shortcut_sidebar = QShortcut(QKeySequence("Ctrl+B"), self)
         shortcut_sidebar.activated.connect(self._toggle_sidebar_shortcut)
 
+        shortcut_fullscreen = QShortcut(QKeySequence("F11"), self)
+        shortcut_fullscreen.activated.connect(self._toggle_fullscreen_shortcut)
+
         self._vm.state_changed.connect(self.refresh_state)
         self._vm.candles_changed.connect(self.refresh_chart)
         self._vm.alert_added.connect(self._prepend_alert)
@@ -362,7 +370,8 @@ class DashboardWindow(QMainWindow):
         self._btn_open_search = QPushButton("  Buscar par (Ctrl+K)...")
         self._btn_open_search.setIcon(app_icon("search", TEXT_MUTED))
         self._btn_open_search.setIconSize(QSize(16, 16))
-        self._btn_open_search.setFixedWidth(250)
+        self._btn_open_search.setMinimumWidth(140)
+        self._btn_open_search.setMaximumWidth(240)
         self._btn_open_search.setToolTip("Abre el buscador emergente de activos (Cripto, Forex y Favoritos).")
         self._btn_open_search.setStyleSheet(
             "QPushButton { background-color: #0f172a; color: #94a3b8; border: 1px solid #334155; "
@@ -480,6 +489,12 @@ class DashboardWindow(QMainWindow):
     def _toggle_sidebar_shortcut(self) -> None:
         self.toggle_sidebar(not self._sidebar.isVisible())
 
+    def _toggle_fullscreen_shortcut(self) -> None:
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
     def _select_page(self, index: int) -> None:
         was_gym = self._pages.currentIndex() == self._gym_page_idx
         self._pages.setCurrentIndex(index)
@@ -528,6 +543,7 @@ class DashboardWindow(QMainWindow):
         # ZONA 1 (Izquierda/Centro — MIRAR: gráfico a ancho completo)
         chart_panel = QFrame()
         chart_panel.setObjectName("Panel")
+        chart_panel.setMinimumWidth(0)
         c_lay = QVBoxLayout(chart_panel)
         c_lay.setContentsMargins(10, 10, 10, 10)
         c_lay.setSpacing(6)
@@ -558,6 +574,10 @@ class DashboardWindow(QMainWindow):
         chart_hdr.addStretch(1)
 
         self._cmb_group = QComboBox()
+        self._cmb_group.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._cmb_group.setMinimumContentsLength(14)
         self._cmb_group.setToolTip("Cambia el grupo/playbook activo (los overlays del gráfico se actualizan al instante).")
         for g in self._strategies_catalog.groups:
             if g.tier == "core" or self._prefs.show_experimental_groups:
@@ -815,13 +835,20 @@ class DashboardWindow(QMainWindow):
         c_lay.addWidget(self._position_banner)
         layout.addWidget(chart_panel, 1)
 
-        # ZONA 2 (Derecha — DECIDIR: flujo cognitivo en 3 pasos claros)
+        # ZONA 2 (Derecha — DECIDIR: flujo cognitivo scrollable para nunca trabar altura en X11)
+        self._right_scroll = QScrollArea()
+        self._right_scroll.setWidgetResizable(True)
+        self._right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._right_scroll.setFixedWidth(306)
+        self._right_scroll.setStyleSheet(f"QScrollArea {{ background-color: {BG_DARK}; border: none; }}")
+
         self._right_panel = QFrame()
         self._right_panel.setObjectName("Panel")
-        self._right_panel.setFixedWidth(306)
+        self._right_panel.setMinimumWidth(0)
         i_lay = QVBoxLayout(self._right_panel)
-        i_lay.setContentsMargins(14, 12, 14, 14)
-        i_lay.setSpacing(10)
+        i_lay.setContentsMargins(12, 10, 12, 12)
+        i_lay.setSpacing(9)
 
         lbl_step1 = QLabel("1 · QUÉ HACER AHORA")
         lbl_step1.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 800; letter-spacing: 0.8px;")
@@ -976,7 +1003,8 @@ class DashboardWindow(QMainWindow):
 
         i_lay.addWidget(self._btn_quick_buy)
         i_lay.addWidget(self._btn_quick_sell)
-        layout.addWidget(self._right_panel, 0)
+        self._right_scroll.setWidget(self._right_panel)
+        layout.addWidget(self._right_scroll, 0)
 
         return page
 
@@ -1012,9 +1040,9 @@ class DashboardWindow(QMainWindow):
         self.setStyleSheet(qss)
         self._search_dialog.setStyleSheet(qss)
 
-        # Escalar anchos laterales para evitar texto cortado en fuentes grandes
-        self._sidebar.setFixedWidth(max(150, int(round(150 * (px / 13.0)))))
-        self._right_panel.setFixedWidth(max(300, int(round(300 * (px / 13.5)))))
+        # Escalar anchos laterales con techo seguro para nunca romper pantalla completa en X11
+        self._sidebar.setFixedWidth(min(210, max(148, int(round(148 * (px / 13.5))))))
+        self._right_scroll.setFixedWidth(min(360, max(295, int(round(295 * (px / 14.0))))))
 
         for btn in self._nav_buttons:
             btn.setIconSize(ico_sz)
