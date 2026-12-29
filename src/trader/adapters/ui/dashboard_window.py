@@ -175,6 +175,8 @@ class DashboardWindow(QMainWindow):
         )
         self._dismissed_suggestion_key: tuple[str, str] | None = None
         self._suggested_group_id: str = ""
+        self._position_banner_hidden: bool = False
+        self._last_position_trade_id: str | None = None
         self._catalog: list[AssetInfo] = default_catalog()
         self._favorites: list[tuple[str, str]] = (
             [(s.upper(), m.lower()) for s, m in favorites]
@@ -557,6 +559,18 @@ class DashboardWindow(QMainWindow):
             tf_strip.addWidget(btn)
             self._tf_buttons[tf] = btn
         tf_strip.addStretch(1)
+
+        # Píldora discreta para volver a mostrar el banner de operación cuando está oculto
+        self._btn_pos_restore = QPushButton("● Posición abierta · Mostrar")
+        self._btn_pos_restore.setFixedHeight(26)
+        self._btn_pos_restore.setToolTip("Vuelve a mostrar el panel de control de tu operación abierta abajo del gráfico.")
+        self._btn_pos_restore.setStyleSheet(
+            f"background-color: rgba(16, 185, 129, 0.16); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; border-radius: 6px; padding: 2px 10px; font-size: 11px; font-weight: 800;"
+        )
+        self._btn_pos_restore.clicked.connect(self._show_position_banner)
+        self._btn_pos_restore.hide()
+        tf_strip.addWidget(self._btn_pos_restore)
         c_lay.addLayout(tf_strip)
 
         # Banner no intrusivo de sugerencia de grupo al cambiar régimen (nunca cambia sin permiso)
@@ -585,7 +599,10 @@ class DashboardWindow(QMainWindow):
         self._regime_banner.hide()
         c_lay.addWidget(self._regime_banner)
 
-        # Banner de Posición Abierta en Vivo (aparece automáticamente al registrar compra/venta)
+        self._chart = LiveChartWidget()
+        c_lay.addWidget(self._chart, 1)
+
+        # Banner de Posición Abierta en Vivo (abajo del gráfico y ocultable con 1 clic)
         self._position_banner = QFrame()
         self._position_banner.setObjectName("Card")
         self._position_banner.setStyleSheet(
@@ -624,17 +641,19 @@ class DashboardWindow(QMainWindow):
         )
         self._btn_pos_close.clicked.connect(self._on_close_active_position_clicked)
 
+        self._btn_pos_hide = QPushButton("Ocultar")
+        self._btn_pos_hide.setToolTip("Oculta este panel (puedes volver a mostrarlo arriba junto a las velas).")
+        self._btn_pos_hide.clicked.connect(self._hide_position_banner)
+
         pb_lay.addWidget(self._lbl_pos_title)
         pb_lay.addWidget(self._lbl_pos_pnl)
         pb_lay.addWidget(self._pos_progress)
         pb_lay.addStretch(1)
         pb_lay.addWidget(self._btn_pos_journal)
         pb_lay.addWidget(self._btn_pos_close)
+        pb_lay.addWidget(self._btn_pos_hide)
         self._position_banner.hide()
         c_lay.addWidget(self._position_banner)
-
-        self._chart = LiveChartWidget()
-        c_lay.addWidget(self._chart, 1)
         layout.addWidget(chart_panel, 1)
 
         # ZONA 2 (Derecha — DECIDIR: flujo cognitivo en 3 pasos claros)
@@ -1011,11 +1030,30 @@ class DashboardWindow(QMainWindow):
         if pos is not None:
             self.request_close_active_trade.emit(pos.trade_id)
 
+    def _hide_position_banner(self) -> None:
+        self._position_banner_hidden = True
+        self._position_banner.hide()
+        if self._vm.active_position is not None:
+            self._btn_pos_restore.show()
+
+    def _show_position_banner(self) -> None:
+        self._position_banner_hidden = False
+        self._btn_pos_restore.hide()
+        if self._vm.active_position is not None:
+            self._position_banner.show()
+
     def _refresh_position_banner(self) -> None:
         pos = self._vm.active_position
         if pos is None:
+            self._last_position_trade_id = None
+            self._position_banner_hidden = False
             self._position_banner.hide()
+            self._btn_pos_restore.hide()
             return
+        if pos.trade_id != self._last_position_trade_id:
+            self._last_position_trade_id = pos.trade_id
+            self._position_banner_hidden = False
+
         side_txt = "COMPRA" if pos.side is Side.BUY else "VENTA"
         self._lbl_pos_title.setText(
             f"OPERACIÓN ABIERTA: {side_txt} {pos.symbol} @ {format_price_label(pos.entry_price)}"
@@ -1038,7 +1076,18 @@ class DashboardWindow(QMainWindow):
             self._position_banner.setStyleSheet(
                 f"QFrame#Card {{ background-color: {bg_rgba}; border: 1px solid {color}; border-radius: 8px; }}"
             )
-        self._position_banner.show()
+            self._btn_pos_restore.setText(f"● Posición ({r_mult:+.2f}R) · Mostrar")
+            self._btn_pos_restore.setStyleSheet(
+                f"background-color: {bg_rgba}; color: {color}; "
+                f"border: 1px solid {color}; border-radius: 6px; padding: 2px 10px; font-size: 11px; font-weight: 800;"
+            )
+
+        if self._position_banner_hidden:
+            self._position_banner.hide()
+            self._btn_pos_restore.show()
+        else:
+            self._btn_pos_restore.hide()
+            self._position_banner.show()
 
     # --- Eventos y refresco ---
 

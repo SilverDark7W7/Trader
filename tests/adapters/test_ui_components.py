@@ -590,6 +590,14 @@ def test_live_position_banner_button_feedback_and_settings_banner() -> None:
     assert "GANANDO" in dash._lbl_pos_pnl.text()
     assert "+1.00R" in dash._lbl_pos_pnl.text()
 
+    # Se puede ocultar y volver a mostrar con 1 clic
+    dash._btn_pos_hide.click()
+    assert dash._position_banner.isHidden()
+    assert not dash._btn_pos_restore.isHidden()
+    dash._btn_pos_restore.click()
+    assert not dash._position_banner.isHidden()
+    assert dash._btn_pos_restore.isHidden()
+
     # Al cerrar desaparece el banner
     closed = TradeRecord(
         trade_id="pos-1",
