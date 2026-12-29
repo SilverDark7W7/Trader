@@ -160,12 +160,15 @@ class MarketViewModel(QObject):
         entry, sl, tp, _is_pos = self.active_levels_info()
         return entry, sl, tp
 
-    def floating_position_metrics(self) -> tuple[float, float, int] | None:
-        """Calcula (pct_change, r_multiple, progress_0_100) en vivo para la posición abierta."""
-        pos = self._open_positions.get(self.active_symbol)
-        if pos is None or pos.entry_price <= 0:
-            return None
-        current = self.watchlist_prices.get(self.active_symbol, pos.entry_price)
+    def open_positions(self) -> list[TradeRecord]:
+        """Devuelve todas las operaciones actualmente abiertas en memoria."""
+        return list(self._open_positions.values())
+
+    def floating_metrics_for(self, pos: TradeRecord) -> tuple[float, float, float, int]:
+        """Calcula (live_price, pct_change, r_multiple, progress_0_100) para un trade abierto."""
+        current = self.watchlist_prices.get(pos.symbol.upper(), pos.entry_price)
+        if pos.entry_price <= 0:
+            return current, 0.0, 0.0, 50
         direction = 1.0 if pos.side is Side.BUY else -1.0
         diff = (current - pos.entry_price) * direction
         pct = (diff / pos.entry_price) * 100.0
@@ -177,6 +180,14 @@ class MarketViewModel(QObject):
             progress = max(0, min(100, int(round(raw_prog))))
         else:
             progress = 50
+        return current, pct, r_mult, progress
+
+    def floating_position_metrics(self) -> tuple[float, float, int] | None:
+        """Calcula (pct_change, r_multiple, progress_0_100) en vivo para la posición abierta."""
+        pos = self._open_positions.get(self.active_symbol)
+        if pos is None or pos.entry_price <= 0:
+            return None
+        _cur, pct, r_mult, progress = self.floating_metrics_for(pos)
         return pct, r_mult, progress
 
     def set_ghost_mode(self, enabled: bool) -> None:

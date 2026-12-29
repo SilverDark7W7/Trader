@@ -672,3 +672,63 @@ def test_phase2_ui_group_selector_didactic_cards_and_dynamic_overlays() -> None:
     assert dash._chart._overlay_curves["sma_50"].isVisible()
     assert not dash._chart._overlay_curves["vwap"].isVisible()
     dash.close()
+
+
+def test_position_monitor_window_tracks_live_trades_and_dashboard_keeps_compact_min_width() -> None:
+    from datetime import UTC, datetime
+
+    from trader.adapters.ui.position_monitor_window import PositionMonitorWindow
+    from trader.domain.events import TradeClosed, TradeRecorded
+    from trader.domain.models import TradeRecord
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "1m")
+    vm.watchlist_prices["BTCUSDT"] = 49_200.0
+    dash = DashboardWindow(vm, ["BTCUSDT"], ["1m", "5m"])
+    monitor = PositionMonitorWindow(vm)
+
+    assert monitor._lbl_count.text() == "0 abiertas"
+
+    trade = TradeRecord(
+        trade_id="mon-1",
+        market=MarketType.CRYPTO,
+        symbol="BTCUSDT",
+        timeframe="1m",
+        side=Side.BUY,
+        origin="manual",
+        opened_at=datetime.now(UTC),
+        entry_price=49_000.0,
+        stop_loss=48_800.0,
+        take_profit=49_400.0,
+    )
+    vm.on_event(TradeRecorded(trade=trade))
+    assert monitor._lbl_count.text() == "1 abierta"
+    # El banner inferior no debe inflar el ancho mínimo y bloquear pantalla completa
+    assert dash._position_banner.minimumWidth() == 0
+
+    opened_sig: list[bool] = []
+    dash.request_open_position_monitor.connect(lambda: opened_sig.append(True))
+    dash._btn_pos_popout.click()
+    assert opened_sig == [True]
+
+    vm.on_event(
+        TradeClosed(
+            trade=TradeRecord(
+                trade_id="mon-1",
+                market=MarketType.CRYPTO,
+                symbol="BTCUSDT",
+                timeframe="1m",
+                side=Side.BUY,
+                origin="manual",
+                opened_at=trade.opened_at,
+                entry_price=49_000.0,
+                stop_loss=48_800.0,
+                take_profit=49_400.0,
+                closed_at=datetime.now(UTC),
+                exit_price=49_200.0,
+            )
+        )
+    )
+    assert monitor._lbl_count.text() == "0 abiertas"
+    monitor.close()
+    dash.close()

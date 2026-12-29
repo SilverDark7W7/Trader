@@ -21,6 +21,7 @@ from trader.adapters.ui.data_thread import DataWorkerThread, _groups_metadata_fr
 from trader.adapters.ui.hotkeys import GlobalHotkeys
 from trader.adapters.ui.journal_widget import JournalWidget
 from trader.adapters.ui.overlay_window import OverlayWindow
+from trader.adapters.ui.position_monitor_window import PositionMonitorWindow
 from trader.adapters.ui.region_selector import RegionSelectorOverlay
 from trader.adapters.ui.sound import SoundPlayer
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
@@ -141,6 +142,7 @@ def run_desktop_ui(
 
     overlay = OverlayWindow(vm)
     overlay.apply_preferences(ui_prefs)
+    position_monitor = PositionMonitorWindow(vm, font_size=ui_prefs.font_size)
     selector_holder: list[RegionSelectorOverlay] = []
 
     def open_region_selector() -> None:
@@ -371,6 +373,7 @@ def run_desktop_ui(
 
     def apply_live_preferences(new_prefs: UiPreferences) -> None:
         overlay.apply_preferences(new_prefs)
+        position_monitor.apply_font_size(new_prefs.font_size)
         sound.enabled = new_prefs.sound_enabled
 
     def persist_preferences(new_prefs: UiPreferences) -> None:
@@ -393,6 +396,14 @@ def run_desktop_ui(
                 f"Operación {closed.symbol} cerrada ({closed.r_multiple or 0.0:+.2f}R)."
             )
 
+    def open_position_monitor() -> None:
+        position_monitor.refresh()
+        position_monitor.show()
+        position_monitor.raise_()
+        position_monitor.activateWindow()
+
+    position_monitor.request_close_trade.connect(close_active_trade)
+
     dashboard.request_toggle_overlay.connect(toggle_overlay)
     dashboard.request_toggle_ghost.connect(vm.set_ghost_mode)
     dashboard.request_select_region.connect(open_region_selector)
@@ -404,6 +415,7 @@ def run_desktop_ui(
     dashboard.request_toggle_paper.connect(toggle_paper)
     dashboard.request_quick_trade.connect(handle_hotkey_action)
     dashboard.request_close_active_trade.connect(close_active_trade)
+    dashboard.request_open_position_monitor.connect(open_position_monitor)
     dashboard.request_preferences_changed.connect(apply_live_preferences)
     dashboard.request_save_preferences.connect(persist_preferences)
     dashboard.request_test_sound.connect(test_sound)

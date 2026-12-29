@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -142,6 +143,7 @@ class DashboardWindow(QMainWindow):
     request_toggle_favorite = Signal(str, str)
     request_quick_trade = Signal(str)
     request_close_active_trade = Signal(str)
+    request_open_position_monitor = Signal()
     request_change_group = Signal(str)
     request_preferences_changed = Signal(object)
     request_save_preferences = Signal(object)
@@ -362,11 +364,16 @@ class DashboardWindow(QMainWindow):
         act_capture = QAction(app_icon("capture", TEXT_PRIMARY), "Capturar Pantalla (Ctrl+Shift+C)", self)
         act_capture.triggered.connect(self.request_capture.emit)
 
+        act_pos_win = QAction(app_icon("live", COLOR_GREEN), "Monitor de Operaciones (Ventana aparte)", self)
+        act_pos_win.triggered.connect(self.request_open_position_monitor.emit)
+
         self._act_sound = QAction(app_icon("sound_on", COLOR_GREEN), "Alertas Sonoras", self)
         self._act_sound.setCheckable(True)
         self._act_sound.setChecked(True)
         self._act_sound.toggled.connect(self._on_sound_action_toggled)
 
+        self._tools_menu.addAction(act_pos_win)
+        self._tools_menu.addSeparator()
         self._tools_menu.addAction(self._act_ghost)
         self._tools_menu.addSeparator()
         self._tools_menu.addAction(act_region)
@@ -576,6 +583,8 @@ class DashboardWindow(QMainWindow):
         # Banner no intrusivo de sugerencia de grupo al cambiar régimen (nunca cambia sin permiso)
         self._regime_banner = QFrame()
         self._regime_banner.setObjectName("Card")
+        self._regime_banner.setMinimumWidth(0)
+        self._regime_banner.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
         self._regime_banner.setStyleSheet(
             f"QFrame#Card {{ background-color: rgba(245, 158, 11, 0.12); "
             f"border: 1px solid {COLOR_AMBER}; border-radius: 8px; }}"
@@ -585,8 +594,10 @@ class DashboardWindow(QMainWindow):
         rb_lay.setSpacing(8)
         self._lbl_regime_suggest = QLabel("")
         self._lbl_regime_suggest.setWordWrap(True)
+        self._lbl_regime_suggest.setMinimumWidth(0)
+        self._lbl_regime_suggest.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_regime_suggest.setStyleSheet(f"color: {COLOR_AMBER}; font-weight: 700; background: transparent;")
-        self._btn_accept_suggest = QPushButton("Cambiar ahora")
+        self._btn_accept_suggest = QPushButton("Cambiar")
         self._btn_accept_suggest.setStyleSheet(
             f"background-color: rgba(245, 158, 11, 0.22); color: {COLOR_AMBER}; border: 1px solid {COLOR_AMBER}; font-weight: 800;"
         )
@@ -597,23 +608,28 @@ class DashboardWindow(QMainWindow):
         rb_lay.addWidget(self._btn_accept_suggest)
         rb_lay.addWidget(btn_ignore)
         self._regime_banner.hide()
-        c_lay.addWidget(self._regime_banner)
 
         self._chart = LiveChartWidget()
         c_lay.addWidget(self._chart, 1)
+        # Ambos banners van debajo del gráfico y con ancho mínimo 0 para no bloquear pantalla completa
+        c_lay.addWidget(self._regime_banner)
 
-        # Banner de Posición Abierta en Vivo (abajo del gráfico y ocultable con 1 clic)
+        # Banner de Posición Abierta en Vivo (abajo del gráfico, ocultable y abrible en ventana aparte)
         self._position_banner = QFrame()
         self._position_banner.setObjectName("Card")
+        self._position_banner.setMinimumWidth(0)
+        self._position_banner.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
         self._position_banner.setStyleSheet(
             f"QFrame#Card {{ background-color: rgba(16, 185, 129, 0.12); "
             f"border: 1px solid {COLOR_GREEN}; border-radius: 8px; }}"
         )
         pb_lay = QHBoxLayout(self._position_banner)
-        pb_lay.setContentsMargins(12, 8, 12, 8)
-        pb_lay.setSpacing(10)
+        pb_lay.setContentsMargins(10, 6, 10, 6)
+        pb_lay.setSpacing(8)
 
-        self._lbl_pos_title = QLabel("OPERACIÓN ABIERTA")
+        self._lbl_pos_title = QLabel("ABIERTA")
+        self._lbl_pos_title.setMinimumWidth(0)
+        self._lbl_pos_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_pos_title.setStyleSheet(
             f"color: {TEXT_PRIMARY}; font-weight: 800; background: transparent;"
         )
@@ -624,16 +640,21 @@ class DashboardWindow(QMainWindow):
         self._pos_progress = QProgressBar()
         self._pos_progress.setRange(0, 100)
         self._pos_progress.setValue(50)
-        self._pos_progress.setFixedWidth(130)
-        self._pos_progress.setFixedHeight(10)
+        self._pos_progress.setFixedWidth(90)
+        self._pos_progress.setFixedHeight(9)
         self._pos_progress.setTextVisible(False)
-        self._pos_progress.setToolTip("Progreso en vivo desde tu Stop Loss (0%) hasta tu Take Profit (100%).")
+        self._pos_progress.setToolTip("Progreso en vivo desde Stop Loss (0%) hasta Take Profit (100%).")
 
-        self._btn_pos_journal = QPushButton("Ver Diario")
+        self._btn_pos_popout = QPushButton("Ventana")
+        self._btn_pos_popout.setIcon(app_icon("overlay", ACCENT_CYAN))
+        self._btn_pos_popout.setToolTip("Abre el Monitor de Operaciones en una ventana independiente.")
+        self._btn_pos_popout.clicked.connect(self.request_open_position_monitor.emit)
+
+        self._btn_pos_journal = QPushButton("Diario")
         self._btn_pos_journal.setIcon(app_icon("journal", TEXT_PRIMARY))
         self._btn_pos_journal.clicked.connect(lambda: self._select_page(4))
 
-        self._btn_pos_close = QPushButton("Cerrar operación")
+        self._btn_pos_close = QPushButton("Cerrar")
         self._btn_pos_close.setIcon(app_icon("close", COLOR_RED))
         self._btn_pos_close.setStyleSheet(
             f"background-color: rgba(239, 68, 68, 0.20); color: {COLOR_RED}; "
@@ -642,13 +663,13 @@ class DashboardWindow(QMainWindow):
         self._btn_pos_close.clicked.connect(self._on_close_active_position_clicked)
 
         self._btn_pos_hide = QPushButton("Ocultar")
-        self._btn_pos_hide.setToolTip("Oculta este panel (puedes volver a mostrarlo arriba junto a las velas).")
+        self._btn_pos_hide.setToolTip("Oculta este panel (vuelve a mostrarlo junto a las velas).")
         self._btn_pos_hide.clicked.connect(self._hide_position_banner)
 
-        pb_lay.addWidget(self._lbl_pos_title)
+        pb_lay.addWidget(self._lbl_pos_title, 1)
         pb_lay.addWidget(self._lbl_pos_pnl)
         pb_lay.addWidget(self._pos_progress)
-        pb_lay.addStretch(1)
+        pb_lay.addWidget(self._btn_pos_popout)
         pb_lay.addWidget(self._btn_pos_journal)
         pb_lay.addWidget(self._btn_pos_close)
         pb_lay.addWidget(self._btn_pos_hide)
