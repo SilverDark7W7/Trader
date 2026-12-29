@@ -426,7 +426,7 @@ def test_dashboard_sidebar_toggle_and_strategy_overview() -> None:
 
 
 def test_qtawesome_icons_and_intraday_timeframe_buttons() -> None:
-    from trader.adapters.feeds.resampling import INTRADAY_TIMEFRAMES
+    from trader.adapters.feeds.resampling import INTRADAY_TIMEFRAMES, QUICK_TIMEFRAMES
     from trader.adapters.ui.icons import ICON_MAP, app_icon, app_pixmap
 
     _ensure_app()
@@ -434,17 +434,45 @@ def test_qtawesome_icons_and_intraday_timeframe_buttons() -> None:
         assert not app_icon(name).isNull(), f"Icono nulo para {name}"
     assert not app_pixmap("live", size=18).isNull()
 
+    # Incluye horas hasta 12h y excluye días
+    assert "4h" in INTRADAY_TIMEFRAMES
+    assert "12h" in INTRADAY_TIMEFRAMES
+    assert "1d" not in INTRADAY_TIMEFRAMES
+
     vm = MarketViewModel("BTCUSDT", "5m")
     dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], INTRADAY_TIMEFRAMES)
-    assert tuple(dash._tf_buttons.keys()) == INTRADAY_TIMEFRAMES
+
+    # El selector desplegable contiene todas las temporalidades (1m..12h)
+    combo_tfs = tuple(
+        dash._cmb_timeframe.itemData(i)
+        for i in range(dash._cmb_timeframe.count())
+        if isinstance(dash._cmb_timeframe.itemData(i), str)
+    )
+    assert combo_tfs == INTRADAY_TIMEFRAMES
+    assert tuple(dash._tf_buttons.keys()) == QUICK_TIMEFRAMES
 
     changed: list[str] = []
     dash.request_change_timeframe.connect(changed.append)
-    dash._tf_buttons["45m"].click()
+
+    # Selección desde el selector desplegable (ej. 45m y 12h)
+    idx_45 = dash._cmb_timeframe.findData("45m")
+    assert idx_45 >= 0
+    dash._cmb_timeframe.setCurrentIndex(idx_45)
     assert changed == ["45m"]
     assert vm.active_timeframe == "45m"
-    assert dash._tf_buttons["45m"].isChecked()
-    assert not dash._tf_buttons["5m"].isChecked()
+
+    # Botón rápido 4h en 1 clic
+    dash._tf_buttons["4h"].click()
+    assert changed == ["45m", "4h"]
+    assert vm.active_timeframe == "4h"
+    assert dash._cmb_timeframe.currentData() == "4h"
+    assert dash._tf_buttons["4h"].isChecked()
+
+    # Selección de 12h desde el selector
+    idx_12h = dash._cmb_timeframe.findData("12h")
+    dash._cmb_timeframe.setCurrentIndex(idx_12h)
+    assert changed == ["45m", "4h", "12h"]
+    assert vm.active_timeframe == "12h"
     dash.close()
 
 

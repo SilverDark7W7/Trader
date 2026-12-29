@@ -26,7 +26,11 @@ from PySide6.QtWidgets import (
 )
 
 from trader.adapters.feeds.catalog import AssetInfo, default_catalog
-from trader.adapters.feeds.resampling import INTRADAY_TIMEFRAMES
+from trader.adapters.feeds.resampling import (
+    INTRADAY_TIMEFRAMES,
+    QUICK_TIMEFRAMES,
+    timeframe_display_label,
+)
 from trader.adapters.ui.chart_widget import LiveChartWidget, format_price_label
 from trader.adapters.ui.icons import app_icon, app_pixmap
 from trader.adapters.ui.settings_widget import SettingsWidget
@@ -544,9 +548,9 @@ class DashboardWindow(QMainWindow):
         chart_hdr.addWidget(btn_center)
         c_lay.addLayout(chart_hdr)
 
-        # Fila 2 cabecera: Barra rápida de temporalidades 1m a 1h (1 clic, estilo TradingView)
+        # Fila 2 cabecera: Selector estilo broker (accesos rápidos + desplegable 1m a 12h sin días)
         tf_strip = QHBoxLayout()
-        tf_strip.setSpacing(4)
+        tf_strip.setSpacing(5)
         tf_ico = QLabel()
         tf_ico.setPixmap(app_pixmap("clock", TEXT_MUTED, 14))
         tf_lbl = QLabel("Velas:")
@@ -554,8 +558,34 @@ class DashboardWindow(QMainWindow):
         tf_strip.addWidget(tf_ico)
         tf_strip.addWidget(tf_lbl)
 
+        self._cmb_timeframe = QComboBox()
+        self._cmb_timeframe.setMinimumWidth(148)
+        self._cmb_timeframe.setToolTip(
+            "Selector de temporalidad (minutos y horas hasta 12h, sin velas diarias)."
+        )
+        minute_tfs = [tf for tf in self._timeframes if tf.endswith("m")]
+        hour_tfs = [tf for tf in self._timeframes if tf.endswith("h")]
+        other_tfs = [tf for tf in self._timeframes if not tf.endswith(("m", "h"))]
+        for tf in minute_tfs:
+            self._cmb_timeframe.addItem(timeframe_display_label(tf), tf)
+        if minute_tfs and hour_tfs:
+            self._cmb_timeframe.insertSeparator(self._cmb_timeframe.count())
+        for tf in hour_tfs:
+            self._cmb_timeframe.addItem(timeframe_display_label(tf), tf)
+        for tf in other_tfs:
+            self._cmb_timeframe.addItem(timeframe_display_label(tf), tf)
+        idx_tf = self._cmb_timeframe.findData(self._vm.active_timeframe)
+        if idx_tf >= 0:
+            self._cmb_timeframe.setCurrentIndex(idx_tf)
+        self._cmb_timeframe.currentIndexChanged.connect(self._on_tf_combo_changed)
+        tf_strip.addWidget(self._cmb_timeframe)
+
+        # Accesos rápidos de 1 clic para las temporalidades más usadas
+        quick_tfs = [tf for tf in QUICK_TIMEFRAMES if tf in self._timeframes]
+        if not quick_tfs:
+            quick_tfs = list(self._timeframes[:5])
         self._tf_buttons.clear()
-        for tf in self._timeframes:
+        for tf in quick_tfs:
             btn = QPushButton(tf)
             btn.setCheckable(True)
             btn.setChecked(tf == self._vm.active_timeframe)
@@ -1165,11 +1195,24 @@ class DashboardWindow(QMainWindow):
         self._btn_paper.setText(f"Paper: ${balance:,.0f}" if enabled else "Paper: OFF")
         self._btn_paper.blockSignals(False)
 
-    def _on_tf_changed(self, tf: str) -> None:
+    def _sync_timeframe_controls(self, tf: str) -> None:
+        self._cmb_timeframe.blockSignals(True)
+        idx = self._cmb_timeframe.findData(tf)
+        if idx >= 0:
+            self._cmb_timeframe.setCurrentIndex(idx)
+        self._cmb_timeframe.blockSignals(False)
         for key, btn in self._tf_buttons.items():
             btn.blockSignals(True)
             btn.setChecked(key == tf)
             btn.blockSignals(False)
+
+    def _on_tf_combo_changed(self, _index: int) -> None:
+        tf = self._cmb_timeframe.currentData()
+        if isinstance(tf, str) and tf and tf != self._vm.active_timeframe:
+            self._on_tf_changed(tf)
+
+    def _on_tf_changed(self, tf: str) -> None:
+        self._sync_timeframe_controls(tf)
         self._loading_symbol = self._vm.active_symbol
         self._lbl_loading.setText(f"Cargando {tf}...")
         self._chart.reset_series_focus()
@@ -1239,10 +1282,7 @@ class DashboardWindow(QMainWindow):
 
     def refresh_state(self) -> None:
         self._lbl_chart_title.setText(f"{self._vm.active_symbol}")
-        for key, btn in self._tf_buttons.items():
-            btn.blockSignals(True)
-            btn.setChecked(key == self._vm.active_timeframe)
-            btn.blockSignals(False)
+        self._sync_timeframe_controls(self._vm.active_timeframe)
         self._update_fav_button()
         self._refresh_countdown()
         self._strategy_widget.refresh_live()

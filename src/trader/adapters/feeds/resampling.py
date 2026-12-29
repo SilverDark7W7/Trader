@@ -1,4 +1,4 @@
-"""Utilidades de temporalidades (1m a 1h) y remuestreo OHLCV sin sesgo futuro."""
+"""Utilidades de temporalidades intradía/horarias (1m a 12h, sin días) y remuestreo OHLCV."""
 
 from __future__ import annotations
 
@@ -16,7 +16,29 @@ INTRADAY_TIMEFRAMES: tuple[str, ...] = (
     "30m",
     "45m",
     "1h",
+    "2h",
+    "3h",
+    "4h",
+    "6h",
+    "8h",
+    "12h",
 )
+
+QUICK_TIMEFRAMES: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h")
+
+
+def timeframe_display_label(timeframe: str) -> str:
+    """Etiqueta legible para el selector estilo broker (ej. '4h · 4 horas')."""
+    tf = timeframe.strip().lower()
+    if tf.endswith("m") and tf[:-1].isdigit():
+        val = int(tf[:-1])
+        unit = "minuto" if val == 1 else "minutos"
+        return f"{tf} · {val} {unit}"
+    if tf.endswith("h") and tf[:-1].isdigit():
+        val = int(tf[:-1])
+        unit = "hora" if val == 1 else "horas"
+        return f"{tf} · {val} {unit}"
+    return timeframe
 
 MTF_HIGHER_TIMEFRAME: dict[str, str] = {
     "1m": "15m",
@@ -28,7 +50,12 @@ MTF_HIGHER_TIMEFRAME: dict[str, str] = {
     "30m": "4h",
     "45m": "4h",
     "1h": "4h",
-    "4h": "1d",
+    "2h": "6h",
+    "3h": "12h",
+    "4h": "12h",
+    "6h": "1d",
+    "8h": "1d",
+    "12h": "1d",
 }
 
 
@@ -47,6 +74,7 @@ TIMEFRAME_INTERVAL_MS: dict[str, int] = {
     "45m": 2_700_000,
     "1h": 3_600_000,
     "2h": 7_200_000,
+    "3h": 10_800_000,
     "4h": 14_400_000,
     "6h": 21_600_000,
     "8h": 28_800_000,

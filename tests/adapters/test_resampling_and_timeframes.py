@@ -141,4 +141,79 @@ async def test_forex_feeds_support_3m_and_45m_variants() -> None:
     yf_45m = await yf.fetch_historical("EURUSD", "45m", 2)
     assert len(yf_45m) == 2
     assert all(c.timeframe == "45m" for c in yf_45m)
-    assert INTRADAY_TIMEFRAMES == ("1m", "2m", "3m", "5m", "10m", "15m", "30m", "45m", "1h")
+    assert INTRADAY_TIMEFRAMES == (
+        "1m",
+        "2m",
+        "3m",
+        "5m",
+        "10m",
+        "15m",
+        "30m",
+        "45m",
+        "1h",
+        "2h",
+        "3h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+    )
+
+
+async def test_multi_hour_timeframes_supported_without_days() -> None:
+    base = (1_700_000_000_000 // 43_200_000) * 43_200_000  # límite exacto 12h UTC
+
+    async def fake_binance(_url: str, _params: dict[str, Any] | None) -> list[list[Any]]:
+        step = 3_600_000
+        return [
+            [base + i * step, "100.0", "105.0", "98.0", "102.0", "5.0", base + (i + 1) * step - 1]
+            for i in range(6)
+        ]
+
+    b_feed = BinanceFeed(http_get_json=fake_binance, clock_ms=lambda: base + 50_000_000)
+    c3h = await b_feed.fetch_historical("BTCUSDT", "3h", 2)
+    assert len(c3h) == 2
+    assert all(c.timeframe == "3h" for c in c3h)
+
+    async def fake_td(_url: str, _params: dict[str, Any] | None) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "values": [
+                {"datetime": f"2026-12-21 {11 - i:02d}:00:00", "open": "1.0800", "high": "1.0820", "low": "1.0780", "close": "1.0810"}
+                for i in range(12)
+            ],
+        }
+
+    td = TwelveDataForexFeed(api_key="demo", http_get_json=fake_td)
+    td_6h = await td.fetch_historical("EURUSD", "6h", 2)
+    assert len(td_6h) == 2
+    assert all(c.timeframe == "6h" for c in td_6h)
+
+    async def fake_yf(_url: str, _params: dict[str, Any] | None) -> dict[str, Any]:
+        base_s = base // 1000
+        return {
+            "chart": {
+                "result": [
+                    {
+                        "timestamp": [base_s + i * 3600 for i in range(12)],
+                        "indicators": {
+                            "quote": [
+                                {
+                                    "open": [1.08] * 12,
+                                    "high": [1.09] * 12,
+                                    "low": [1.07] * 12,
+                                    "close": [1.085] * 12,
+                                    "volume": [10] * 12,
+                                }
+                            ]
+                        },
+                    }
+                ],
+                "error": None,
+            }
+        }
+
+    yf = YahooForexFeed(http_get_json=fake_yf)
+    yf_12h = await yf.fetch_historical("EURUSD", "12h", 1)
+    assert len(yf_12h) == 1
+    assert yf_12h[0].timeframe == "12h"

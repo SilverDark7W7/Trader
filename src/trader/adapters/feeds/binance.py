@@ -40,6 +40,7 @@ _BINANCE_RESAMPLED: dict[str, tuple[str, int, int]] = {
     "2m": ("1m", 2, 120_000),
     "10m": ("5m", 2, 600_000),
     "45m": ("15m", 3, 2_700_000),
+    "3h": ("1h", 3, 10_800_000),
 }
 
 SUPPORTED_TIMEFRAMES = frozenset(TIMEFRAME_MS.keys())

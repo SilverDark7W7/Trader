@@ -345,7 +345,10 @@ class MarketViewModel(QObject):
             clock_offset_ms=self.latency.clock_offset_ms,
         )
         total_s = rem_ms // 1000
-        mins, secs = divmod(total_s, 60)
+        hours, rem_s = divmod(total_s, 3600)
+        mins, secs = divmod(rem_s, 60)
+        if hours > 0:
+            return f"{hours:02d}:{mins:02d}:{secs:02d}"
         return f"{mins:02d}:{secs:02d}"
 
     def _add_alert(
