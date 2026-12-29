@@ -7,7 +7,7 @@ from datetime import datetime
 
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPicture
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPicture
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from trader.adapters.ui.theme import (
@@ -108,6 +108,7 @@ class LiveChartWidget(QWidget):
         super().__init__(parent)
         pg.setConfigOptions(antialias=True)
         self._visible_bars = max(20, visible_bars)
+        self._show_levels: bool = True
         self._last_series_key: tuple[str, str] | None = None
         self._candles: list[Candle] = []
         self._levels: tuple[float | None, float | None, float | None] = (None, None, None)
@@ -177,6 +178,25 @@ class LiveChartWidget(QWidget):
 
         layout.addWidget(self._plot)
 
+    def apply_visual_settings(
+        self,
+        *,
+        font_size: int = 14,
+        visible_bars: int = 90,
+        show_grid: bool = True,
+        show_levels: bool = True,
+    ) -> None:
+        """Aplica en vivo tamaño de ejes, cuadrícula, velas visibles y visibilidad SL/TP."""
+        axis_font = QFont("Inter", max(9, font_size - 2))
+        self._plot.getAxis("left").setTickFont(axis_font)
+        self._plot.getAxis("bottom").setTickFont(axis_font)
+        self._plot.showGrid(x=show_grid, y=show_grid, alpha=0.16 if show_grid else 0.0)
+        self._visible_bars = max(30, min(200, int(visible_bars)))
+        self._show_levels = bool(show_levels)
+        self.set_price_levels(*self._levels)
+        if self._candles:
+            self.fit_to_candles()
+
     def set_price_levels(
         self,
         entry: float | None,
@@ -185,6 +205,10 @@ class LiveChartWidget(QWidget):
     ) -> None:
         """Muestra u oculta las líneas visuales de Entrada, SL (rojo) y TP (verde)."""
         self._levels = (entry, stop_loss, take_profit)
+        if not self._show_levels:
+            for line in (self._entry_line, self._sl_line, self._tp_line):
+                line.hide()
+            return
         if entry is not None and entry > 0:
             self._entry_line.setValue(entry)
             self._entry_line.label.setFormat(f"Entrada {format_price_label(entry)}")

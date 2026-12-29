@@ -23,6 +23,7 @@ from trader.adapters.ui.theme import (
     signal_colors,
 )
 from trader.adapters.ui.view_model import MarketViewModel
+from trader.config import UiPreferences
 from trader.domain.models import LatencyStatus, Side, SignalStage
 
 
@@ -48,6 +49,9 @@ class OverlayWindow(QWidget):
 
         self._vm = vm
         self._drag_offset: QPoint | None = None
+        self._normal_opacity: float = 0.96
+        self._ghost_opacity: float = 0.68
+        self._font_size: int = 14
 
         root_layout = QVBoxLayout(self)
         root_layout.setContentsMargins(0, 0, 0, 0)
@@ -181,6 +185,28 @@ class OverlayWindow(QWidget):
     def _refresh_countdown(self) -> None:
         self._lbl_countdown.setText(f"Cierre vela: {self._vm.countdown_text()}")
 
+    def apply_preferences(self, prefs: UiPreferences) -> None:
+        """Actualiza escala tipográfica y opacidades del overlay en vivo."""
+        clean = prefs.normalized()
+        self._font_size = clean.font_size
+        self._normal_opacity = clean.overlay_opacity
+        self._ghost_opacity = clean.ghost_opacity
+        pair_px = max(13, clean.font_size + 2)
+        sub_px = max(11, clean.font_size - 1)
+        chip_px = max(10, clean.font_size - 2)
+        self.setFixedWidth(max(310, int(round(310 * (clean.font_size / 13.0)))))
+        self._lbl_pair.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: {pair_px}px; font-weight: 700;")
+        self._lbl_countdown.setStyleSheet(f"color: {TEXT_MUTED}; font-size: {sub_px}px;")
+        self._lbl_lat_detail.setStyleSheet(f"color: {TEXT_MUTED}; font-size: {chip_px}px;")
+        self._lbl_confl.setStyleSheet(f"color: {TEXT_MUTED}; font-size: {sub_px}px; background: transparent;")
+        for chip in (self._chip_ema, self._chip_rsi, self._chip_vol):
+            chip.setStyleSheet(
+                f"background-color: rgba(30, 41, 59, 210); border: 1px solid {BORDER_SUBTLE}; "
+                f"border-radius: 6px; padding: 3px 6px; font-size: {chip_px}px; color: {TEXT_PRIMARY};"
+            )
+        self.setWindowOpacity(self._ghost_opacity if self._vm.ghost_mode else self._normal_opacity)
+        self.refresh()
+
     def apply_ghost_mode(self, enabled: bool) -> None:
         """Activa/desactiva click-through (Modo Fantasma) preservando visibilidad."""
         was_visible = self.isVisible()
@@ -189,7 +215,7 @@ class OverlayWindow(QWidget):
         self._btn_ghost.blockSignals(False)
         self._lbl_ghost_tag.setText("FANTASMA (Ctrl+Shift+G)" if enabled else "")
         self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, enabled)
-        self.setWindowOpacity(0.68 if enabled else 0.96)
+        self.setWindowOpacity(self._ghost_opacity if enabled else self._normal_opacity)
         if was_visible:
             self.show()
 
@@ -244,8 +270,9 @@ class OverlayWindow(QWidget):
         self._signal_card.setStyleSheet(
             f"background-color: {bg_c}; border: 1px solid {border_c}; border-radius: 8px;"
         )
+        sig_px = max(14, self._font_size + 2)
         self._lbl_signal.setStyleSheet(
-            f"color: {border_c}; font-size: 15px; font-weight: 800; background: transparent;"
+            f"color: {border_c}; font-size: {sig_px}px; font-weight: 800; background: transparent;"
         )
 
     def mousePressEvent(self, event: QMouseEvent) -> None:

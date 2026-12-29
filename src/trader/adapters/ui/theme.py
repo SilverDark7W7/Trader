@@ -1,4 +1,4 @@
-"""Paleta oscura fintech y hojas de estilo QSS para Overlay y Dashboard."""
+"""Paleta oscura fintech y generador dinámico de estilos QSS con escalado de fuentes."""
 
 from __future__ import annotations
 
@@ -37,12 +37,20 @@ def signal_colors(stage: SignalStage, side: Side | None) -> tuple[str, str]:
     return COLOR_NEUTRAL, "rgba(100, 116, 139, 0.16)"
 
 
-APP_QSS = f"""
-QMainWindow, QWidget {{
+def build_app_qss(font_size: int = 14) -> str:
+    """Construye la hoja QSS completa escalando fuentes y paddings de forma proporcional."""
+    base = max(11, min(22, int(font_size)))
+    muted = max(10, base - 1)
+    title = base + 4
+    pad_v = max(5, int(round(base * 0.44)))
+    pad_h = max(8, int(round(base * 0.72)))
+
+    return f"""
+QMainWindow, QWidget, QDialog {{
     background-color: {BG_DARK};
     color: {TEXT_PRIMARY};
     font-family: "Inter", "Segoe UI", "Ubuntu", sans-serif;
-    font-size: 13px;
+    font-size: {base}px;
 }}
 QFrame#Panel {{
     background-color: {BG_PANEL};
@@ -59,7 +67,8 @@ QPushButton {{
     color: {TEXT_PRIMARY};
     border: 1px solid {BORDER_SUBTLE};
     border-radius: 6px;
-    padding: 6px 10px;
+    padding: {pad_v}px {pad_h}px;
+    font-size: {base}px;
     font-weight: 600;
 }}
 QPushButton:hover {{
@@ -76,6 +85,7 @@ QListWidget {{
     border: 1px solid {BORDER_SUBTLE};
     border-radius: 8px;
     padding: 4px;
+    font-size: {base}px;
 }}
 QListWidget::item {{
     padding: 6px 8px;
@@ -85,18 +95,51 @@ QListWidget::item:selected {{
     background-color: rgba(56, 189, 248, 0.18);
     color: {TEXT_PRIMARY};
 }}
-QComboBox {{
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QTextEdit {{
     background-color: {BG_CARD};
+    color: {TEXT_PRIMARY};
     border: 1px solid {BORDER_SUBTLE};
     border-radius: 6px;
-    padding: 4px 8px;
+    padding: 5px 8px;
+    font-size: {base}px;
+}}
+QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:focus, QTextEdit:focus {{
+    border-color: {ACCENT_CYAN};
+}}
+QCheckBox {{
+    spacing: 8px;
+    font-size: {base}px;
+}}
+QSlider::groove:horizontal {{
+    height: 6px;
+    background: #0f172a;
+    border: 1px solid {BORDER_SUBTLE};
+    border-radius: 3px;
+}}
+QSlider::handle:horizontal {{
+    width: 16px;
+    height: 16px;
+    margin: -6px 0;
+    border-radius: 8px;
+    background: {ACCENT_CYAN};
 }}
 QLabel#Muted {{
     color: {TEXT_MUTED};
-    font-size: 12px;
+    font-size: {muted}px;
 }}
 QLabel#Title {{
-    font-size: 16px;
+    font-size: {title}px;
     font-weight: 700;
 }}
+QToolTip {{
+    background-color: #0f172a;
+    color: {TEXT_PRIMARY};
+    border: 1px solid {ACCENT_CYAN};
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: {muted}px;
+}}
 """
+
+
+APP_QSS = build_app_qss(14)

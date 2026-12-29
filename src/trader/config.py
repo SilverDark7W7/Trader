@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,85 @@ class StorageConfig:
     screenshots_dir: Path
     logs_dir: Path
     signals_log_path: Path
+    ui_preferences_path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class UiPreferences:
+    """Preferencias visuales y de interfaz persistidas localmente sin tocar settings.yaml."""
+
+    font_size: int = 14
+    icon_size: int = 18
+    sidebar_visible: bool = True
+    visible_bars: int = 90
+    show_grid: bool = True
+    show_levels: bool = True
+    default_timeframe: str = "5m"
+    show_overlay_on_start: bool = True
+    overlay_opacity: float = 0.96
+    ghost_opacity: float = 0.68
+    sound_enabled: bool = True
+
+    def normalized(self) -> UiPreferences:
+        return UiPreferences(
+            font_size=max(11, min(22, int(self.font_size))),
+            icon_size=max(14, min(26, int(self.icon_size))),
+            sidebar_visible=bool(self.sidebar_visible),
+            visible_bars=max(30, min(200, int(self.visible_bars))),
+            show_grid=bool(self.show_grid),
+            show_levels=bool(self.show_levels),
+            default_timeframe=str(self.default_timeframe or "5m"),
+            show_overlay_on_start=bool(self.show_overlay_on_start),
+            overlay_opacity=max(0.70, min(1.0, float(self.overlay_opacity))),
+            ghost_opacity=max(0.35, min(0.85, float(self.ghost_opacity))),
+            sound_enabled=bool(self.sound_enabled),
+        )
+
+
+def mask_secret(secret: str) -> str:
+    """Enmascara una clave API para mostrar diagnóstico sin exponerla completa."""
+    clean = secret.strip()
+    if not clean:
+        return "No configurada (modo gratuito Yahoo)"
+    if len(clean) <= 8:
+        return "••••" + clean[-2:]
+    return f"{clean[:4]}••••{clean[-4:]}"
+
+
+def load_ui_preferences(path: Path) -> UiPreferences:
+    """Carga preferencias de UI desde JSON; devuelve valores por defecto si no existe."""
+    if not path.exists():
+        return UiPreferences()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return UiPreferences()
+        defaults = UiPreferences()
+        return UiPreferences(
+            font_size=int(raw.get("font_size", defaults.font_size)),
+            icon_size=int(raw.get("icon_size", defaults.icon_size)),
+            sidebar_visible=bool(raw.get("sidebar_visible", defaults.sidebar_visible)),
+            visible_bars=int(raw.get("visible_bars", defaults.visible_bars)),
+            show_grid=bool(raw.get("show_grid", defaults.show_grid)),
+            show_levels=bool(raw.get("show_levels", defaults.show_levels)),
+            default_timeframe=str(raw.get("default_timeframe", defaults.default_timeframe)),
+            show_overlay_on_start=bool(
+                raw.get("show_overlay_on_start", defaults.show_overlay_on_start)
+            ),
+            overlay_opacity=float(raw.get("overlay_opacity", defaults.overlay_opacity)),
+            ghost_opacity=float(raw.get("ghost_opacity", defaults.ghost_opacity)),
+            sound_enabled=bool(raw.get("sound_enabled", defaults.sound_enabled)),
+        ).normalized()
+    except (OSError, ValueError, TypeError):
+        return UiPreferences()
+
+
+def save_ui_preferences(prefs: UiPreferences, path: Path) -> Path:
+    """Guarda preferencias de UI en JSON local (sin modificar config/settings.yaml)."""
+    clean = prefs.normalized()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(asdict(clean), indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +272,7 @@ def load_settings(
     screenshots_dir = data_dir / str(storage_raw["screenshots_dirname"])
     logs_dir = data_dir / str(storage_raw["logs_dirname"])
     signals_log_path = logs_dir / str(storage_raw["signals_log_filename"])
+    ui_preferences_path = data_dir / "ui_preferences.json"
 
     return Settings(
         project_root=root,
@@ -239,6 +320,7 @@ def load_settings(
             screenshots_dir=screenshots_dir,
             logs_dir=logs_dir,
             signals_log_path=signals_log_path,
+            ui_preferences_path=ui_preferences_path,
         ),
         feeds=FeedsConfig(
             stale_check_interval_seconds=float(feeds_raw["stale_check_interval_seconds"]),

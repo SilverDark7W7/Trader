@@ -26,21 +26,23 @@ from trader.adapters.feeds.catalog import AssetInfo, default_catalog
 from trader.adapters.feeds.resampling import INTRADAY_TIMEFRAMES
 from trader.adapters.ui.chart_widget import LiveChartWidget, format_price_label
 from trader.adapters.ui.icons import app_icon, app_pixmap
+from trader.adapters.ui.settings_widget import SettingsWidget
 from trader.adapters.ui.strategy_widget import StrategyOverviewWidget
 from trader.adapters.ui.symbol_search_dialog import SymbolSearchDialog
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
-    APP_QSS,
     BORDER_SUBTLE,
     COLOR_AMBER,
     COLOR_GREEN,
     COLOR_RED,
     TEXT_MUTED,
     TEXT_PRIMARY,
+    build_app_qss,
     latency_color,
     signal_colors,
 )
 from trader.adapters.ui.view_model import AlertEntry, MarketViewModel
+from trader.config import Settings, UiPreferences
 from trader.domain.engine.rules import EngineParams
 from trader.domain.models import LatencyStatus, MarketType, Side, SignalStage
 
@@ -80,6 +82,9 @@ class _RuleBadge(QFrame):
     def __init__(self, name: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._name = name
+        self._passed = False
+        self._tooltip = "Esperando velas..."
+        self._font_size = 13
         lay = QHBoxLayout(self)
         lay.setContentsMargins(8, 7, 8, 7)
         lay.setSpacing(6)
@@ -91,20 +96,27 @@ class _RuleBadge(QFrame):
         lay.addWidget(self._text_lbl, 1)
         self.set_state(False, "Esperando velas...")
 
+    def set_font_size(self, font_size: int) -> None:
+        self._font_size = max(11, font_size - 1)
+        self.set_state(self._passed, self._tooltip)
+
     def set_state(self, passed: bool, tooltip: str) -> None:
+        self._passed = passed
+        self._tooltip = tooltip
         self.setToolTip(tooltip)
+        ico_px = max(14, self._font_size + 2)
         if passed:
-            self._icon_lbl.setPixmap(app_pixmap("check", COLOR_GREEN, 15))
+            self._icon_lbl.setPixmap(app_pixmap("check", COLOR_GREEN, ico_px))
             self._text_lbl.setStyleSheet(
-                f"color: {COLOR_GREEN}; font-size: 12px; font-weight: 800; background: transparent;"
+                f"color: {COLOR_GREEN}; font-size: {self._font_size}px; font-weight: 800; background: transparent;"
             )
             self.setStyleSheet(
                 f"background-color: rgba(16, 185, 129, 0.16); border: 1px solid {COLOR_GREEN}; border-radius: 8px;"
             )
         else:
-            self._icon_lbl.setPixmap(app_pixmap("pending", TEXT_MUTED, 15))
+            self._icon_lbl.setPixmap(app_pixmap("pending", TEXT_MUTED, ico_px))
             self._text_lbl.setStyleSheet(
-                f"color: {TEXT_MUTED}; font-size: 12px; font-weight: 600; background: transparent;"
+                f"color: {TEXT_MUTED}; font-size: {self._font_size}px; font-weight: 600; background: transparent;"
             )
             self.setStyleSheet(
                 f"background-color: #192231; border: 1px solid {BORDER_SUBTLE}; border-radius: 8px;"
@@ -115,7 +127,7 @@ class _RuleBadge(QFrame):
 
 
 class DashboardWindow(QMainWindow):
-    """Panel principal cognitivo: búsqueda emergente, menú ocultable, iconos y velas 1m–1h."""
+    """Panel principal cognitivo: búsqueda emergente, menú ocultable, iconos, velas 1m–1h y ajustes."""
 
     request_toggle_overlay = Signal(bool)
     request_toggle_ghost = Signal(bool)
@@ -127,6 +139,9 @@ class DashboardWindow(QMainWindow):
     request_toggle_paper = Signal(bool)
     request_toggle_favorite = Signal(str, str)
     request_quick_trade = Signal(str)
+    request_preferences_changed = Signal(object)
+    request_save_preferences = Signal(object)
+    request_test_sound = Signal()
 
     def __init__(
         self,
@@ -136,6 +151,8 @@ class DashboardWindow(QMainWindow):
         journal_widget: QWidget | None = None,
         favorites: Sequence[tuple[str, str]] | None = None,
         engine_params: EngineParams | None = None,
+        preferences: UiPreferences | None = None,
+        settings: Settings | None = None,
     ) -> None:
         super().__init__()
         self._vm = vm
@@ -144,6 +161,8 @@ class DashboardWindow(QMainWindow):
             merged_tfs.insert(0, vm.active_timeframe)
         self._timeframes = merged_tfs
         self._engine_params = engine_params or EngineParams()
+        self._prefs: UiPreferences = (preferences or UiPreferences()).normalized()
+        self._settings = settings
         self._catalog: list[AssetInfo] = default_catalog()
         self._favorites: list[tuple[str, str]] = (
             [(s.upper(), m.lower()) for s, m in favorites]
@@ -161,7 +180,7 @@ class DashboardWindow(QMainWindow):
         self.setWindowTitle("Trader — Copiloto de Estudio (Cripto & Forex)")
         self.setWindowIcon(app_icon("live", ACCENT_CYAN))
         self.resize(1340, 790)
-        self.setStyleSheet(APP_QSS)
+        self.setStyleSheet(build_app_qss(self._prefs.font_size))
 
         self._search_dialog = SymbolSearchDialog(
             catalog=self._catalog,
@@ -185,6 +204,14 @@ class DashboardWindow(QMainWindow):
         body.addWidget(self._sidebar, 0)
 
         self._strategy_widget = StrategyOverviewWidget(self._engine_params, self._vm)
+        self._settings_widget = SettingsWidget(
+            self._prefs,
+            settings=self._settings,
+            timeframes=self._timeframes,
+        )
+        self._settings_widget.preferences_changed.connect(self._on_preferences_changed)
+        self._settings_widget.save_requested.connect(self.request_save_preferences.emit)
+        self._settings_widget.test_sound_requested.connect(self.request_test_sound.emit)
 
         self._pages = QStackedWidget()
         self._pages.addWidget(self._build_live_page())
@@ -205,6 +232,7 @@ class DashboardWindow(QMainWindow):
                 "Conecta JournalService para activar el diario interactivo.",
             )
         )
+        self._pages.addWidget(self._settings_widget)
         body.addWidget(self._pages, 1)
         outer.addLayout(body, 1)
 
@@ -230,6 +258,7 @@ class DashboardWindow(QMainWindow):
         self._clock_timer.timeout.connect(self._refresh_countdown)
         self._clock_timer.start()
 
+        self.apply_preferences(self._prefs)
         self.refresh_state()
         self.refresh_chart()
 
@@ -343,12 +372,13 @@ class DashboardWindow(QMainWindow):
             ("Estrategia", "strategy"),
             ("Backtest", "backtest"),
             ("Diario", "journal"),
+            ("Configuración", "settings"),
         )
         self._nav_buttons: list[QPushButton] = []
         for idx, (name, icon_key) in enumerate(nav_items):
             btn = QPushButton(f" {name}")
             btn.setIcon(app_icon(icon_key, ACCENT_CYAN if idx == 0 else TEXT_PRIMARY))
-            btn.setIconSize(QSize(16, 16))
+            btn.setIconSize(QSize(self._prefs.icon_size, self._prefs.icon_size))
             btn.setCheckable(True)
             btn.setChecked(idx == 0)
             btn.setStyleSheet(
@@ -501,10 +531,10 @@ class DashboardWindow(QMainWindow):
         layout.addWidget(chart_panel, 1)
 
         # ZONA 2 (Derecha — DECIDIR: flujo cognitivo en 3 pasos claros)
-        insp = QFrame()
-        insp.setObjectName("Panel")
-        insp.setFixedWidth(296)
-        i_lay = QVBoxLayout(insp)
+        self._right_panel = QFrame()
+        self._right_panel.setObjectName("Panel")
+        self._right_panel.setFixedWidth(306)
+        i_lay = QVBoxLayout(self._right_panel)
         i_lay.setContentsMargins(14, 12, 14, 14)
         i_lay.setSpacing(10)
 
@@ -621,7 +651,7 @@ class DashboardWindow(QMainWindow):
 
         i_lay.addWidget(self._btn_quick_buy)
         i_lay.addWidget(self._btn_quick_sell)
-        layout.addWidget(insp, 0)
+        layout.addWidget(self._right_panel, 0)
 
         return page
 
@@ -639,6 +669,91 @@ class DashboardWindow(QMainWindow):
         lay.addWidget(t)
         lay.addWidget(s)
         return w
+
+    # --- Preferencias visuales y escalado en vivo ---
+
+    def _on_preferences_changed(self, prefs: UiPreferences) -> None:
+        self.apply_preferences(prefs)
+        self.request_preferences_changed.emit(prefs)
+
+    def apply_preferences(self, prefs: UiPreferences) -> None:
+        """Aplica tamaño de fuente, iconos, visibilidad y opciones del gráfico al instante."""
+        clean = prefs.normalized()
+        self._prefs = clean
+        px = clean.font_size
+        ico_sz = QSize(clean.icon_size, clean.icon_size)
+
+        qss = build_app_qss(px)
+        self.setStyleSheet(qss)
+        self._search_dialog.setStyleSheet(qss)
+
+        # Escalar anchos laterales para evitar texto cortado en fuentes grandes
+        self._sidebar.setFixedWidth(max(150, int(round(150 * (px / 13.0)))))
+        self._right_panel.setFixedWidth(max(300, int(round(300 * (px / 13.5)))))
+
+        for btn in self._nav_buttons:
+            btn.setIconSize(ico_sz)
+        for btn in (
+            self._btn_toggle_sidebar,
+            self._btn_open_search,
+            self._btn_paper,
+            self._btn_overlay,
+            self._btn_tools,
+            self._btn_quick_buy,
+            self._btn_quick_sell,
+        ):
+            btn.setIconSize(ico_sz)
+
+        # Escalar cabeceras y lectura principal
+        self._lbl_chart_title.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: {px + 4}px; font-weight: 800;"
+        )
+        self._lbl_guidance.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: {px}px; font-weight: 600; padding: 2px 4px;"
+        )
+        self._lbl_countdown.setStyleSheet(
+            f"color: {ACCENT_CYAN}; font-size: {px + 10}px; font-weight: 800; background: transparent;"
+        )
+        self._lbl_levels_summary.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: {max(11, px - 1)}px; background: transparent;"
+        )
+        self._btn_quick_buy.setStyleSheet(
+            f"background-color: rgba(16, 185, 129, 0.22); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; padding: 10px; font-size: {px}px; font-weight: 800;"
+        )
+        self._btn_quick_sell.setStyleSheet(
+            f"background-color: rgba(239, 68, 68, 0.22); color: {COLOR_RED}; "
+            f"border: 1px solid {COLOR_RED}; padding: 10px; font-size: {px}px; font-weight: 800;"
+        )
+
+        for pill in (self._pill_trend, self._pill_rsi, self._pill_price, self._pill_vol):
+            pill.set_font_size(px)
+
+        tf_h = max(26, px + 14)
+        for tf_btn in self._tf_buttons.values():
+            tf_btn.setFixedHeight(tf_h)
+            tf_btn.setStyleSheet(
+                f"QPushButton {{ padding: 2px 9px; font-size: {max(11, px - 1)}px; border-radius: 5px; }}"
+                f"QPushButton:checked {{ background-color: rgba(56, 189, 248, 0.24); "
+                f"color: {ACCENT_CYAN}; border: 1px solid {ACCENT_CYAN}; font-weight: 800; }}"
+            )
+
+        self._chart.apply_visual_settings(
+            font_size=px,
+            visible_bars=clean.visible_bars,
+            show_grid=clean.show_grid,
+            show_levels=clean.show_levels,
+        )
+        self._strategy_widget.apply_font_size(px)
+
+        self._act_sound.blockSignals(True)
+        self._act_sound.setChecked(clean.sound_enabled)
+        self._act_sound.setIcon(
+            app_icon("sound_on", COLOR_GREEN) if clean.sound_enabled else app_icon("sound_off", TEXT_MUTED)
+        )
+        self._act_sound.blockSignals(False)
+
+        self.refresh_state()
 
     # --- Catálogo dinámico, búsqueda emergente y favoritos ---
 
@@ -735,7 +850,7 @@ class DashboardWindow(QMainWindow):
             p_color = COLOR_GREEN if last.close >= last.open else COLOR_RED
             self._lbl_live_price.setText(format_price_label(last.close))
             self._lbl_live_price.setStyleSheet(
-                f"color: {p_color}; font-size: 16px; font-weight: 800; padding: 0 4px;"
+                f"color: {p_color}; font-size: {self._prefs.font_size + 3}px; font-weight: 800; padding: 0 4px;"
             )
         ema_f, ema_s = self._vm.active_emas()
         markers = self._vm.active_markers()
@@ -795,6 +910,7 @@ class DashboardWindow(QMainWindow):
         # Panel derecho cognitivo
         sig = self._vm.signal
         p = self._engine_params
+        action_px = self._prefs.font_size + 7
         if sig is None:
             border_c, bg_c = signal_colors(SignalStage.NEUTRAL, None)
             self._action_card.setStyleSheet(
@@ -802,7 +918,7 @@ class DashboardWindow(QMainWindow):
             )
             self._lbl_action_title.setText("ESPERA")
             self._lbl_action_title.setStyleSheet(
-                f"color: {border_c}; font-size: 21px; font-weight: 900; background: transparent;"
+                f"color: {border_c}; font-size: {action_px}px; font-weight: 900; background: transparent;"
             )
             self._lbl_action_sub.setText("0 de 4 condiciones")
             self._lbl_guidance.setText("Observando el mercado hasta que haya una oportunidad clara.")
@@ -818,7 +934,7 @@ class DashboardWindow(QMainWindow):
                 f"background-color: {bg_c}; border: 2px solid {border_c}; border-radius: 10px;"
             )
             self._lbl_action_title.setStyleSheet(
-                f"color: {border_c}; font-size: 21px; font-weight: 900; background: transparent;"
+                f"color: {border_c}; font-size: {action_px}px; font-weight: 900; background: transparent;"
             )
             if sig.stage is SignalStage.CONFIRMED and sig.side is Side.BUY:
                 self._lbl_action_title.setText("COMPRAR AHORA")

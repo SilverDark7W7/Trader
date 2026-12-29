@@ -46,6 +46,10 @@ ICON_MAP: dict[str, str] = {
     "warning": "mdi6.alert-circle-outline",
     "save": "mdi6.content-save-outline",
     "confirm": "mdi6.check-bold",
+    "settings": "mdi6.cog-outline",
+    "reset": "mdi6.restore",
+    "font": "mdi6.format-size",
+    "test_sound": "mdi6.volume-source",
 }
 
 

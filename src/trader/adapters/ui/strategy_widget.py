@@ -285,3 +285,17 @@ class StrategyOverviewWidget(QWidget):
             f"En vivo: {vol_ratio:.2f}× respecto a media (requiere ≥ {self._params.volume_multiplier:.1f}×)"
         )
         self._lbl_live_atr.setText(f"En vivo: ATR = {format_price_label(atr)}")
+
+    def apply_font_size(self, font_size: int) -> None:
+        """Escala dinámicamente las lecturas en vivo según la preferencia de fuente."""
+        px = max(11, min(22, int(font_size)))
+        live_style = (
+            f"color: {TEXT_PRIMARY}; background-color: #0f172a; border-radius: 5px; "
+            f"padding: 6px 8px; font-size: {max(11, px - 1)}px; font-weight: 700;"
+        )
+        for lbl in (self._lbl_live_ema, self._lbl_live_rsi, self._lbl_live_vol, self._lbl_live_atr):
+            lbl.setStyleSheet(live_style)
+        self._lbl_live_strip.setStyleSheet(
+            f"background-color: #0f172a; color: {ACCENT_CYAN}; border: 1px solid #263244; "
+            f"border-radius: 6px; padding: 8px 12px; font-size: {px}px; font-weight: 700;"
+        )

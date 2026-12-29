@@ -354,15 +354,16 @@ def test_dashboard_phase1_tools_menu_alerts_tab_and_quick_trade() -> None:
     )
     dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m"])
 
-    # Menú compacto Herramientas y pestañas (incluyendo Alertas y Estrategia)
+    # Menú compacto Herramientas y pestañas (incluyendo Alertas, Estrategia y Configuración)
     assert len(dash._tools_menu.actions()) >= 4
-    assert dash._pages.count() == 5
+    assert dash._pages.count() == 6
     assert [b.text().strip() for b in dash._nav_buttons] == [
         "En Vivo",
         "Alertas",
         "Estrategia",
         "Backtest",
         "Diario",
+        "Configuración",
     ]
 
     # Tooltip de conexión muestra edad de vela separada de la latencia de red
@@ -444,4 +445,55 @@ def test_qtawesome_icons_and_intraday_timeframe_buttons() -> None:
     assert vm.active_timeframe == "45m"
     assert dash._tf_buttons["45m"].isChecked()
     assert not dash._tf_buttons["5m"].isChecked()
+    dash.close()
+
+
+def test_settings_widget_font_scaling_and_preferences_persistence(tmp_path: Path) -> None:
+    from trader.config import UiPreferences, load_ui_preferences, mask_secret, save_ui_preferences
+
+    assert mask_secret("") == "No configurada (modo gratuito Yahoo)"
+    assert mask_secret("08e93ab41c1a4f37951b07ce2e44a539") == "08e9••••a539"
+
+    pref_path = tmp_path / "ui_preferences.json"
+    saved = UiPreferences(
+        font_size=18,
+        icon_size=22,
+        visible_bars=120,
+        show_grid=False,
+        show_levels=False,
+        default_timeframe="15m",
+        overlay_opacity=0.85,
+        ghost_opacity=0.50,
+        sound_enabled=False,
+    )
+    save_ui_preferences(saved, pref_path)
+    loaded = load_ui_preferences(pref_path)
+    assert loaded == saved
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "5m")
+    dash = DashboardWindow(vm, ["BTCUSDT"], ["1m", "5m", "15m"], preferences=UiPreferences(font_size=14))
+    overlay = OverlayWindow(vm)
+    dash.request_preferences_changed.connect(overlay.apply_preferences)
+
+    # Cambiar a 18px y ocultar líneas SL/TP desde el panel de Configuración
+    dash._settings_widget._font_preset_buttons[18].click()
+    dash._settings_widget._chk_levels.setChecked(False)
+
+    assert "font-size: 18px;" in dash.styleSheet()
+    assert dash._prefs.font_size == 18
+    assert overlay._font_size == 18
+
+    dash._chart.set_price_levels(45_000.0, 44_700.0, 45_600.0)
+    assert not dash._chart._sl_line.isVisible()
+
+    # Guardar emite la señal con las preferencias actuales
+    captured_saved: list[UiPreferences] = []
+    dash.request_save_preferences.connect(captured_saved.append)
+    dash._settings_widget._btn_save.click()
+    assert len(captured_saved) == 1
+    assert captured_saved[0].font_size == 18
+    assert captured_saved[0].show_levels is False
+
+    overlay.close()
     dash.close()

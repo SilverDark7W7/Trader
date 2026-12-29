@@ -1,0 +1,363 @@
+"""Apartado de Configuración: tamaño de fuentes, gráfico, overlay, sonido y diagnóstico."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from trader.adapters.feeds.resampling import INTRADAY_TIMEFRAMES
+from trader.adapters.ui.icons import app_icon, app_pixmap
+from trader.adapters.ui.theme import (
+    ACCENT_CYAN,
+    BG_DARK,
+    COLOR_AMBER,
+    COLOR_GREEN,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+)
+from trader.config import Settings, UiPreferences, mask_secret
+
+
+class SettingsWidget(QWidget):
+    """Panel de configuración en vivo (persiste en ui_preferences.json sin tocar settings.yaml)."""
+
+    preferences_changed = Signal(object)
+    save_requested = Signal(object)
+    test_sound_requested = Signal()
+
+    def __init__(
+        self,
+        initial_prefs: UiPreferences,
+        *,
+        settings: Settings | None = None,
+        timeframes: Sequence[str] = INTRADAY_TIMEFRAMES,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._settings = settings
+        self._timeframes = list(timeframes) or list(INTRADAY_TIMEFRAMES)
+        self._building = True
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet(f"QScrollArea {{ background-color: {BG_DARK}; border: none; }}")
+
+        content = QWidget()
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(6, 4, 6, 16)
+        lay.setSpacing(12)
+
+        # Cabecera principal
+        hdr_card = QFrame()
+        hdr_card.setObjectName("Panel")
+        hdr_lay = QHBoxLayout(hdr_card)
+        hdr_lay.setContentsMargins(16, 12, 16, 12)
+        hdr_lay.setSpacing(10)
+
+        ico = QLabel()
+        ico.setPixmap(app_pixmap("settings", ACCENT_CYAN, 22))
+        hdr_text_col = QVBoxLayout()
+        lbl_title = QLabel("Configuración de Interfaz y Estudio")
+        lbl_title.setObjectName("Title")
+        lbl_sub = QLabel(
+            "Los cambios de fuente, gráfico y overlay se ven al instante. "
+            "Tus preferencias se guardan en data/ui_preferences.json sin alterar config/settings.yaml."
+        )
+        lbl_sub.setObjectName("Muted")
+        lbl_sub.setWordWrap(True)
+        hdr_text_col.addWidget(lbl_title)
+        hdr_text_col.addWidget(lbl_sub)
+
+        hdr_lay.addWidget(ico)
+        hdr_lay.addLayout(hdr_text_col, 1)
+
+        self._btn_reset = QPushButton(" Restablecer")
+        self._btn_reset.setIcon(app_icon("reset", COLOR_AMBER))
+        self._btn_reset.clicked.connect(self._on_reset)
+        self._btn_save = QPushButton(" Guardar")
+        self._btn_save.setIcon(app_icon("save", COLOR_GREEN))
+        self._btn_save.setStyleSheet(
+            f"background-color: rgba(16, 185, 129, 0.20); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; font-weight: 800;"
+        )
+        self._btn_save.clicked.connect(self._on_save_clicked)
+        hdr_lay.addWidget(self._btn_reset)
+        hdr_lay.addWidget(self._btn_save)
+        lay.addWidget(hdr_card)
+
+        # Sección 1: Apariencia y Legibilidad
+        sec_ui, sec_ui_lay = self._make_section("Apariencia y Tamaño de Fuente", "font", ACCENT_CYAN)
+
+        font_row = QHBoxLayout()
+        font_row.setSpacing(10)
+        font_row.addWidget(QLabel("Tamaño de fuente global:"))
+        self._slider_font = QSlider(Qt.Orientation.Horizontal)
+        self._slider_font.setRange(11, 22)
+        self._spin_font = QSpinBox()
+        self._spin_font.setRange(11, 22)
+        self._spin_font.setSuffix(" px")
+        self._slider_font.valueChanged.connect(self._spin_font.setValue)
+        self._spin_font.valueChanged.connect(self._slider_font.setValue)
+        self._spin_font.valueChanged.connect(self._emit_live)
+        font_row.addWidget(self._slider_font, 1)
+        font_row.addWidget(self._spin_font)
+        sec_ui_lay.addLayout(font_row)
+
+        presets_row = QHBoxLayout()
+        presets_row.setSpacing(8)
+        presets_row.addWidget(QLabel("Presets rápidos:"))
+        self._font_preset_buttons: dict[int, QPushButton] = {}
+        for label, px in (("Pequeño (12px)", 12), ("Normal (14px)", 14), ("Grande (16px)", 16), ("Extra (18px)", 18)):
+            pbtn = QPushButton(label)
+            pbtn.setCheckable(True)
+            pbtn.clicked.connect(lambda _c, v=px: self._spin_font.setValue(v))
+            presets_row.addWidget(pbtn)
+            self._font_preset_buttons[px] = pbtn
+        presets_row.addStretch(1)
+        sec_ui_lay.addLayout(presets_row)
+
+        self._lbl_font_preview = QLabel(
+            "Vista previa: BTCUSDT 95,120.50 · COMPRAR AHORA · Tendencia, Fuerza, Precio, Volumen"
+        )
+        self._lbl_font_preview.setWordWrap(True)
+        self._lbl_font_preview.setStyleSheet(
+            "background-color: #0f172a; border: 1px solid #263244; border-radius: 6px; padding: 8px 10px;"
+        )
+        sec_ui_lay.addWidget(self._lbl_font_preview)
+
+        icon_row = QHBoxLayout()
+        icon_row.setSpacing(10)
+        icon_row.addWidget(QLabel("Tamaño de iconos:"))
+        self._cmb_icon_size = QComboBox()
+        self._cmb_icon_size.addItem("Normal (16 px)", 16)
+        self._cmb_icon_size.addItem("Cómodo (18 px)", 18)
+        self._cmb_icon_size.addItem("Grande (22 px)", 22)
+        self._cmb_icon_size.currentIndexChanged.connect(self._emit_live)
+        icon_row.addWidget(self._cmb_icon_size)
+        icon_row.addStretch(1)
+        self._chk_sidebar = QCheckBox("Mostrar menú lateral al iniciar")
+        self._chk_sidebar.toggled.connect(self._emit_live)
+        icon_row.addWidget(self._chk_sidebar)
+        sec_ui_lay.addLayout(icon_row)
+        lay.addWidget(sec_ui)
+
+        # Sección 2: Gráfico y Velas
+        sec_chart, sec_chart_lay = self._make_section("Gráfico y Velas", "live", COLOR_GREEN)
+
+        ch_row1 = QHBoxLayout()
+        ch_row1.setSpacing(12)
+        ch_row1.addWidget(QLabel("Velas visibles al centrar:"))
+        self._spin_bars = QSpinBox()
+        self._spin_bars.setRange(30, 200)
+        self._spin_bars.setSingleStep(10)
+        self._spin_bars.setSuffix(" velas")
+        self._spin_bars.valueChanged.connect(self._emit_live)
+        ch_row1.addWidget(self._spin_bars)
+
+        ch_row1.addSpacing(12)
+        ch_row1.addWidget(QLabel("Temporalidad al iniciar:"))
+        self._cmb_default_tf = QComboBox()
+        self._cmb_default_tf.addItems(self._timeframes)
+        self._cmb_default_tf.currentTextChanged.connect(self._emit_live)
+        ch_row1.addWidget(self._cmb_default_tf)
+        ch_row1.addStretch(1)
+        sec_chart_lay.addLayout(ch_row1)
+
+        ch_row2 = QHBoxLayout()
+        ch_row2.setSpacing(18)
+        self._chk_grid = QCheckBox("Mostrar cuadrícula de fondo")
+        self._chk_grid.toggled.connect(self._emit_live)
+        self._chk_levels = QCheckBox("Mostrar líneas automáticas de Entrada / SL / TP")
+        self._chk_levels.toggled.connect(self._emit_live)
+        ch_row2.addWidget(self._chk_grid)
+        ch_row2.addWidget(self._chk_levels)
+        ch_row2.addStretch(1)
+        sec_chart_lay.addLayout(ch_row2)
+        lay.addWidget(sec_chart)
+
+        # Sección 3: Overlay Flotante y Alertas Sonoras
+        sec_ov, sec_ov_lay = self._make_section("Overlay Flotante y Alertas", "overlay", COLOR_AMBER)
+
+        ov_row1 = QHBoxLayout()
+        ov_row1.setSpacing(10)
+        ov_row1.addWidget(QLabel("Opacidad Overlay normal:"))
+        self._slider_ov_opacity = QSlider(Qt.Orientation.Horizontal)
+        self._slider_ov_opacity.setRange(70, 100)
+        self._lbl_ov_pct = QLabel("96%")
+        self._slider_ov_opacity.valueChanged.connect(self._on_opacity_changed)
+        ov_row1.addWidget(self._slider_ov_opacity, 1)
+        ov_row1.addWidget(self._lbl_ov_pct)
+        sec_ov_lay.addLayout(ov_row1)
+
+        ov_row2 = QHBoxLayout()
+        ov_row2.setSpacing(10)
+        ov_row2.addWidget(QLabel("Opacidad Modo Fantasma:"))
+        self._slider_ghost_opacity = QSlider(Qt.Orientation.Horizontal)
+        self._slider_ghost_opacity.setRange(35, 85)
+        self._lbl_ghost_pct = QLabel("68%")
+        self._slider_ghost_opacity.valueChanged.connect(self._on_opacity_changed)
+        ov_row2.addWidget(self._slider_ghost_opacity, 1)
+        ov_row2.addWidget(self._lbl_ghost_pct)
+        sec_ov_lay.addLayout(ov_row2)
+
+        ov_row3 = QHBoxLayout()
+        ov_row3.setSpacing(16)
+        self._chk_show_overlay = QCheckBox("Mostrar Overlay al iniciar")
+        self._chk_show_overlay.toggled.connect(self._emit_live)
+        self._chk_sound = QCheckBox("Alertas sonoras activadas")
+        self._chk_sound.toggled.connect(self._emit_live)
+        self._btn_test_sound = QPushButton(" Probar sonido")
+        self._btn_test_sound.setIcon(app_icon("test_sound", ACCENT_CYAN))
+        self._btn_test_sound.clicked.connect(self.test_sound_requested.emit)
+        ov_row3.addWidget(self._chk_show_overlay)
+        ov_row3.addWidget(self._chk_sound)
+        ov_row3.addStretch(1)
+        ov_row3.addWidget(self._btn_test_sound)
+        sec_ov_lay.addLayout(ov_row3)
+        lay.addWidget(sec_ov)
+
+        # Sección 4: Estado de Conexión y Rutas (solo lectura)
+        sec_diag, sec_diag_lay = self._make_section("Conexión y Rutas Locales (Solo Lectura)", "shield", TEXT_MUTED)
+        self._lbl_diag = QLabel(self._build_diag_text())
+        self._lbl_diag.setWordWrap(True)
+        self._lbl_diag.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._lbl_diag.setStyleSheet(
+            f"color: {TEXT_MUTED}; background-color: #0f172a; border-radius: 6px; padding: 10px;"
+        )
+        sec_diag_lay.addWidget(self._lbl_diag)
+        lay.addWidget(sec_diag)
+
+        self._lbl_feedback = QLabel("")
+        self._lbl_feedback.setStyleSheet(f"color: {COLOR_GREEN}; font-weight: 700;")
+        lay.addWidget(self._lbl_feedback)
+        lay.addStretch(1)
+
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+
+        self.load_preferences(initial_prefs)
+        self._building = False
+
+    def _make_section(self, title: str, icon_name: str, accent: str) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("Panel")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 12, 16, 14)
+        lay.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        ico = QLabel()
+        ico.setStyleSheet("background: transparent;")
+        ico.setPixmap(app_pixmap(icon_name, accent, 18))
+        lbl = QLabel(title)
+        lbl.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 800; background: transparent;")
+        hdr.addWidget(ico)
+        hdr.addWidget(lbl, 1)
+        lay.addLayout(hdr)
+        return card, lay
+
+    def _build_diag_text(self) -> str:
+        if self._settings is None:
+            return "Diagnóstico disponible al ejecutar la aplicación completa."
+        fcfg = self._settings.feeds.forex
+        st = self._settings.storage
+        return (
+            f"Proveedor Forex: {fcfg.provider.upper()}  ·  API Key Twelve Data: {mask_secret(fcfg.api_key)}\n"
+            f"Base de datos SQLite: {st.db_path}\n"
+            f"Carpeta de capturas: {st.screenshots_dir}\n"
+            f"Preferencias UI: {st.ui_preferences_path}"
+        )
+
+    def load_preferences(self, prefs: UiPreferences) -> None:
+        clean = prefs.normalized()
+        prev_building = self._building
+        self._building = True
+        try:
+            self._spin_font.setValue(clean.font_size)
+            self._slider_font.setValue(clean.font_size)
+            idx_icon = self._cmb_icon_size.findData(clean.icon_size)
+            self._cmb_icon_size.setCurrentIndex(idx_icon if idx_icon >= 0 else 1)
+            self._chk_sidebar.setChecked(clean.sidebar_visible)
+
+            self._spin_bars.setValue(clean.visible_bars)
+            idx_tf = self._cmb_default_tf.findText(clean.default_timeframe)
+            if idx_tf >= 0:
+                self._cmb_default_tf.setCurrentIndex(idx_tf)
+            self._chk_grid.setChecked(clean.show_grid)
+            self._chk_levels.setChecked(clean.show_levels)
+
+            self._slider_ov_opacity.setValue(int(round(clean.overlay_opacity * 100)))
+            self._slider_ghost_opacity.setValue(int(round(clean.ghost_opacity * 100)))
+            self._lbl_ov_pct.setText(f"{self._slider_ov_opacity.value()}%")
+            self._lbl_ghost_pct.setText(f"{self._slider_ghost_opacity.value()}%")
+            self._chk_show_overlay.setChecked(clean.show_overlay_on_start)
+            self._chk_sound.setChecked(clean.sound_enabled)
+            self._update_preset_checks(clean.font_size)
+        finally:
+            self._building = prev_building
+
+    def current_preferences(self) -> UiPreferences:
+        icon_sz = self._cmb_icon_size.currentData()
+        return UiPreferences(
+            font_size=self._spin_font.value(),
+            icon_size=int(icon_sz) if icon_sz is not None else 18,
+            sidebar_visible=self._chk_sidebar.isChecked(),
+            visible_bars=self._spin_bars.value(),
+            show_grid=self._chk_grid.isChecked(),
+            show_levels=self._chk_levels.isChecked(),
+            default_timeframe=self._cmb_default_tf.currentText() or "5m",
+            show_overlay_on_start=self._chk_show_overlay.isChecked(),
+            overlay_opacity=self._slider_ov_opacity.value() / 100.0,
+            ghost_opacity=self._slider_ghost_opacity.value() / 100.0,
+            sound_enabled=self._chk_sound.isChecked(),
+        ).normalized()
+
+    def _update_preset_checks(self, px: int) -> None:
+        for val, btn in self._font_preset_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(val == px)
+            btn.blockSignals(False)
+
+    def _on_opacity_changed(self) -> None:
+        self._lbl_ov_pct.setText(f"{self._slider_ov_opacity.value()}%")
+        self._lbl_ghost_pct.setText(f"{self._slider_ghost_opacity.value()}%")
+        self._emit_live()
+
+    def _emit_live(self, *_args: object) -> None:
+        if self._building:
+            return
+        prefs = self.current_preferences()
+        self._update_preset_checks(prefs.font_size)
+        self._lbl_feedback.setText("Vista previa aplicada (pulsa Guardar para recordarla al reiniciar).")
+        self.preferences_changed.emit(prefs)
+
+    def _on_save_clicked(self) -> None:
+        prefs = self.current_preferences()
+        self.save_requested.emit(prefs)
+        self._lbl_feedback.setText("Preferencias guardadas correctamente.")
+
+    def _on_reset(self) -> None:
+        defaults = UiPreferences()
+        self.load_preferences(defaults)
+        self.preferences_changed.emit(defaults)
+        self.save_requested.emit(defaults)
+        self._lbl_feedback.setText("Valores por defecto restablecidos y guardados.")

@@ -25,7 +25,7 @@ from trader.adapters.ui.sound import SoundPlayer
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
 from trader.application.journal_service import JournalService
 from trader.application.paper_trader import PaperAccountConfig, PaperTrader
-from trader.config import Settings
+from trader.config import Settings, UiPreferences, load_ui_preferences, save_ui_preferences
 from trader.domain.engine.rules import EngineParams
 from trader.domain.events import (
     AntiTiltAlert,
@@ -70,9 +70,14 @@ def run_desktop_ui(
         if market is MarketType.CRYPTO
         else settings.feeds.forex.default_symbol
     )
+    ui_prefs = load_ui_preferences(settings.storage.ui_preferences_path)
     active_symbol = (symbol or default_sym).upper()
     active_tfs = timeframes or settings.markets.timeframes
-    active_tf = active_tfs[0]
+    active_tf = (
+        active_tfs[0]
+        if timeframes is not None
+        else (ui_prefs.default_timeframe if ui_prefs.default_timeframe in active_tfs else active_tfs[0])
+    )
 
     bus = InMemoryEventBus()
     signal_logger = JsonlSignalLogger(settings.storage.signals_log_path)
@@ -91,7 +96,7 @@ def run_desktop_ui(
     bridge.event_received.connect(vm.on_event, Qt.ConnectionType.QueuedConnection)
     history_bridge.history_loaded.connect(vm.load_history, Qt.ConnectionType.QueuedConnection)
 
-    sound = SoundPlayer(settings.storage.data_dir / "sounds", enabled=True)
+    sound = SoundPlayer(settings.storage.data_dir / "sounds", enabled=ui_prefs.sound_enabled)
     capturer = MssScreenCapturer()
 
     def on_alert_sound(event: object) -> None:
@@ -127,6 +132,7 @@ def run_desktop_ui(
     bus.subscribe(object, paper_trader.handle)
 
     overlay = OverlayWindow(vm)
+    overlay.apply_preferences(ui_prefs)
     selector_holder: list[RegionSelectorOverlay] = []
 
     def open_region_selector() -> None:
@@ -176,7 +182,10 @@ def run_desktop_ui(
         journal_widget=journal_widget,
         favorites=saved_favs,
         engine_params=engine_params,
+        preferences=ui_prefs,
+        settings=settings,
     )
+    dashboard.toggle_sidebar(ui_prefs.sidebar_visible)
     dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
     history_bridge.catalog_loaded.connect(dashboard.set_catalog, Qt.ConnectionType.QueuedConnection)
 
@@ -278,6 +287,22 @@ def run_desktop_ui(
             f"Paper Trading {'ACTIVADO' if enabled else 'DESACTIVADO'} (Balance: ${paper_trader.balance:,.2f})"
         )
 
+    def apply_live_preferences(new_prefs: UiPreferences) -> None:
+        overlay.apply_preferences(new_prefs)
+        sound.enabled = new_prefs.sound_enabled
+
+    def persist_preferences(new_prefs: UiPreferences) -> None:
+        apply_live_preferences(new_prefs)
+        saved_path = save_ui_preferences(new_prefs, settings.storage.ui_preferences_path)
+        vm.status_message.emit(f"Preferencias guardadas en {saved_path.name}.")
+
+    def test_sound() -> None:
+        prev = sound.enabled
+        sound.enabled = True
+        sound.play("buy")
+        sound.enabled = prev
+        vm.status_message.emit("Sonido de prueba reproducido.")
+
     dashboard.request_toggle_overlay.connect(toggle_overlay)
     dashboard.request_toggle_ghost.connect(vm.set_ghost_mode)
     dashboard.request_select_region.connect(open_region_selector)
@@ -287,6 +312,9 @@ def run_desktop_ui(
     dashboard.request_switch_market.connect(switch_market)
     dashboard.request_toggle_paper.connect(toggle_paper)
     dashboard.request_quick_trade.connect(handle_hotkey_action)
+    dashboard.request_preferences_changed.connect(apply_live_preferences)
+    dashboard.request_save_preferences.connect(persist_preferences)
+    dashboard.request_test_sound.connect(test_sound)
 
     hotkeys: GlobalHotkeys | None = None
     if enable_hotkeys:
@@ -310,7 +338,12 @@ def run_desktop_ui(
 
     if not overlay_only:
         dashboard.show()
-    overlay.show()
+    if overlay_only or ui_prefs.show_overlay_on_start:
+        overlay.show()
+    else:
+        dashboard._btn_overlay.blockSignals(True)
+        dashboard._btn_overlay.setChecked(False)
+        dashboard._btn_overlay.blockSignals(False)
 
     if auto_close_s is not None and auto_close_s > 0:
         QTimer.singleShot(int(auto_close_s * 1000), app.quit)
