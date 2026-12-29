@@ -3,12 +3,12 @@
   "mode": "checklist",
   "title": "Checklist Interactivo de Pruebas — Fase 2 + Modal SL/TP y Cierre Automático",
   "subtitle": "Verifica el selector estilo broker (1m a 12h sin días), Modal SL/TP exclusivo (0% costo FPS) con asesor contextual, candado disciplinario, cierre automático, concurrencia y los 5 playbooks.",
-  "updated_at": "2026-12-29 16:38",
+  "updated_at": "2026-12-29 17:00",
   "launch_cmd": "uv run trader ui",
   "badges": [
     { "text": "Fase 2 + Asesor SL/TP (0% FPS)", "tone": "cyan" },
-    { "text": "113 Tests · AST Blindado", "tone": "green" },
-    { "text": "Velas 1m–12h · Candado · Auto-Cierre", "tone": "amber" }
+    { "text": "114 Tests · AST Blindado", "tone": "green" },
+    { "text": "Select Coloreado · Candado · Auto-Cierre", "tone": "amber" }
   ],
   "map_zones": [
     { "label": "SL/TP, Candado & Auto-Cierre", "desc": "Modal, Breakeven y 0% costo FPS", "target": "sec-sl-tp", "tone": "green" },
@@ -50,15 +50,21 @@
         },
         {
           "id": "sltp-lock",
-          "title": "Candado disciplinario contra ampliación de SL (Configuración)",
-          "desc": "En 'Configuración' activa 'Bloquear ampliación de SL en operaciones abiertas', guarda y vuelve al modal 'Editar SL/TP' de una operación abierta intentando alejar el SL en contra.",
+          "title": "Candado disciplinario contra ampliación de SL (Configuración y Modal SL/TP)",
+          "desc": "En 'Configuración' → sección 'Gestión de Riesgo, SL/TP y Disciplina' (o dentro del modal 'Ajustar/Editar SL/TP') activa 'Bloquear ampliación de SL en operaciones abiertas', guarda e intenta alejar el SL en contra.",
           "expected": "Muestra alerta roja de candado disciplinario, deshabilita 'Guardar' al ampliar SL, pero sigue permitiendo protegerlo o moverlo a Breakeven."
         },
         {
           "id": "sltp-auto-close",
-          "title": "Cierre automático al tocar SL/TP vs. modo alerta broker real",
-          "desc": "Con 'Auto-cerrar al tocar SL o TP' activado, pon un TP o SL muy cerca del precio actual y observa al cruzarlo. Luego desactívalo y repite.",
+          "title": "Cierre automático al tocar SL/TP vs. modo alerta broker real (Configuración y Modal)",
+          "desc": "En 'Configuración' → sección 'Gestión de Riesgo, SL/TP y Disciplina' (o dentro del modal SL/TP) prueba 'Auto-cerrar operaciones manuales al tocar SL o TP en tiempo real' activado y desactivado.",
           "expected": "Activado: cierra automáticamente al precio exacto del nivel, guarda en Diario, reproduce sonido y muestra banner con +R/-R. Desactivado: NO cierra, emite una sola alerta visual/sonora sin repetir spam."
+        },
+        {
+          "id": "grp-select-colors",
+          "title": "Selector de estrategias arriba del gráfico con colores por recomendación y overlays al instante",
+          "desc": "Abre el desplegable de estrategias arriba del gráfico en Cripto y en Forex (EURUSD) y cambia entre estrategias (ej. Impulso Rápido → Cazador de Rangos → Tendencia Institucional).",
+          "expected": "Cada opción muestra punto y color según el activo/régimen actual (verde = recomendada, ámbar = cautela, rojo = no recomendada/bloqueada como VWAP en Forex) y los overlays cambian al instante sin esperar 4 segundos."
         },
         {
           "id": "sltp-monitor-window",

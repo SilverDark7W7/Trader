@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -53,7 +53,13 @@ from trader.config import Settings, StrategiesCatalog, UiPreferences, load_strat
 from trader.domain.engine.rules import EngineParams
 from trader.domain.events import TradeSlTpHit
 from trader.domain.models import LatencyStatus, MarketType, Side, SignalStage
+from trader.domain.regime.classifier import MarketRegime
 from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
+from trader.domain.strategies.recommender import (
+    GroupMetadata,
+    RecommendationStatus,
+    StrategyRecommender,
+)
 
 
 def build_guidance_phrase(
@@ -182,6 +188,23 @@ class DashboardWindow(QMainWindow):
             if (settings is not None and settings.strategies.groups)
             else load_strategies_catalog()
         )
+        self._group_recommender = StrategyRecommender(
+            tuple(
+                GroupMetadata(
+                    id=g.id,
+                    name=g.name,
+                    tier=g.tier,
+                    target_regimes=g.target_regimes,
+                    ideal_markets=g.ideal_markets,
+                    min_timeframe=g.min_timeframe,
+                    ideal_timeframes=g.ideal_timeframes,
+                    requires_real_volume=g.requires_real_volume,
+                    volume_fallback_for_forex=g.volume_fallback_for_forex,
+                )
+                for g in self._strategies_catalog.groups
+            )
+        )
+        self._last_combo_rec_key: tuple[str, str, str] | None = None
         self._dismissed_suggestion_key: tuple[str, str] | None = None
         self._suggested_group_id: str = ""
         self._position_banner_hidden: bool = False
@@ -1046,7 +1069,63 @@ class DashboardWindow(QMainWindow):
         self.set_active_group(group_id)
         self._regime_banner.hide()
         self._chart.reset_series_focus()
+        # Redibujar overlays de inmediato sin esperar al próximo tick del mercado
+        self.refresh_chart()
         self.request_change_group.emit(group_id)
+
+    def _refresh_group_combo_recommendations(self) -> None:
+        """Colorea cada estrategia del desplegable (verde=recomendada, ámbar=cautela, rojo=no recomendada)."""
+        ctx = self._vm.strategy_context
+        regime_str = ctx.regime.lower() if ctx is not None else MarketRegime.TRENDING.value
+        rec_key = (self._active_market.value, self._vm.active_timeframe, regime_str)
+        if rec_key == self._last_combo_rec_key:
+            return
+        self._last_combo_rec_key = rec_key
+
+        try:
+            regime_enum = MarketRegime(regime_str)
+        except ValueError:
+            regime_enum = MarketRegime.TRENDING
+
+        has_real_vol = self._active_market is MarketType.CRYPTO
+        ranked = self._group_recommender.recommend_all(
+            market=self._active_market,
+            has_real_volume=has_real_vol,
+            timeframe=self._vm.active_timeframe,
+            regime=regime_enum,
+            include_experimental=True,
+        )
+        by_id = {r.group_id: r for r in ranked}
+        status_colors = {
+            RecommendationStatus.RECOMENDADO: COLOR_GREEN,
+            RecommendationStatus.CAUTELA: COLOR_AMBER,
+            RecommendationStatus.NO_RECOMENDADO: COLOR_RED,
+            RecommendationStatus.ESPERAR_VOLATILIDAD: COLOR_RED,
+        }
+
+        self._cmb_group.blockSignals(True)
+        try:
+            for idx in range(self._cmb_group.count()):
+                gid = self._cmb_group.itemData(idx)
+                if not isinstance(gid, str):
+                    continue
+                rec = by_id.get(gid)
+                if rec is None:
+                    continue
+                color = status_colors.get(rec.status, TEXT_PRIMARY)
+                self._cmb_group.setItemIcon(idx, app_icon("dot", color))
+                self._cmb_group.setItemData(
+                    idx,
+                    QBrush(QColor(color)),
+                    Qt.ItemDataRole.ForegroundRole,
+                )
+                self._cmb_group.setItemData(
+                    idx,
+                    f"{rec.status.value.upper()}: {rec.reason}",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+        finally:
+            self._cmb_group.blockSignals(False)
 
     def set_active_group(self, group_id: str) -> None:
         self._vm.active_group_id = group_id
@@ -1059,7 +1138,9 @@ class DashboardWindow(QMainWindow):
 
     def set_active_market_context(self, market: MarketType) -> None:
         self._active_market = market
+        self._last_combo_rec_key = None
         self._strategy_widget.set_market_context(market)
+        self._refresh_group_combo_recommendations()
 
     def _on_toggle_suggest_switch(self, enabled: bool) -> None:
         self._prefs = replace(self._prefs, suggest_regime_switch=enabled).normalized()
@@ -1283,6 +1364,7 @@ class DashboardWindow(QMainWindow):
     def refresh_state(self) -> None:
         self._lbl_chart_title.setText(f"{self._vm.active_symbol}")
         self._sync_timeframe_controls(self._vm.active_timeframe)
+        self._refresh_group_combo_recommendations()
         self._update_fav_button()
         self._refresh_countdown()
         self._strategy_widget.refresh_live()

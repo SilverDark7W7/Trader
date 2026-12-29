@@ -171,7 +171,42 @@ class SettingsWidget(QWidget):
         sec_ui_lay.addLayout(icon_row)
         lay.addWidget(sec_ui)
 
-        # Sección 2: Gráfico y Velas
+        # Sección 2: Gestión de Riesgo, SL/TP y Disciplina (prominente y siempre visible arriba)
+        sec_risk, sec_risk_lay = self._make_section(
+            "Gestión de Riesgo, SL/TP y Disciplina", "shield", COLOR_GREEN
+        )
+        self._chk_auto_close = QCheckBox(
+            "Auto-cerrar operaciones manuales al tocar SL o TP en tiempo real"
+        )
+        self._chk_auto_close.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_auto_close.toggled.connect(self._emit_live)
+        lbl_auto_help = QLabel(
+            "Activado (práctica en vivo): cierra la operación automáticamente al precio exacto de SL o TP. "
+            "Desactivado (broker real): no cierra, solo emite una alerta visual y sonora para que confirmes."
+        )
+        lbl_auto_help.setObjectName("Muted")
+        lbl_auto_help.setWordWrap(True)
+
+        self._chk_lock_sl_widening = QCheckBox(
+            "Bloquear ampliación de SL en operaciones abiertas (Candado disciplinario)"
+        )
+        self._chk_lock_sl_widening.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_lock_sl_widening.toggled.connect(self._emit_live)
+        lbl_lock_help = QLabel(
+            "Activado: impide alejar tu Stop Loss en contra del plan; solo te permite protegerlo o moverlo a Breakeven. "
+            "Desactivado: permite ampliar el SL pero etiqueta automáticamente 'Moví el SL' en el Diario."
+        )
+        lbl_lock_help.setObjectName("Muted")
+        lbl_lock_help.setWordWrap(True)
+
+        sec_risk_lay.addWidget(self._chk_auto_close)
+        sec_risk_lay.addWidget(lbl_auto_help)
+        sec_risk_lay.addSpacing(4)
+        sec_risk_lay.addWidget(self._chk_lock_sl_widening)
+        sec_risk_lay.addWidget(lbl_lock_help)
+        lay.addWidget(sec_risk)
+
+        # Sección 3: Gráfico y Velas
         sec_chart, sec_chart_lay = self._make_section("Gráfico y Velas", "live", COLOR_GREEN)
 
         ch_row1 = QHBoxLayout()
@@ -244,18 +279,6 @@ class SettingsWidget(QWidget):
         ov_row3.addStretch(1)
         ov_row3.addWidget(self._btn_test_sound)
         sec_ov_lay.addLayout(ov_row3)
-
-        self._chk_auto_close = QCheckBox(
-            "Auto-cerrar operaciones manuales al tocar SL o TP en tiempo real (desmarcar para solo alerta tipo broker real)"
-        )
-        self._chk_auto_close.toggled.connect(self._emit_live)
-        sec_ov_lay.addWidget(self._chk_auto_close)
-
-        self._chk_lock_sl_widening = QCheckBox(
-            "Bloquear ampliación de SL en operaciones abiertas (candado disciplinario: solo permite proteger o mover a Breakeven)"
-        )
-        self._chk_lock_sl_widening.toggled.connect(self._emit_live)
-        sec_ov_lay.addWidget(self._chk_lock_sl_widening)
         lay.addWidget(sec_ov)
 
         # Sección 4: Estado de Conexión y Rutas (solo lectura)

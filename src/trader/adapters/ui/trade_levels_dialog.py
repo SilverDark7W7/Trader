@@ -372,7 +372,7 @@ class TradeLevelsDialog(QDialog):
         s_lay.addWidget(self._lbl_error)
         root.addWidget(summary_card)
 
-        # Opción de cierre automático en tiempo real
+        # Opciones de cierre automático y candado disciplinario (sincronizadas con Configuración)
         self._chk_auto_close = QCheckBox("Auto-cerrar al tocar SL o TP en tiempo real (modo práctica en vivo)")
         self._chk_auto_close.setChecked(self._prefs.auto_close_manual_sl_tp)
         self._chk_auto_close.setToolTip(
@@ -380,6 +380,14 @@ class TradeLevelsDialog(QDialog):
             "Desactivado (modo broker real): emite una sola alerta visual y sonora para que confirmes el cierre."
         )
         root.addWidget(self._chk_auto_close)
+
+        self._chk_lock_sl = QCheckBox("Bloquear ampliación de SL en operaciones abiertas (Candado disciplinario)")
+        self._chk_lock_sl.setChecked(self._lock_sl_widening)
+        self._chk_lock_sl.setToolTip(
+            "Impide alejar tu Stop Loss en contra del plan; solo permite protegerlo o moverlo a Breakeven."
+        )
+        self._chk_lock_sl.toggled.connect(self._on_lock_sl_toggled)
+        root.addWidget(self._chk_lock_sl)
 
         # Botonera inferior
         btns = QHBoxLayout()
@@ -508,6 +516,10 @@ class TradeLevelsDialog(QDialog):
             self._spin_rr_reward.value(),
         )
         self._set_prices_and_sync(sl, tp, sync_rr_from_prices=False)
+
+    def _on_lock_sl_toggled(self, checked: bool) -> None:
+        self._lock_sl_widening = bool(checked)
+        self._refresh_summary()
 
     def _apply_breakeven(self) -> None:
         tp = self._spin_tp_price.value()
@@ -647,6 +659,9 @@ class TradeLevelsDialog(QDialog):
         else:
             self._lbl_error.hide()
             self._btn_save.setEnabled(True)
+
+    def lock_sl_widening_checked(self) -> bool:
+        return bool(self._chk_lock_sl.isChecked())
 
     def result_levels(self) -> tuple[float, float, float, float, float, bool]:
         """Devuelve (stop_loss, take_profit, rr_risk, rr_reward, sl_atr_mult, auto_close)."""

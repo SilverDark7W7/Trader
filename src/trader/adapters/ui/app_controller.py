@@ -430,12 +430,14 @@ def run_desktop_ui(
         rr_reward: float,
         sl_atr_mult: float,
         auto_close: bool,
+        lock_sl_widening: bool | None = None,
     ) -> None:
         updated_prefs = prefs_holder[0].with_sl_tp_prefs(
             rr_risk=rr_risk,
             rr_reward=rr_reward,
             sl_atr_mult=sl_atr_mult,
             auto_close_manual_sl_tp=auto_close,
+            lock_sl_widening=lock_sl_widening,
         )
         prefs_holder[0] = updated_prefs
         position_watcher.auto_close_enabled = updated_prefs.auto_close_manual_sl_tp
@@ -497,13 +499,14 @@ def run_desktop_ui(
             try:
                 if dlg.exec():
                     new_sl, new_tp, r_in, r_out, atr_m, auto_c = dlg.result_levels()
-                    _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c)
+                    lock_val = dlg.lock_sl_widening_checked()
+                    _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c, lock_val)
                     try:
                         updated, audit_note = journal_service.update_trade_levels(
                             target_trade.trade_id,
                             stop_loss=new_sl,
                             take_profit=new_tp,
-                            lock_sl_widening=cur_prefs.lock_sl_widening,
+                            lock_sl_widening=lock_val,
                         )
                         extra = f" · {audit_note}" if audit_note else ""
                         vm.status_message.emit(
@@ -555,7 +558,7 @@ def run_desktop_ui(
         try:
             if dlg.exec():
                 new_sl, new_tp, r_in, r_out, atr_m, auto_c = dlg.result_levels()
-                _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c)
+                _sync_sl_tp_prefs(r_in, r_out, atr_m, auto_c, dlg.lock_sl_widening_checked())
                 vm.set_planned_levels(vm.active_symbol, side, new_sl, new_tp)
                 vm.status_message.emit(
                     f"Niveles pre-operación listos para {vm.active_symbol} ({r_in:g}:{r_out:g})."

@@ -152,6 +152,7 @@ class LiveChartWidget(QWidget):
         self._min_intrabar_interval_s: float = 1.0 / 12.0  # máx. ~12 FPS intravela
         self._last_closed_count: int = 0
         self._last_overlay_group: str = ""
+        self._last_fib_zone: tuple[float, float] | None = None
         self._candles: list[Candle] = []
         self._levels: tuple[float | None, float | None, float | None] = (None, None, None)
         self._levels_is_position: bool = False
@@ -363,6 +364,7 @@ class LiveChartWidget(QWidget):
         """Fuerza re-enfoque automático y redibujado de overlays en la próxima llegada."""
         self._last_series_key = None
         self._last_overlay_group = ""
+        self._last_fib_zone = None
         self._last_intrabar_paint_ts = 0.0
 
     def update_dynamic_overlays(
@@ -419,6 +421,7 @@ class LiveChartWidget(QWidget):
             or series_key != self._last_series_key
             or closed_count != self._last_closed_count
             or (group_id and group_id != self._last_overlay_group)
+            or fib_zone != self._last_fib_zone
         )
 
         # Throttling intravela: máx ~12 FPS cuando solo cambia el último precio
@@ -435,6 +438,7 @@ class LiveChartWidget(QWidget):
         if structure_changed:
             self._last_closed_count = closed_count
             self._last_overlay_group = group_id
+            self._last_fib_zone = fib_zone
             if overlay_series is not None:
                 self.update_dynamic_overlays(overlay_series, fib_zone=fib_zone)
             else:

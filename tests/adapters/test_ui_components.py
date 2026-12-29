@@ -965,4 +965,36 @@ def test_trade_levels_dialog_contextual_recommendation_and_non_blocking_warnings
     dlg_lock._btn_apply_rec.click()
     assert not dlg_lock._btn_save.isEnabled()
     assert "Candado disciplinario" in dlg_lock._lbl_error.text()
+    # Si el usuario desmarca el candado en el propio modal, se habilita Guardar al instante
+    dlg_lock._chk_lock_sl.setChecked(False)
+    assert dlg_lock._btn_save.isEnabled()
     dlg_lock.close()
+
+
+def test_strategy_dropdown_colors_recommendations_and_instant_overlay_refresh() -> None:
+    from PySide6.QtGui import QBrush
+
+    from trader.adapters.ui.theme import COLOR_GREEN, COLOR_RED
+
+    _ensure_app()
+    vm = MarketViewModel("EURUSD", "5m")
+    candles = [_candle(i, 1.0650 + i * 0.0001) for i in range(60)]
+    vm.load_history("EURUSD", "5m", candles)
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m", "15m", "1h", "4h"])
+
+    # En Forex (EURUSD), VWAP debe aparecer en ROJO en el select y con icono de color
+    dash.set_active_market_context(MarketType.FOREX)
+    idx_vwap = dash._cmb_group.findData("flujo_intradia_vwap")
+    idx_imp = dash._cmb_group.findData("impulso_rapido")
+    assert idx_vwap >= 0 and idx_imp >= 0
+    fg_vwap = dash._cmb_group.itemData(idx_vwap, Qt.ItemDataRole.ForegroundRole)
+    fg_imp = dash._cmb_group.itemData(idx_imp, Qt.ItemDataRole.ForegroundRole)
+    assert isinstance(fg_vwap, QBrush) and fg_vwap.color().name().lower() == COLOR_RED.lower()
+    assert isinstance(fg_imp, QBrush) and fg_imp.color().name().lower() == COLOR_GREEN.lower()
+    assert not dash._cmb_group.itemIcon(idx_vwap).isNull()
+
+    # Cambiar de grupo redibuja overlays INMEDIATAMENTE sin esperar nuevo tick
+    dash._cmb_group.setCurrentIndex(dash._cmb_group.findData("cazador_rangos"))
+    assert dash._chart._overlay_curves["bb_upper"].isVisible()
+    assert not dash._chart._overlay_curves["ema_20"].isVisible()
+    dash.close()

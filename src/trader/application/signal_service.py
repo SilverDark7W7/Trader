@@ -88,7 +88,13 @@ class SignalService:
 
     def update_mtf_candles(self, symbol: str, higher_tf: str, candles: Sequence[Candle]) -> MtfContext:
         ctx = compute_causal_mtf_context(higher_tf, candles)
-        self._mtf_by_symbol[symbol.upper()] = ctx
+        sym_u = symbol.upper()
+        self._mtf_by_symbol[sym_u] = ctx
+        for (c_sym, _tf), composer in self._composers.items():
+            if c_sym == sym_u and composer.last_market_snapshot is not None:
+                c = composer.last_market_snapshot.candle
+                for evt in composer.on_candle(c, mtf=ctx):
+                    self._publish(evt)
         return ctx
 
     def _get_or_create_engine(self, symbol: str, timeframe: str) -> SignalEngine:

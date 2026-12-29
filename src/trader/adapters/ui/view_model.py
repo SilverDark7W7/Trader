@@ -400,9 +400,10 @@ class MarketViewModel(QObject):
 
         if isinstance(event, StrategyContextUpdated):
             if event.symbol.upper() == self.active_symbol and event.timeframe == self.active_timeframe:
+                group_changed = event.group_id != self.active_group_id
                 self.strategy_context = event
                 self.active_group_id = event.group_id
-                if event.is_candle_closed:
+                if event.is_candle_closed or group_changed:
                     self.candles_changed.emit()
                 self.state_changed.emit()
             return

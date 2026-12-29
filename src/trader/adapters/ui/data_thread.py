@@ -143,17 +143,25 @@ class DataWorkerThread:
             on_status=forward_status,
         )
 
-        # Descarga no bloqueante del contexto MTF superior (velas cerradas, 0 look-ahead)
+        # Descarga en paralelo del contexto MTF superior para NO retrasar la carga inicial del gráfico
         primary_tf = self._timeframes[0] if self._timeframes else "5m"
         higher_tf = higher_timeframe_for(primary_tf)
-        if higher_tf != primary_tf:
+        mtf_task: asyncio.Task[None] | None = None
+
+        async def _load_mtf_bg() -> None:
+            if higher_tf == primary_tf:
+                return
             try:
                 mtf_candles = await feed.fetch_historical(self._symbol, higher_tf, 220)
                 signal_service.update_mtf_candles(self._symbol, higher_tf, mtf_candles)
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logging.getLogger("trader").debug(
                     "MTF %s no disponible para %s: %s", higher_tf, self._symbol, exc
                 )
+
+        mtf_task = asyncio.create_task(_load_mtf_bg())
 
         monitor = LiveMonitor(
             feed=feed,
@@ -173,4 +181,9 @@ class DataWorkerThread:
                 duration_s=None,
             )
         except asyncio.CancelledError:
+            if mtf_task is not None and not mtf_task.done():
+                mtf_task.cancel()
             await feed.close()
+        finally:
+            if mtf_task is not None and not mtf_task.done():
+                mtf_task.cancel()
