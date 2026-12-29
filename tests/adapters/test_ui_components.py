@@ -1045,9 +1045,15 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         assert g_widget._guide_card.isHidden()
         g_widget._btn_toggle_guide.click()
         assert not g_widget._guide_card.isHidden()
-        # Cargar sesión en Gimnasio y avanzar +1 vela
+        # Cargar sesión en Gimnasio, planear SL/TP -> líneas visibles inmediatamente en el gráfico
         g_widget.load_current_asset_session()
         assert gym_svc.active
+        cur_c = gym_svc.current_candle()
+        assert cur_c is not None
+        g_widget._planned_sl_tp = (Side.BUY, cur_c.close - 50.0, cur_c.close + 100.0)
+        g_widget._refresh_view()
+        assert g_widget._chart._sl_line.isVisible()
+        assert g_widget._chart._tp_line.isVisible()
         g_widget.step_one()
         g_widget.reset_view()
         assert not gym_svc.active

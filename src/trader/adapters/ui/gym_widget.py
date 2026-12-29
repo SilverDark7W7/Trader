@@ -390,22 +390,40 @@ class GymWidget(QWidget):
             return
         sig = self._gym.last_signal
         ctx = self._gym.last_context
-        side = sig.side if (sig is not None and sig.side is not None) else Side.BUY
+        open_t = self._gym.open_trade
         atr = float(sig.indicators.get("atr", 0.0)) if sig is not None else 0.0
-        sl = compute_sl_from_atr(side, candle.close, atr, self._prefs.default_sl_atr_mult)
-        tp = compute_tp_from_rr(
-            side, candle.close, sl, self._prefs.default_rr_risk, self._prefs.default_rr_reward
-        )
+
+        if open_t is not None:
+            side = open_t.side
+            entry_p = open_t.entry_price
+            sl = open_t.stop_loss
+            tp = open_t.take_profit
+            is_open = True
+            orig_sl = float(open_t.indicators_snapshot.get("original_sl", open_t.stop_loss))
+        else:
+            side = sig.side if (sig is not None and sig.side is not None) else Side.BUY
+            entry_p = candle.close
+            if self._planned_sl_tp is not None and self._planned_sl_tp[0] is side:
+                sl, tp = self._planned_sl_tp[1], self._planned_sl_tp[2]
+            else:
+                sl = compute_sl_from_atr(side, entry_p, atr, self._prefs.default_sl_atr_mult)
+                tp = compute_tp_from_rr(
+                    side, entry_p, sl, self._prefs.default_rr_risk, self._prefs.default_rr_reward
+                )
+            is_open = False
+            orig_sl = sl
+
         dlg = TradeLevelsDialog(
             symbol=candle.symbol,
             side=side,
-            entry_price=candle.close,
+            entry_price=entry_p,
             stop_loss=sl,
             take_profit=tp,
             atr=atr,
-            is_open_trade=False,
+            is_open_trade=is_open,
             current_price=candle.close,
             prefs=self._prefs,
+            original_sl=orig_sl,
             risk_context=RiskContext(
                 regime=ctx.regime if ctx is not None else "unknown",
                 mtf_trend=ctx.mtf_direction if ctx is not None else "neutral",
@@ -417,11 +435,22 @@ class GymWidget(QWidget):
         try:
             if dlg.exec():
                 new_sl, new_tp, *_ = dlg.result_levels()
-                self._planned_sl_tp = (side, new_sl, new_tp)
-                self._lbl_position.setText(
-                    f"Niveles listos ({side.value.upper()}): "
-                    f"SL {format_price_label(new_sl)} · TP {format_price_label(new_tp)}"
-                )
+                if is_open:
+                    try:
+                        self._gym.update_open_trade_levels(
+                            stop_loss=new_sl,
+                            take_profit=new_tp,
+                            lock_sl_widening=dlg.lock_sl_widening_checked(),
+                        )
+                    except ValueError as exc:
+                        self._lbl_position.setText(str(exc))
+                else:
+                    self._planned_sl_tp = (side, new_sl, new_tp)
+                    self._lbl_position.setText(
+                        f"Niveles listos ({side.value.upper()}): "
+                        f"SL {format_price_label(new_sl)} · TP {format_price_label(new_tp)}"
+                    )
+                self._refresh_view()
         finally:
             dlg.deleteLater()
 
@@ -489,7 +518,12 @@ class GymWidget(QWidget):
             self._btn_sell.setEnabled(False)
             self._btn_close.setEnabled(True)
         else:
-            self._chart.set_price_levels(None, None, None, is_position=False)
+            cur = self._gym.current_candle()
+            if self._planned_sl_tp is not None and cur is not None:
+                _p_side, p_sl, p_tp = self._planned_sl_tp
+                self._chart.set_price_levels(cur.close, p_sl, p_tp, is_position=False)
+            else:
+                self._chart.set_price_levels(None, None, None, is_position=False)
             self._btn_buy.setEnabled(self._gym.active)
             self._btn_sell.setEnabled(self._gym.active)
             self._btn_close.setEnabled(False)

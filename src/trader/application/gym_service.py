@@ -347,6 +347,25 @@ class GymService:
         self._open_trade = None
         return closed
 
+    def update_open_trade_levels(
+        self,
+        *,
+        stop_loss: float,
+        take_profit: float,
+        lock_sl_widening: bool = False,
+    ) -> TradeRecord | None:
+        """Actualiza SL y TP de la operación abierta en el Gimnasio."""
+        if self._open_trade is None:
+            return None
+        updated, _note = self._journal.update_trade_levels(
+            self._open_trade.trade_id,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            lock_sl_widening=lock_sl_widening,
+        )
+        self._open_trade = updated
+        return updated
+
     def pass_signal(self, reason: str) -> GymPassNote:
         """Anota que el usuario decidió dejar pasar una oportunidad y el motivo."""
         candle = self.current_candle()
