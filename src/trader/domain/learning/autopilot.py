@@ -27,6 +27,8 @@ class AutoPilotState:
     pending_regime: str = ""
     pending_regime_streak: int = 0
     last_switch_reason: str = ""
+    idle_symbol: str = ""
+    idle_closed_candles: int = 0
 
 
 def evaluate_safety_brake(

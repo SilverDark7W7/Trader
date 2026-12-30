@@ -17,6 +17,7 @@ from trader.domain.engine.indicators import (
     RollingMean,
 )
 from trader.domain.events import (
+    AutoPilotAssetSwitched,
     AutoPilotGroupSwitched,
     AutoPilotSignalSkipped,
     AutoPilotStateChanged,
@@ -655,6 +656,22 @@ class MarketViewModel(QObject):
                 None,
             )
             self.status_message.emit(f"AUTO CAMBIO · {display_name} — {event.reason}")
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, AutoPilotAssetSwitched):
+            self.autopilot_switch_progress = None
+            self._add_alert(
+                event.new_symbol,
+                event.timeframe,
+                f"AUTO PAR · {event.previous_symbol} → {event.new_symbol}",
+                event.reason,
+                SignalStage.PREPARING,
+                None,
+            )
+            self.status_message.emit(
+                f"AUTO PAR · {event.previous_symbol} → {event.new_symbol} — {event.reason}"
+            )
             self.state_changed.emit()
             return
 

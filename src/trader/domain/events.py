@@ -207,6 +207,18 @@ class AutoPilotSwitchProgress:
 
 
 @dataclass(frozen=True, slots=True)
+class AutoPilotAssetSwitched:
+    """Rotación automática de activo en Auto (Solo Paper) hacia un par más operable."""
+
+    previous_symbol: str
+    new_symbol: str
+    timeframe: str
+    reason: str
+    previous_score: float = 0.0
+    new_score: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
 class AutoPilotSignalSkipped:
     """Señal 4/4 omitida por Auto (por ej. cupo global lleno) y enviada a Modo Sombra."""
 

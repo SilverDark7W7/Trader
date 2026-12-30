@@ -1592,11 +1592,34 @@ def test_five_clarity_adjustments_auto_banner_alerts_playbook_pills_and_crossed_
     vm.load_history("ETHUSDT", "15m", candles)
     dash = DashboardWindow(vm, ["BTCUSDT", "ETHUSDT"], ["1m", "5m", "15m", "1h", "4h"])
 
-    # Cambio 3: control auto_playbook_confirm_candles (1..5) en SettingsWidget
-    p_in = UiPreferences(auto_playbook_confirm_candles=4)
+    # Cambio 3: control auto_playbook_confirm_candles (1..5) y auto_asset_idle_candles (2..20) en SettingsWidget
+    from trader.domain.events import AutoPilotAssetSwitched
+
+    p_in = UiPreferences(
+        auto_playbook_confirm_candles=4,
+        auto_allow_asset_rotation=True,
+        auto_asset_idle_candles=5,
+    )
     dash._settings_widget.load_preferences(p_in)
     assert dash._settings_widget._spin_auto_confirm_candles.value() == 4
-    assert dash._settings_widget.current_preferences().auto_playbook_confirm_candles == 4
+    assert dash._settings_widget._chk_auto_asset_rotation.isChecked() is True
+    assert dash._settings_widget._spin_auto_idle_candles.value() == 5
+    cur_p = dash._settings_widget.current_preferences()
+    assert cur_p.auto_playbook_confirm_candles == 4
+    assert cur_p.auto_allow_asset_rotation is True
+    assert cur_p.auto_asset_idle_candles == 5
+
+    vm.on_event(
+        AutoPilotAssetSwitched(
+            previous_symbol="ETHUSDT",
+            new_symbol="SOLUSDT",
+            timeframe="5m",
+            reason="ETHUSDT sin volumen → SOLUSDT activo",
+            previous_score=28.0,
+            new_score=76.0,
+        )
+    )
+    assert any("AUTO PAR · ETHUSDT → SOLUSDT" in a.label for a in vm.alerts)
 
     # Cambio 4: micro-etiqueta de estilo y 4 cajitas coherentes con Cazador de Rangos (3/4)
     dash.set_active_group("cazador_rangos")

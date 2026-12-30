@@ -338,6 +338,32 @@ class SettingsWidget(QWidget):
         auto_row2.addStretch(1)
         sec_auto_lay.addLayout(auto_row2)
 
+        auto_row3 = QHBoxLayout()
+        auto_row3.setSpacing(12)
+        self._chk_auto_asset_rotation = QCheckBox(
+            "Rotar automáticamente a otro par más activo si el actual no tiene oportunidad"
+        )
+        self._chk_auto_asset_rotation.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_auto_asset_rotation.setToolTip(
+            "Si el par actual lleva varias velas cerradas sin confirmar señal (y sin operación abierta), "
+            "Auto escanea la lista del mismo mercado y cambia a un par con mayor volumen y claridad."
+        )
+        self._chk_auto_asset_rotation.toggled.connect(self._emit_live)
+        auto_row3.addWidget(self._chk_auto_asset_rotation)
+
+        auto_row3.addSpacing(8)
+        auto_row3.addWidget(QLabel("Buscar tras:"))
+        self._spin_auto_idle_candles = QSpinBox()
+        self._spin_auto_idle_candles.setRange(2, 20)
+        self._spin_auto_idle_candles.setSuffix(" velas")
+        self._spin_auto_idle_candles.setToolTip(
+            "Velas cerradas sin señal 4/4 antes de escanear otros pares del mismo mercado (temporalidad fija)."
+        )
+        self._spin_auto_idle_candles.valueChanged.connect(self._emit_live)
+        auto_row3.addWidget(self._spin_auto_idle_candles)
+        auto_row3.addStretch(1)
+        sec_auto_lay.addLayout(auto_row3)
+
         learn_reset_row = QHBoxLayout()
         learn_reset_row.setSpacing(10)
         self._btn_reset_learning = QPushButton(" Reiniciar pesos de aprendizaje del par actual")
@@ -516,6 +542,8 @@ class SettingsWidget(QWidget):
             self._spin_auto_max_open.setValue(clean.max_auto_open_positions)
             self._chk_auto_playbook_switch.setChecked(clean.auto_allow_playbook_switch)
             self._spin_auto_confirm_candles.setValue(clean.auto_playbook_confirm_candles)
+            self._chk_auto_asset_rotation.setChecked(clean.auto_allow_asset_rotation)
+            self._spin_auto_idle_candles.setValue(clean.auto_asset_idle_candles)
             self._spin_paper_balance.setValue(clean.paper_initial_balance)
             self._spin_paper_risk.setValue(clean.paper_risk_per_trade_pct)
             self._update_preset_checks(clean.font_size)
@@ -544,6 +572,8 @@ class SettingsWidget(QWidget):
             max_auto_open_positions=self._spin_auto_max_open.value(),
             auto_allow_playbook_switch=self._chk_auto_playbook_switch.isChecked(),
             auto_playbook_confirm_candles=self._spin_auto_confirm_candles.value(),
+            auto_allow_asset_rotation=self._chk_auto_asset_rotation.isChecked(),
+            auto_asset_idle_candles=self._spin_auto_idle_candles.value(),
             paper_initial_balance=self._spin_paper_balance.value(),
             paper_risk_per_trade_pct=self._spin_paper_risk.value(),
         ).normalized()

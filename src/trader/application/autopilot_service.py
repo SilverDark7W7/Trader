@@ -11,6 +11,7 @@ from trader.application.learning_service import LearningService
 from trader.application.paper_trader import PaperTrader
 from trader.application.shadow_tracker import ShadowTracker
 from trader.domain.events import (
+    AutoPilotAssetSwitched,
     AutoPilotGroupSwitched,
     AutoPilotSignalSkipped,
     AutoPilotStateChanged,
@@ -57,6 +58,7 @@ class AutoPilotService:
         config: AutoPilotConfig | None = None,
         publish: Callable[[object], None] | None = None,
         on_switch_group: Callable[[str], None] | None = None,
+        on_request_asset_scan: Callable[[str, str, MarketType, frozenset[str]], None] | None = None,
         on_note: Callable[[str], None] | None = None,
     ) -> None:
         self._paper = paper_trader
@@ -68,6 +70,7 @@ class AutoPilotService:
         self._cfg = config or AutoPilotConfig()
         self._publish = publish or (lambda _evt: None)
         self._on_switch_group = on_switch_group
+        self._on_request_asset_scan = on_request_asset_scan
         self._on_note = on_note or (lambda _msg: None)
 
         self._lock = threading.RLock()
@@ -111,6 +114,7 @@ class AutoPilotService:
                 self._state.consecutive_losses = 0
                 self._state.pending_regime = ""
                 self._state.pending_regime_streak = 0
+                self._state.idle_closed_candles = 0
                 msg = reason or "Auto (Solo Paper) ACTIVADO — simulación 100% virtual con temporalidad fija."
             else:
                 self._paper.delegated_to_autopilot = False
@@ -144,6 +148,34 @@ class AutoPilotService:
             )
         )
         self._on_note(f"⚠ {reason}")
+
+    def notify_asset_rotated(
+        self,
+        *,
+        previous_symbol: str,
+        new_symbol: str,
+        timeframe: str,
+        reason: str,
+        previous_score: float = 0.0,
+        new_score: float = 0.0,
+    ) -> None:
+        """Registra y publica un cambio automático de activo confirmado por el escáner."""
+        with self._lock:
+            self._state.idle_symbol = new_symbol.upper()
+            self._state.idle_closed_candles = 0
+            self._state.pending_regime = ""
+            self._state.pending_regime_streak = 0
+        self._publish(
+            AutoPilotAssetSwitched(
+                previous_symbol=previous_symbol.upper(),
+                new_symbol=new_symbol.upper(),
+                timeframe=timeframe,
+                reason=reason,
+                previous_score=previous_score,
+                new_score=new_score,
+            )
+        )
+        self._on_note(f"AUTO PAR · {previous_symbol.upper()} → {new_symbol.upper()} — {reason}")
 
     def _validated_groups_for(self, symbol: str, timeframe: str) -> frozenset[str]:
         insights = self._repo.list_learned_insights(
@@ -229,6 +261,24 @@ class AutoPilotService:
                 streak_now = self._state.pending_regime_streak
                 req_now = max(1, cfg.hysteresis_candles)
                 allow_sw = cfg.allow_playbook_switch
+                open_syms = frozenset(self._paper.open_positions.keys())
+                trigger_asset_scan = False
+                if (
+                    cfg.allow_asset_rotation
+                    and not has_open
+                    and len(open_syms) < max(1, cfg.max_open_positions)
+                ):
+                    if self._state.idle_symbol != sym:
+                        self._state.idle_symbol = sym
+                        self._state.idle_closed_candles = 1
+                    else:
+                        self._state.idle_closed_candles += 1
+                    if self._state.idle_closed_candles >= max(2, cfg.asset_idle_candles):
+                        self._state.idle_closed_candles = 0
+                        trigger_asset_scan = True
+                else:
+                    self._state.idle_symbol = sym
+                    self._state.idle_closed_candles = 0
             if new_gid is not None:
                 meta_by_id = {g.id: g for g in self._groups_metadata}
                 new_name = meta_by_id[new_gid].name if new_gid in meta_by_id else new_gid
@@ -291,6 +341,8 @@ class AutoPilotService:
                             blocked_by_open_position=False,
                         )
                     )
+            if trigger_asset_scan and self._on_request_asset_scan is not None:
+                self._on_request_asset_scan(sym, event.timeframe, market, open_syms)
             return
 
         if isinstance(event, SignalConfirmed):
@@ -350,6 +402,9 @@ class AutoPilotService:
                 return
 
             if decision.allow_entry and decision.action == "EXECUTE_PAPER":
+                with self._lock:
+                    self._state.idle_symbol = sym
+                    self._state.idle_closed_candles = 0
                 self._paper.open_autopilot_trade(
                     symbol=sym,
                     timeframe=sig.timeframe,

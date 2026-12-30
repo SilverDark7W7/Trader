@@ -1092,3 +1092,168 @@ def test_auto_confirm_candles_config_persistence_progress_and_playbook_rotation(
         assert len(prog_blocked) == 1
         assert prog_blocked[0].blocked_by_open_position is True
         assert prog_blocked[0].target_group_id != ""
+
+
+def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_path: Path) -> None:
+    """Auto-Rotación de activo: cambia a par más activo cuando el actual está muerto, respetando posiciones abiertas y cupo."""
+    from trader.adapters.feeds.opportunity_scanner import scan_best_asset_opportunity
+    from trader.config import UiPreferences, load_ui_preferences, save_ui_preferences
+    from trader.domain.events import AutoPilotAssetSwitched
+
+    # 1) Preferencias centralizadas en UiPreferences (2..20)
+    prefs_p = tmp_path / "asset_rot_prefs.json"
+    assert UiPreferences().auto_allow_asset_rotation is True
+    assert UiPreferences().auto_asset_idle_candles == 4
+    assert UiPreferences(auto_asset_idle_candles=1).normalized().auto_asset_idle_candles == 2
+    assert UiPreferences(auto_asset_idle_candles=99).normalized().auto_asset_idle_candles == 20
+    save_ui_preferences(UiPreferences(auto_allow_asset_rotation=False, auto_asset_idle_candles=6), prefs_p)
+    loaded = load_ui_preferences(prefs_p)
+    assert loaded.auto_allow_asset_rotation is False and loaded.auto_asset_idle_candles == 6
+
+    # 2) Construir velas sintéticas: ETHUSDT plano sin volumen vs SOLUSDT con impulso limpio y volumen alto (2.0x)
+    def _dead_candles(sym: str) -> list[Candle]:
+        out: list[Candle] = []
+        for i in range(60):
+            base = 1_500.0 + (0.05 if i % 2 == 0 else -0.05)
+            out.append(
+                Candle(
+                    MarketType.CRYPTO,
+                    sym,
+                    "5m",
+                    1_700_000_000_000 + i * 300_000,
+                    1_700_000_000_000 + i * 300_000 + 299_999,
+                    base,
+                    base + 0.15,
+                    base - 0.15,
+                    base,
+                    100.0 if i < 55 else 30.0,  # volumen muriendo (<0.35x)
+                    True,
+                )
+            )
+        return out
+
+    def _active_candles(sym: str) -> list[Candle]:
+        out: list[Candle] = []
+        p = 100.0
+        for i in range(60):
+            step = 0.25 if i >= 25 else 0.05
+            o = p
+            c = p + step
+            h = c + 0.12
+            lo = o - 0.08
+            p = c
+            out.append(
+                Candle(
+                    MarketType.CRYPTO,
+                    sym,
+                    "5m",
+                    1_700_000_000_000 + i * 300_000,
+                    1_700_000_000_000 + i * 300_000 + 299_999,
+                    o,
+                    h,
+                    lo,
+                    c,
+                    100.0 if i < 57 else 240.0,  # volumen fuerte (>2.0x)
+                    True,
+                )
+            )
+        return out
+
+    def _fake_fetcher(_mkt: MarketType, sym: str, _tf: str) -> list[Candle]:
+        return _active_candles(sym) if sym == "SOLUSDT" else _dead_candles(sym)
+
+    # Escaneo normal sin posiciones abiertas -> decide rotar de ETHUSDT a SOLUSDT
+    dec = scan_best_asset_opportunity(
+        market=MarketType.CRYPTO,
+        current_symbol="ETHUSDT",
+        timeframe="5m",
+        open_symbols=frozenset(),
+        max_open_positions=3,
+        binance_rest_base_url="https://api.binance.com",
+        watchlist=("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+        max_candidates=3,
+        candles_fetcher=_fake_fetcher,
+    )
+    assert dec.should_switch is True
+    assert dec.target_symbol == "SOLUSDT"
+    assert dec.target_score > dec.current_score + 12.0
+
+    # Si ETHUSDT tiene posición abierta -> JAMÁS rota
+    dec_open = scan_best_asset_opportunity(
+        market=MarketType.CRYPTO,
+        current_symbol="ETHUSDT",
+        timeframe="5m",
+        open_symbols=frozenset({"ETHUSDT"}),
+        max_open_positions=3,
+        binance_rest_base_url="https://api.binance.com",
+        watchlist=("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+        max_candidates=3,
+        candles_fetcher=_fake_fetcher,
+    )
+    assert dec_open.should_switch is False
+
+    # Si SOLUSDT ya tiene posición abierta -> no vuelve a rotar a SOLUSDT
+    dec_dup = scan_best_asset_opportunity(
+        market=MarketType.CRYPTO,
+        current_symbol="ETHUSDT",
+        timeframe="5m",
+        open_symbols=frozenset({"SOLUSDT"}),
+        max_open_positions=3,
+        binance_rest_base_url="https://api.binance.com",
+        watchlist=("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+        max_candidates=3,
+        candles_fetcher=_fake_fetcher,
+    )
+    assert dec_dup.should_switch is False
+
+    # 3) AutoPilotService dispara on_request_asset_scan exactamente tras asset_idle_candles velas cerradas
+    with SqliteStorageRepository(tmp_path / "auto_scan.db") as repo:
+        events: list[object] = []
+        scan_calls: list[tuple[str, str, MarketType]] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(journal=journal, config=PaperAccountConfig(), publish=events.append)
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "auto_scan.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            config=AutoPilotConfig(allow_playbook_switch=False, allow_asset_rotation=True, asset_idle_candles=3),
+            publish=events.append,
+            on_request_asset_scan=lambda s, tf, m, _o: scan_calls.append((s, tf, m)),
+        )
+        auto.set_enabled(True)
+
+        ctx = StrategyContextUpdated(
+            symbol="ETHUSDT",
+            timeframe="5m",
+            group_id="impulso_rapido",
+            regime="ranging",
+            regime_reason="Sin volumen",
+            mtf_timeframe="1h",
+            mtf_direction="neutral",
+            mtf_aligned=None,
+            recommendation_status="recomendado",
+            recommendation_reason="Ok",
+            recommended_group_id="impulso_rapido",
+            mentor_message="",
+            is_candle_closed=True,
+        )
+        auto.handle(ctx)
+        auto.handle(ctx)
+        assert scan_calls == []
+        auto.handle(ctx)
+        assert scan_calls == [("ETHUSDT", "5m", MarketType.CRYPTO)]
+
+        auto.notify_asset_rotated(
+            previous_symbol="ETHUSDT",
+            new_symbol="SOLUSDT",
+            timeframe="5m",
+            reason=dec.reason,
+            previous_score=dec.current_score,
+            new_score=dec.target_score,
+        )
+        assert any(isinstance(e, AutoPilotAssetSwitched) and e.new_symbol == "SOLUSDT" for e in events)

@@ -15,6 +15,7 @@ from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.feeds.factory import create_market_feed
 from trader.adapters.feeds.open_positions_poller import OpenPositionsPricePoller
+from trader.adapters.feeds.opportunity_scanner import scan_best_asset_opportunity
 from trader.adapters.ml.scorer import BayesianLogisticScorer
 from trader.adapters.ml.trainer import SpawnTrainerRunner
 from trader.runtime import run_async
@@ -69,6 +70,7 @@ class _HistoryBridge(QObject):
     history_loaded = Signal(str, str, list)
     catalog_loaded = Signal(list)
     autopilot_group_switch = Signal(str)
+    autopilot_asset_switch = Signal(str, str)
 
     def push(self, symbol: str, timeframe: str, candles: list[Candle]) -> None:
         self.history_loaded.emit(symbol, timeframe, candles)
@@ -78,6 +80,9 @@ class _HistoryBridge(QObject):
 
     def push_group_switch(self, group_id: str) -> None:
         self.autopilot_group_switch.emit(group_id)
+
+    def push_asset_switch(self, market_value: str, symbol: str) -> None:
+        self.autopilot_asset_switch.emit(market_value, symbol)
 
 
 def run_desktop_ui(
@@ -228,6 +233,64 @@ def run_desktop_ui(
         recent_open_shadows,
         candles_loader=_cached_candles_after,
     )
+    asset_scan_lock = threading.Lock()
+    asset_scan_in_flight = [False]
+
+    def _request_asset_scan_bg(
+        cur_sym: str,
+        cur_tf: str,
+        cur_mkt: MarketType,
+        open_syms: frozenset[str],
+    ) -> None:
+        if not enable_feed:
+            return
+        with asset_scan_lock:
+            if asset_scan_in_flight[0]:
+                return
+            asset_scan_in_flight[0] = True
+
+        def _worker() -> None:
+            try:
+                favs = [
+                    sym_f
+                    for sym_f, mkt_f in repo.list_favorites()
+                    if mkt_f.lower() == cur_mkt.value
+                ]
+                wl = (
+                    settings.markets.watchlist
+                    if cur_mkt is MarketType.CRYPTO
+                    else settings.feeds.forex.watchlist
+                )
+                decision = scan_best_asset_opportunity(
+                    market=cur_mkt,
+                    current_symbol=cur_sym,
+                    timeframe=cur_tf,
+                    open_symbols=open_syms,
+                    max_open_positions=prefs_holder[0].max_auto_open_positions,
+                    binance_rest_base_url=settings.feeds.binance.rest_base_url,
+                    watchlist=wl,
+                    favorites=favs,
+                )
+                if decision.should_switch and autopilot.enabled:
+                    autopilot.notify_asset_rotated(
+                        previous_symbol=cur_sym,
+                        new_symbol=decision.target_symbol,
+                        timeframe=cur_tf,
+                        reason=decision.reason,
+                        previous_score=decision.current_score,
+                        new_score=decision.target_score,
+                    )
+                    history_bridge.push_asset_switch(cur_mkt.value, decision.target_symbol)
+            finally:
+                with asset_scan_lock:
+                    asset_scan_in_flight[0] = False
+
+        threading.Thread(
+            target=_worker,
+            name="trader-auto-asset-scanner",
+            daemon=True,
+        ).start()
+
     autopilot = AutoPilotService(
         paper_trader=paper_trader,
         learning=learning_service,
@@ -241,9 +304,12 @@ def run_desktop_ui(
             allow_playbook_switch=ui_prefs.auto_allow_playbook_switch,
             hysteresis_candles=ui_prefs.auto_playbook_confirm_candles,
             max_open_positions=ui_prefs.max_auto_open_positions,
+            allow_asset_rotation=ui_prefs.auto_allow_asset_rotation,
+            asset_idle_candles=ui_prefs.auto_asset_idle_candles,
         ),
         publish=bus.publish,
         on_switch_group=history_bridge.push_group_switch,
+        on_request_asset_scan=_request_asset_scan_bg,
         on_note=vm.status_message.emit,
     )
     # Orden importante: LearningService puntúa 4/4 primero, luego ShadowTracker vigila sombras y AutoPilot decide
@@ -498,7 +564,7 @@ def run_desktop_ui(
         w.start()
         worker_holder[0] = w
 
-    def switch_market(market_str: str, new_symbol: str) -> None:
+    def switch_market(market_str: str, new_symbol: str, *, from_autopilot: bool = False) -> None:
         new_market = MarketType(market_str)
         current_market_holder[0] = new_market
         paper_trader.market = new_market
@@ -512,12 +578,15 @@ def run_desktop_ui(
         vm.set_active(new_symbol, vm.active_timeframe)
         learning_service.load_pair_state(new_symbol, vm.active_timeframe)
         backtest_widget.refresh_learning_panel()
-        if reason_msg:
+        if not from_autopilot:
+            if reason_msg:
+                vm.status_message.emit(reason_msg)
+            else:
+                vm.status_message.emit(
+                    f"Cambiando mercado a {new_market.value.upper()} ({new_symbol}) · grupo {valid_gid}..."
+                )
+        elif reason_msg:
             vm.status_message.emit(reason_msg)
-        else:
-            vm.status_message.emit(
-                f"Cambiando mercado a {new_market.value.upper()} ({new_symbol}) · grupo {valid_gid}..."
-            )
         start_worker(new_market, new_symbol, vm.active_timeframe)
 
     def switch_group(group_id: str, *, from_autopilot: bool = False) -> None:
@@ -633,6 +702,8 @@ def run_desktop_ui(
                 allow_playbook_switch=new_prefs.auto_allow_playbook_switch,
                 hysteresis_candles=new_prefs.auto_playbook_confirm_candles,
                 max_open_positions=new_prefs.max_auto_open_positions,
+                allow_asset_rotation=new_prefs.auto_allow_asset_rotation,
+                asset_idle_candles=new_prefs.auto_asset_idle_candles,
             )
         )
 
@@ -851,6 +922,10 @@ def run_desktop_ui(
     backtest_widget.proposal_approved.connect(apply_approved_proposal)
     history_bridge.autopilot_group_switch.connect(
         lambda gid: switch_group(gid, from_autopilot=True),
+        Qt.ConnectionType.QueuedConnection,
+    )
+    history_bridge.autopilot_asset_switch.connect(
+        lambda mkt, sym: switch_market(mkt, sym, from_autopilot=True),
         Qt.ConnectionType.QueuedConnection,
     )
 

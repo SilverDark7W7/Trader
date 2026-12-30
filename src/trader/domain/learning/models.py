@@ -188,6 +188,8 @@ class AutoPilotConfig:
     allow_playbook_switch: bool = True
     hysteresis_candles: int = 2
     max_open_positions: int = 3
+    allow_asset_rotation: bool = True
+    asset_idle_candles: int = 4
 
 
 @dataclass(frozen=True, slots=True)
