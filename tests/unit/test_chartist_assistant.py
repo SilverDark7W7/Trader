@@ -538,3 +538,52 @@ def test_chartist_walk_forward_auto_study_with_broker_rules() -> None:
     )
     assert len(wf.results) == 6
     assert {r.strategy_group_id for r in wf.results} == set(CHARTIST_PATTERN_IDS)
+
+
+def test_chartist_warmup_history_enables_detection_on_very_first_live_candle(tmp_path: Path) -> None:
+    """Regresión: warmup_history pre-calienta ATR/SwingDetector para detectar patrones desde la 1ª vela cerrada en vivo."""
+    with SqliteStorageRepository(tmp_path / "ch_warmup.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(initial_balance=1_000.0, risk_per_trade_pct=1.0),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "ch_warmup.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            config=AutoPilotConfig(allow_playbook_switch=False),
+            publish=events.append,
+        )
+        ch = ChartistAssistantService(
+            paper_trader=paper,
+            autopilot=auto,
+            learning=learning,
+            shadow_tracker=shadow,
+            repo=repo,
+            publish=events.append,
+            enabled=True,
+            allow_execution=False,
+        )
+
+        # Pre-calentar con 25 velas históricas cerradas -> NO dispara alertas ni sombras viejas
+        hist = _warmup_candles(25)
+        n_warm = ch.warmup_history("SOLUSDT", "15m", hist)
+        assert n_warm == 25
+        assert shadow.open_count("SOLUSDT") == 0
+
+        # En la PRIMERA vela cerrada en vivo (martillo rojo alcista como el de la captura), detecta al instante!
+        red_hammer = _c(25, 100.0, 100.05, 98.0, 99.85, timeframe="15m")  # mecha inf 1.85 >> 2× cuerpo (0.15)
+        ch.handle(CandleUpdated(red_hammer, red_hammer.close_time_ms))
+        notices = [e for e in events if isinstance(e, ChartistNotice) and e.pattern_id == "chartist_pinbar"]
+        assert len(notices) == 1
+        assert shadow.open_count("SOLUSDT") == 1
+

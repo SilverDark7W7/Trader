@@ -159,6 +159,7 @@ def run_desktop_ui(
             paper_trader.catch_up_candles(sym, tf, closed)
             position_watcher.catch_up_candles(sym, tf, closed)
             shadow_tracker.catch_up_candles(sym, tf, closed)
+            chartist_assistant.warmup_history(sym, tf, closed)
 
     history_bridge.history_loaded.connect(_on_live_history_loaded, Qt.ConnectionType.QueuedConnection)
     journal_service = JournalService(

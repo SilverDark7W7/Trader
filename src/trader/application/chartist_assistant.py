@@ -198,6 +198,55 @@ class ChartistAssistantService:
                 self._detectors[key] = det
             return det
 
+    def warmup_history(self, symbol: str, timeframe: str, candles: list[object]) -> int:
+        """Pre-calienta el detector causal con las velas cerradas históricas (sin disparar alertas viejas).
+
+        Evita que el Auxiliar quede ciego las primeras 14 velas esperando calcular ATR(14) y SwingDetector.
+        """
+        from trader.domain.models import Candle
+
+        closed = sorted(
+            (c for c in candles if isinstance(c, Candle) and c.is_closed),
+            key=lambda c: c.open_time_ms,
+        )
+        if not closed:
+            return 0
+        sym = symbol.upper()
+        key = (sym, timeframe)
+        det = ChartistDetectorEngine()
+        last_sigs: list[ChartistSignal] = []
+        for idx, c in enumerate(closed):
+            sigs = det.on_closed_candle(c)
+            if idx == len(closed) - 1:
+                last_sigs = sigs
+        with self._lock:
+            self._detectors[key] = det
+            self._closed_candles_seen[key] = len(closed)
+
+        market = closed[-1].market
+        if last_sigs:
+            s0 = last_sigs[-1]
+            p_name = CHARTIST_PATTERN_NAMES.get(s0.pattern_id, s0.pattern_id)
+            dir_txt = "COMPRA" if s0.direction.value == "buy" else "VENTA"
+            self.publish_thought(
+                sym,
+                timeframe,
+                market,
+                thought=f"Listo ({len(closed)}v) · Último cierre: {p_name} ({dir_txt}).",
+                last_kind="shadow",
+                refresh_lifecycle=True,
+            )
+        else:
+            self.publish_thought(
+                sym,
+                timeframe,
+                market,
+                thought=f"Listo ({len(closed)}v calibradas) · Sin patrón en último cierre; vigilando próxima vela.",
+                last_kind="idle",
+                refresh_lifecycle=True,
+            )
+        return len(closed)
+
     def _collect_pattern_stats(
         self,
         market: MarketType,
