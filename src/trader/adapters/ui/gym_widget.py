@@ -301,9 +301,9 @@ class GymWidget(QWidget):
         self._btn_buy.setIcon(app_icon("buy", COLOR_GREEN))
         self._btn_buy.setStyleSheet(
             f"QPushButton {{ background-color: rgba(16, 185, 129, 0.22); color: {COLOR_GREEN}; "
-            f"border: 1px solid {COLOR_GREEN}; font-weight: 800; padding: 8px; }}"
-            f"QPushButton:disabled {{ background-color: #111827; color: #475569; "
-            "border: 1px solid #1e293b; }}"
+            f"border: 1px solid {COLOR_GREEN}; font-weight: 800; padding: 8px; }} "
+            "QPushButton:disabled { background-color: #111827; color: #475569; "
+            "border: 1px solid #1e293b; }"
         )
         self._btn_buy.clicked.connect(lambda: self.enter_trade(Side.BUY))
 
@@ -311,9 +311,9 @@ class GymWidget(QWidget):
         self._btn_sell.setIcon(app_icon("sell", COLOR_RED))
         self._btn_sell.setStyleSheet(
             f"QPushButton {{ background-color: rgba(239, 68, 68, 0.22); color: {COLOR_RED}; "
-            f"border: 1px solid {COLOR_RED}; font-weight: 800; padding: 8px; }}"
-            f"QPushButton:disabled {{ background-color: #111827; color: #475569; "
-            "border: 1px solid #1e293b; }}"
+            f"border: 1px solid {COLOR_RED}; font-weight: 800; padding: 8px; }} "
+            "QPushButton:disabled { background-color: #111827; color: #475569; "
+            "border: 1px solid #1e293b; }"
         )
         self._btn_sell.clicked.connect(lambda: self.enter_trade(Side.SELL))
 
@@ -321,9 +321,9 @@ class GymWidget(QWidget):
         self._btn_close.setIcon(app_icon("close", COLOR_AMBER))
         self._btn_close.setStyleSheet(
             f"QPushButton {{ background-color: rgba(245, 158, 11, 0.20); color: {COLOR_AMBER}; "
-            f"border: 1px solid {COLOR_AMBER}; font-weight: 800; padding: 8px; }}"
-            f"QPushButton:disabled {{ background-color: #111827; color: #475569; "
-            "border: 1px solid #1e293b; }}"
+            f"border: 1px solid {COLOR_AMBER}; font-weight: 800; padding: 8px; }} "
+            "QPushButton:disabled { background-color: #111827; color: #475569; "
+            "border: 1px solid #1e293b; }"
         )
         self._btn_close.clicked.connect(self.close_open_trade)
         self._btn_close.setEnabled(False)
@@ -577,9 +577,16 @@ class GymWidget(QWidget):
                 src_ms = TIMEFRAME_INTERVAL_MS.get(self._vm.active_timeframe, 0)
                 dst_ms = TIMEFRAME_INTERVAL_MS.get(tf, 0)
                 if src_ms > 0 and dst_ms > src_ms and dst_ms % src_ms == 0:
-                    candidate_candles = resample_candles(live_closed, tf)
+                    candidate_candles = [
+                        c
+                        for c in resample_candles(live_closed, tf, dst_ms)
+                        if c.is_closed
+                    ]
 
-        if len(candidate_candles) >= 25:
+        # Si hay suficientes velas en memoria (>=120, o >=25 sin conexión), arrancar al instante.
+        # Si son pocas por remuestreo y tenemos conexión, preferir descargar 500 velas reales.
+        min_in_memory = 120 if (self._fetch_candles_cb is not None and tf != self._vm.active_timeframe) else 25
+        if len(candidate_candles) >= min_in_memory:
             if self._cache_candles_cb is not None:
                 self._cache_candles_cb(candidate_candles)
             rem = self._gym.start_session(
@@ -602,17 +609,34 @@ class GymWidget(QWidget):
                 try:
                     fetched = self._fetch_candles_cb(sym, tf)
                     closed = [c for c in fetched if c.is_closed]
+                    if len(closed) < 25 and len(candidate_candles) >= 25:
+                        closed = candidate_candles
                     self._candles_fetched.emit(sym, tf, gid, closed, "")
                 except Exception as exc:
-                    self._candles_fetched.emit(
-                        sym,
-                        tf,
-                        gid,
-                        [],
-                        f"No se pudieron descargar velas de {sym} {tf}: {exc}",
-                    )
+                    if len(candidate_candles) >= 25:
+                        self._candles_fetched.emit(sym, tf, gid, candidate_candles, "")
+                    else:
+                        self._candles_fetched.emit(
+                            sym,
+                            tf,
+                            gid,
+                            [],
+                            f"No se pudieron descargar velas de {sym} {tf}: {exc}",
+                        )
 
             threading.Thread(target=_worker, name="trader-gym-fetch", daemon=True).start()
+            return
+
+        if len(candidate_candles) >= 25:
+            if self._cache_candles_cb is not None:
+                self._cache_candles_cb(candidate_candles)
+            rem = self._gym.start_session(
+                symbol=sym,
+                timeframe=tf,
+                group_id=gid,
+                candles=candidate_candles,
+            )
+            self._finish_start_session(sym, tf, rem)
             return
 
         self._lbl_mentor.setText(

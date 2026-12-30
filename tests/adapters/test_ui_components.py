@@ -1117,16 +1117,39 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         assert g_widget._cmb_tf.currentData() == "15m"
         assert "ETHUSDT" in g_widget._lbl_session_badge.text()
         assert "15m" in g_widget._lbl_session_badge.text()
-        # Si el usuario selecciona otra TF en Gimnasio, el badge se actualiza al instante sin contradecirse
+        # Si el usuario selecciona otra TF (5m) teniendo 1m en En Vivo, remuestrea sin TypeError y carga sesión
+        eth_1m = [
+            Candle(
+                market=MarketType.CRYPTO,
+                symbol="ETHUSDT",
+                timeframe="1m",
+                open_time_ms=1_700_000_040_000 + i * 60_000,
+                close_time_ms=1_700_000_040_000 + i * 60_000 + 59_999,
+                open=1_530.0 + i * 0.1,
+                high=1_532.0 + i * 0.1,
+                low=1_529.0 + i * 0.1,
+                close=1_531.0 + i * 0.1,
+                volume=10.0,
+                is_closed=True,
+            )
+            for i in range(180)
+        ]
+        vm.load_history("ETHUSDT", "1m", eth_1m)
+        vm.set_active("ETHUSDT", "1m")
+        dash._select_page(dash._gym_page_idx)
         g_widget._cmb_tf.setCurrentIndex(g_widget._cmb_tf.findData("5m"))
         assert "5m" in g_widget._lbl_session_badge.text()
+        g_widget.load_current_asset_session()
+        assert gym_svc.active
+        assert gym_svc.remaining_bars > 0
+        g_widget.reset_view()
         # Si la vista del gráfico quedó fuera de rango (pantalla vacía), ensure_visible_repaint() la re-enfoca
         dash._select_page(0)
         assert not dash._live_chart_paused
         dash._chart._plot.setYRange(1.0, 2.0, padding=0.0)
         dash._chart.ensure_visible_repaint()
         _xr, yr = dash._chart._plot.getViewBox().viewRange()
-        assert yr[1] > 10_000.0
+        assert yr[1] > 1_500.0
         # Botón de reset en Configuración existe y actualiza feedback
         assert hasattr(dash._settings_widget, "_btn_reset_gym")
         dash._settings_widget.notify_gym_reset(2)
