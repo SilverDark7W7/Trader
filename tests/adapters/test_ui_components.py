@@ -1369,6 +1369,13 @@ def test_chart_deterministic_overlays_zero_leaks_zorder_palette_legend_and_stale
     assert chart._sl_line.isVisible()
     assert chart._tp_line.isVisible()
 
+    # Eje horario con más de 24h ("DD/MM HH:MM"): debe reducir la cantidad de ticks para no encimarse
+    axis = chart._time_axis
+    ts_multiday = [1_700_000_000_000 + i * 900_000 for i in range(200)]  # 200 velas de 15m (~50h)
+    axis.set_timestamps(ts_multiday)
+    tv_md = axis.tickValues(160.0, 199.0, 750.0)
+    assert tv_md and len(tv_md[0][1]) <= 6, f"Demasiadas etiquetas DD/MM HH:MM en 750px: {tv_md}"
+
     # 6) Auto-encuadre vertical inteligente: una SMA 200 muy lejana NO aplasta el rango Y de las velas
     chart.update_dynamic_overlays(
         {"sma_200": [10_000.0] * len(candles)},

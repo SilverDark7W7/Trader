@@ -9,7 +9,7 @@ import time
 
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
-from PySide6.QtGui import QBrush, QColor, QFont, QMouseEvent, QPainter, QPen, QPicture
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QMouseEvent, QPainter, QPen, QPicture
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from trader.adapters.ui.theme import (
@@ -65,9 +65,18 @@ class CandleTimeAxis(pg.AxisItem):
     def __init__(self, *args: object, **kwargs: object) -> None:
         super().__init__(orientation="bottom", *args, **kwargs)
         self._timestamps_ms: list[int] = []
+        self._tick_font_px: int = 12
 
     def set_timestamps(self, timestamps_ms: Sequence[int]) -> None:
         self._timestamps_ms = list(timestamps_ms)
+
+    def set_tick_font_px(self, px: int) -> None:
+        self._tick_font_px = max(9, int(px))
+
+    def _is_multi_day(self) -> bool:
+        return len(self._timestamps_ms) >= 2 and (
+            self._timestamps_ms[-1] - self._timestamps_ms[0] >= 86_400_000
+        )
 
     def tickValues(
         self,
@@ -75,7 +84,7 @@ class CandleTimeAxis(pg.AxisItem):
         maxVal: float,
         size: float,
     ) -> list[tuple[float, list[float]]]:
-        """Espacia las etiquetas horarias según ancho en píxeles para que nunca se encimen."""
+        """Espacia etiquetas midiendo ancho real en píxeles (HH:MM vs DD/MM HH:MM) para cero encime."""
         n = len(self._timestamps_ms)
         if n == 0 or size <= 0:
             return []
@@ -84,9 +93,12 @@ class CandleTimeAxis(pg.AxisItem):
         if hi < lo:
             return []
         span = max(1, hi - lo)
-        max_labels = max(2, int(size / 88.0))
+        sample = "29/12 23:59" if self._is_multi_day() else "23:59"
+        fm = QFontMetrics(QFont("Inter", self._tick_font_px))
+        min_label_px = max(145.0 if self._is_multi_day() else 88.0, float(fm.horizontalAdvance(sample) + 34))
+        max_labels = max(2, int(size / min_label_px))
         step = max(1, int(math.ceil(span / max_labels)))
-        for nice in (1, 2, 3, 5, 10, 15, 20, 30, 60, 120):
+        for nice in (1, 2, 3, 5, 10, 15, 20, 30, 60, 120, 240, 480):
             if step <= nice:
                 step = nice
                 break
@@ -102,8 +114,7 @@ class CandleTimeAxis(pg.AxisItem):
         if n == 0:
             return ["" for _ in values]
 
-        span_ms = self._timestamps_ms[-1] - self._timestamps_ms[0]
-        fmt = "%d/%m %H:%M" if span_ms >= 86_400_000 else "%H:%M"
+        fmt = "%d/%m %H:%M" if self._is_multi_day() else "%H:%M"
         labels: list[str] = []
         for v in values:
             idx = int(round(v))
@@ -311,18 +322,19 @@ class LiveChartWidget(QWidget):
         axis_w = int(self._plot.getAxis("left").width())
         left_x = max(56, axis_w + 8) if axis_w > 0 else 64
         plot_w = self._plot.width()
-        max_w = max(320, plot_w - left_x - 20) if plot_w > 200 else 680
-        self._lbl_legend.setMaximumWidth(max_w)
+        max_w = max(320, plot_w - left_x - 20) if plot_w > 200 else 760
+        self._lbl_legend.setMinimumWidth(0)
+        self._lbl_legend.setMaximumWidth(16_777_215)
         self._lbl_legend.setWordWrap(False)
-        hint = self._lbl_legend.sizeHint()
-        if hint.width() > max_w:
+        self._lbl_legend.adjustSize()
+        hint_w = self._lbl_legend.sizeHint().width()
+        if hint_w > max_w:
             self._lbl_legend.setWordWrap(True)
             self._lbl_legend.setFixedWidth(max_w)
             self._lbl_legend.adjustSize()
         else:
-            self._lbl_legend.setMinimumWidth(0)
             self._lbl_legend.setMaximumWidth(max_w)
-            self._lbl_legend.resize(hint)
+            self._lbl_legend.adjustSize()
         self._lbl_legend.move(left_x, 8)
         self._lbl_legend.show()
         self._lbl_legend.raise_()
@@ -379,7 +391,9 @@ class LiveChartWidget(QWidget):
     ) -> None:
         """Aplica en vivo tamaño de ejes, leyenda flotante, cuadrícula y visibilidad SL/TP."""
         self._font_size = max(11, min(22, int(font_size)))
-        axis_font = QFont("Inter", max(9, self._font_size - 2))
+        tick_px = max(9, self._font_size - 2)
+        axis_font = QFont("Inter", tick_px)
+        self._time_axis.set_tick_font_px(tick_px)
         self._plot.getAxis("left").setTickFont(axis_font)
         self._plot.getAxis("bottom").setTickFont(axis_font)
         self._apply_legend_style(self._font_size)
