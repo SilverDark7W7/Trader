@@ -1057,12 +1057,21 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         g_widget._btn_toggle_guide.click()
         assert not g_widget._guide_card.isHidden()
         # Cargar sesión en Gimnasio: hereda el grupo activo de En Vivo (tendencia_institucional)
+        # y colorea las recomendaciones del select de estrategias igual que en En Vivo
+        from PySide6.QtGui import QBrush
+
         g_widget.load_current_asset_session()
         assert gym_svc.active
         assert "BTCUSDT" in g_widget._lbl_session_badge.text()
         assert "1m" in g_widget._lbl_session_badge.text()
         assert "SMA 50" in g_widget._chart._lbl_legend.text()
         assert "SMA 200" in g_widget._chart._lbl_legend.text()
+        for idx_g in range(g_widget._cmb_group.count()):
+            assert not g_widget._cmb_group.itemIcon(idx_g).isNull()
+            assert isinstance(
+                g_widget._cmb_group.itemData(idx_g, Qt.ItemDataRole.ForegroundRole),
+                QBrush,
+            )
         cur_c = gym_svc.current_candle()
         assert cur_c is not None
         g_widget._planned_sl_tp = (Side.BUY, cur_c.close - 50.0, cur_c.close + 100.0)

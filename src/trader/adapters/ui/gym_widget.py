@@ -6,6 +6,7 @@ from collections.abc import Callable
 import threading
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -49,8 +50,14 @@ from trader.domain.engine.indicators import (
 )
 from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr
 from trader.domain.journal.risk_advisor import RiskContext
-from trader.domain.models import Candle, Side, SignalStage
+from trader.domain.models import Candle, MarketType, Side, SignalStage
+from trader.domain.regime.classifier import MarketRegime
 from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
+from trader.domain.strategies.recommender import (
+    GroupMetadata,
+    RecommendationStatus,
+    StrategyRecommender,
+)
 
 
 class GymWidget(QWidget):
@@ -80,6 +87,23 @@ class GymWidget(QWidget):
         self._fetching: bool = False
         self._planned_sl_tp: tuple[Side, float, float] | None = None
         self._playing = False
+        self._last_combo_rec_key: tuple[str, str, str] | None = None
+        self._group_recommender = StrategyRecommender(
+            tuple(
+                GroupMetadata(
+                    id=g.id,
+                    name=g.name,
+                    tier=g.tier,
+                    target_regimes=g.target_regimes,
+                    ideal_markets=g.ideal_markets,
+                    min_timeframe=g.min_timeframe,
+                    ideal_timeframes=g.ideal_timeframes,
+                    requires_real_volume=g.requires_real_volume,
+                    volume_fallback_for_forex=g.volume_fallback_for_forex,
+                )
+                for g in self._catalog.groups
+            )
+        )
         self._candles_fetched.connect(self._on_candles_fetched, Qt.ConnectionType.QueuedConnection)
 
         self._play_timer = QTimer(self)
@@ -326,6 +350,72 @@ class GymWidget(QWidget):
         root.addLayout(body, 1)
 
         self._set_controls_enabled(False)
+        self._refresh_group_combo_recommendations()
+
+    def _current_market(self) -> MarketType:
+        cur = self._gym.current_candle()
+        if cur is not None:
+            return cur.market
+        live = self._vm.active_candles()
+        if live:
+            return live[-1].market
+        return MarketType.CRYPTO
+
+    def _refresh_group_combo_recommendations(self) -> None:
+        """Colorea cada estrategia en el select de Gimnasio (verde=recomendada, ámbar=cautela, rojo=no recomendada)."""
+        market = self._current_market()
+        tf = str(self._cmb_tf.currentData() or self._vm.active_timeframe)
+        ctx = self._gym.last_context if self._gym.active else self._vm.strategy_context
+        regime_str = ctx.regime.lower() if ctx is not None else MarketRegime.TRENDING.value
+        rec_key = (market.value, tf, regime_str)
+        if rec_key == self._last_combo_rec_key:
+            return
+        self._last_combo_rec_key = rec_key
+
+        try:
+            regime_enum = MarketRegime(regime_str)
+        except ValueError:
+            regime_enum = MarketRegime.TRENDING
+
+        has_real_vol = market is MarketType.CRYPTO
+        ranked = self._group_recommender.recommend_all(
+            market=market,
+            has_real_volume=has_real_vol,
+            timeframe=tf,
+            regime=regime_enum,
+            include_experimental=True,
+        )
+        by_id = {r.group_id: r for r in ranked}
+        status_colors = {
+            RecommendationStatus.RECOMENDADO: COLOR_GREEN,
+            RecommendationStatus.CAUTELA: COLOR_AMBER,
+            RecommendationStatus.NO_RECOMENDADO: COLOR_RED,
+            RecommendationStatus.ESPERAR_VOLATILIDAD: COLOR_RED,
+        }
+
+        self._cmb_group.blockSignals(True)
+        try:
+            for idx in range(self._cmb_group.count()):
+                gid = self._cmb_group.itemData(idx)
+                if not isinstance(gid, str):
+                    continue
+                rec = by_id.get(gid)
+                if rec is None:
+                    continue
+                color = status_colors.get(rec.status, TEXT_PRIMARY)
+                self._cmb_group.setItemIcon(idx, app_icon("dot", color))
+                self._cmb_group.setItemData(
+                    idx,
+                    QBrush(QColor(color)),
+                    Qt.ItemDataRole.ForegroundRole,
+                )
+                self._cmb_group.setItemData(
+                    idx,
+                    f"{rec.status.value.upper()}: {rec.reason}",
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+        finally:
+            self._cmb_group.blockSignals(False)
 
     def _set_controls_enabled(self, enabled: bool) -> None:
         for w in (
@@ -374,6 +464,7 @@ class GymWidget(QWidget):
     def _on_tf_selection_changed(self) -> None:
         tf = str(self._cmb_tf.currentData() or self._vm.active_timeframe)
         self._lbl_session_badge.setText(f"{self._vm.active_symbol} · Velas {tf}")
+        self._refresh_group_combo_recommendations()
 
     def on_page_entered(self) -> None:
         """Sincroniza par/temporalidad desde En Vivo cuando no hay sesión y garantiza repintado limpio."""
@@ -395,6 +486,7 @@ class GymWidget(QWidget):
             )
         else:
             self._chart.ensure_visible_repaint()
+        self._refresh_group_combo_recommendations()
 
     def _finish_start_session(self, sym: str, tf: str, rem: int) -> None:
         self._planned_sl_tp = None
@@ -789,6 +881,7 @@ class GymWidget(QWidget):
             self._lbl_mentor.setText(sig.reason)
 
         self._lbl_remaining.setText(f"{self._gym.remaining_bars} velas restantes")
+        self._refresh_group_combo_recommendations()
         s = self._gym.session_summary()
         self._lbl_summary.setText(
             f"Sesión Gimnasio (origin='gym'): {s.total_trades} trades ({s.wins}G / {s.losses}P) · "
