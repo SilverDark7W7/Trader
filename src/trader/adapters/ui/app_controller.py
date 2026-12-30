@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
@@ -253,7 +254,7 @@ def run_desktop_ui(
             try:
                 favs = [
                     sym_f
-                    for sym_f, mkt_f in repo.list_favorites()
+                    for sym_f, mkt_f in repo.load_favorites()
                     if mkt_f.lower() == cur_mkt.value
                 ]
                 wl = (
@@ -281,6 +282,13 @@ def run_desktop_ui(
                         new_score=decision.target_score,
                     )
                     history_bridge.push_asset_switch(cur_mkt.value, decision.target_symbol)
+            except Exception as exc:
+                logging.getLogger("trader").warning(
+                    "Error en escáner automático de activos (%s %s): %s",
+                    cur_sym,
+                    cur_tf,
+                    exc,
+                )
             finally:
                 with asset_scan_lock:
                     asset_scan_in_flight[0] = False

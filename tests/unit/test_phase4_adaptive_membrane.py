@@ -1295,3 +1295,13 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
             new_score=dec_open.target_score,
         )
         assert any(isinstance(e, AutoPilotAssetSwitched) and e.new_symbol == "SOLUSDT" for e in events)
+
+        # Regresión: repo.load_favorites() (no list_favorites) alimenta el pool de candidatos sin AttributeError
+        repo.save_favorites([("SOLUSDT", "crypto"), ("EURUSD", "forex")])
+        repo.flush()
+        fav_crypto = [s for s, m in repo.load_favorites() if m.lower() == "crypto"]
+        assert fav_crypto == ["SOLUSDT"]
+        app_ctrl_src = (
+            Path(__file__).resolve().parents[2] / "src" / "trader" / "adapters" / "ui" / "app_controller.py"
+        ).read_text(encoding="utf-8")
+        assert "list_favorites(" not in app_ctrl_src
