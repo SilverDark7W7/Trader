@@ -76,6 +76,7 @@ class AutoPilotService:
         self._lock = threading.RLock()
         self._state = AutoPilotState(enabled=False)
         self._last_ctx: dict[str, StrategyContextUpdated] = {}
+        self._last_active_symbol: str = ""
         self._last_drift: dict[tuple[str, str], DriftStatus] = {}
 
     @property
@@ -131,6 +132,49 @@ class AutoPilotService:
             )
         )
         self._on_note(msg)
+
+        # Si el usuario acaba de activar Auto sobre una estrategia ya marcada en ROJO ('no_recomendado')
+        # y sin operación abierta, alinear al instante al Playbook recomendado en lugar de esperar N velas.
+        if enabled:
+            with self._lock:
+                cur_sym = self._last_active_symbol
+                last_ctx = self._last_ctx.get(cur_sym) if cur_sym else None
+                cfg = self._cfg
+                has_open = cur_sym in self._paper.open_positions if cur_sym else False
+                mkt = self._paper.market
+            if (
+                last_ctx is not None
+                and cfg.allow_playbook_switch
+                and not has_open
+                and last_ctx.recommendation_status == "no_recomendado"
+            ):
+                validated_ids = self._validated_groups_for(last_ctx.symbol, last_ctx.timeframe)
+                chosen = select_playbook_for_regime(
+                    new_regime=last_ctx.regime,
+                    market=mkt,
+                    timeframe=last_ctx.timeframe,
+                    groups_metadata=self._groups_metadata,
+                    validated_group_ids=validated_ids,
+                )
+                if chosen is not None and chosen[0] != last_ctx.group_id:
+                    new_gid, new_name = chosen
+                    init_reason = (
+                        f"alineado al activar Auto (la estrategia previa no era recomendada "
+                        f"en {last_ctx.regime.upper()}, temporalidad {last_ctx.timeframe} fija)."
+                    )
+                    if self._on_switch_group is not None:
+                        self._on_switch_group(new_gid)
+                    self._publish(
+                        AutoPilotGroupSwitched(
+                            symbol=last_ctx.symbol.upper(),
+                            timeframe=last_ctx.timeframe,
+                            previous_group_id=last_ctx.group_id,
+                            new_group_id=new_gid,
+                            new_group_name=new_name,
+                            reason=init_reason,
+                        )
+                    )
+                    self._on_note(f"AUTO CAMBIO · {new_name} — {init_reason}")
 
     def _trigger_brake(self, reason: str) -> None:
         with self._lock:
@@ -239,6 +283,7 @@ class AutoPilotService:
         if isinstance(event, StrategyContextUpdated):
             sym = event.symbol.upper()
             self._last_ctx[sym] = event
+            self._last_active_symbol = sym
 
             # Al aterrizar en un par nuevo vía AUTO PAR, alinear DE INMEDIATO al Playbook óptimo
             # del régimen actual de ese par (en vez de esperar N velas con la estrategia vieja del par anterior).

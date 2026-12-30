@@ -1352,6 +1352,40 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
         )
         assert switched_landing == ["impulso_rapido"]
 
+        # También al encender Auto sobre un par cuya estrategia actual ya está en rojo ('no_recomendado'),
+        # alinea DE INMEDIATO sin esperar velas cerradas
+        switched_on_enable: list[str] = []
+        auto_en = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            groups_metadata=metas_all,
+            config=AutoPilotConfig(allow_playbook_switch=True, hysteresis_candles=2),
+            publish=events.append,
+            on_switch_group=switched_on_enable.append,
+        )
+        auto_en.handle(
+            StrategyContextUpdated(
+                symbol="AVAXUSDT",
+                timeframe="5m",
+                group_id="cazador_rangos",
+                regime="trending",
+                regime_reason="Tendencia alcista",
+                mtf_timeframe="1h",
+                mtf_direction="alcista",
+                mtf_aligned=True,
+                recommendation_status="no_recomendado",
+                recommendation_reason="Cazador de Rangos no recomendado en TRENDING",
+                recommended_group_id="impulso_rapido",
+                mentor_message="",
+                is_candle_closed=False,
+            )
+        )
+        auto_en.set_enabled(True)
+        assert switched_on_enable == ["impulso_rapido"]
+
         # Regresión: repo.load_favorites() (no list_favorites) alimenta el pool de candidatos sin AttributeError
         repo.save_favorites([("SOLUSDT", "crypto"), ("EURUSD", "forex")])
         repo.flush()
