@@ -615,15 +615,26 @@ def _cmd_study(settings: Settings, args: argparse.Namespace) -> int:
         if market is MarketType.CRYPTO:
             now_ms = wall_clock_ms()
             start_ms = now_ms - days * 86_400_000
+            interval_ms = TIMEFRAME_MS.get(timeframe, 900_000)
             feed = BinanceFeed(
                 rest_base_url=settings.feeds.binance.rest_base_url,
                 ws_base_url=settings.feeds.binance.ws_base_url,
             )
             with SqliteCandleCache(settings.storage.db_path) as cache:
-                candles = run_async(
-                    sync_historical_cache(feed, cache, symbol, timeframe, start_ms, now_ms)
+                downloaded, total_cached = run_async(
+                    sync_historical_cache(
+                        cache=cache,
+                        fetcher=feed,
+                        symbol=symbol,
+                        timeframe=timeframe,
+                        start_ms=start_ms,
+                        end_ms=now_ms,
+                        interval_ms=interval_ms,
+                    )
                 )
-            print(f"[SYNC] {len(candles)} velas cacheadas para {symbol} {timeframe}.")
+            print(
+                f"[SYNC] {symbol} {timeframe}: descargadas={downloaded}, total en rango={total_cached}."
+            )
         else:
             fx_feed = create_market_feed(market=MarketType.FOREX, settings=settings)
             candles = run_async(fx_feed.fetch_historical(symbol, timeframe, 500))
