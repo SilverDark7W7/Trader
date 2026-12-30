@@ -301,6 +301,17 @@ class SettingsWidget(QWidget):
         )
         self._spin_auto_losses.valueChanged.connect(self._emit_live)
         auto_row1.addWidget(self._spin_auto_losses)
+
+        auto_row1.addSpacing(12)
+        auto_row1.addWidget(QLabel("Máx. abiertas en Auto:"))
+        self._spin_auto_max_open = QSpinBox()
+        self._spin_auto_max_open.setRange(1, 10)
+        self._spin_auto_max_open.setSuffix(" pos.")
+        self._spin_auto_max_open.setToolTip(
+            "Tope global de operaciones Paper abiertas al mismo tiempo entre todos los pares (además de máx. 1 por par)."
+        )
+        self._spin_auto_max_open.valueChanged.connect(self._emit_live)
+        auto_row1.addWidget(self._spin_auto_max_open)
         auto_row1.addStretch(1)
         sec_auto_lay.addLayout(auto_row1)
 
@@ -486,6 +497,7 @@ class SettingsWidget(QWidget):
             self._chk_lock_sl_widening.setChecked(clean.lock_sl_widening)
             self._spin_auto_prob.setValue(int(round(clean.auto_min_probability * 100)))
             self._spin_auto_losses.setValue(clean.auto_max_consecutive_losses)
+            self._spin_auto_max_open.setValue(clean.max_auto_open_positions)
             self._chk_auto_playbook_switch.setChecked(clean.auto_allow_playbook_switch)
             self._spin_paper_balance.setValue(clean.paper_initial_balance)
             self._spin_paper_risk.setValue(clean.paper_risk_per_trade_pct)
@@ -512,6 +524,7 @@ class SettingsWidget(QWidget):
             lock_sl_widening=self._chk_lock_sl_widening.isChecked(),
             auto_min_probability=self._spin_auto_prob.value() / 100.0,
             auto_max_consecutive_losses=self._spin_auto_losses.value(),
+            max_auto_open_positions=self._spin_auto_max_open.value(),
             auto_allow_playbook_switch=self._chk_auto_playbook_switch.isChecked(),
             paper_initial_balance=self._spin_paper_balance.value(),
             paper_risk_per_trade_pct=self._spin_paper_risk.value(),

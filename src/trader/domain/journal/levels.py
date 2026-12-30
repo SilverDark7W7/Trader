@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 
-from trader.domain.models import Side
+from trader.domain.models import Candle, Side
 
 
 class HitLevel(str, Enum):
@@ -275,3 +276,81 @@ def check_sl_tp_hit(
     if hit_tp:
         return HitLevel.TP
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineCatchupResult:
+    """Resultado de reproducir velas cerradas offline para actualizar MAE/MFE y detectar SL/TP."""
+
+    worst_price: float
+    best_price: float
+    hit_level: HitLevel | None
+    hit_price: float | None
+    hit_close_time_ms: int | None
+    candles_processed: int
+
+
+def replay_offline_candles(
+    *,
+    side: Side,
+    entry_price: float,
+    stop_loss: float,
+    take_profit: float,
+    opened_at_ms: int,
+    candles: Sequence[Candle],
+    initial_worst: float | None = None,
+    initial_best: float | None = None,
+) -> OfflineCatchupResult:
+    """Recorre cronológicamente velas cerradas posteriores a `opened_at_ms` para catch-up offline.
+
+    - Actualiza `worst_price` y `best_price` usando `low` y `high` reales de cada vela.
+    - Si una vela tocó SL o TP, se detiene en el primer toque (empate conservador a favor de SL).
+    - Costo en el hot path en vivo: 0 µs (solo corre durante re-hidratación tras reinicio).
+    """
+    worst = entry_price if initial_worst is None else float(initial_worst)
+    best = entry_price if initial_best is None else float(initial_best)
+    ordered = sorted(
+        (c for c in candles if c.is_closed and c.close_time_ms > opened_at_ms),
+        key=lambda c: c.open_time_ms,
+    )
+    processed = 0
+    for c in ordered:
+        processed += 1
+        if side is Side.BUY:
+            if c.low < worst:
+                worst = c.low
+            if c.high > best:
+                best = c.high
+        else:
+            if c.high > worst:
+                worst = c.high
+            if c.low < best:
+                best = c.low
+
+        hit = check_sl_tp_hit(
+            side=side,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            price=c.close,
+            high=c.high,
+            low=c.low,
+        )
+        if hit is not None:
+            hit_p = stop_loss if hit is HitLevel.SL else take_profit
+            return OfflineCatchupResult(
+                worst_price=worst,
+                best_price=best,
+                hit_level=hit,
+                hit_price=hit_p,
+                hit_close_time_ms=c.close_time_ms,
+                candles_processed=processed,
+            )
+
+    return OfflineCatchupResult(
+        worst_price=worst,
+        best_price=best,
+        hit_level=None,
+        hit_price=None,
+        hit_close_time_ms=None,
+        candles_processed=processed,
+    )

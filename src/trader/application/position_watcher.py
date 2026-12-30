@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 
 from trader.application.journal_service import JournalService
 from trader.domain.events import (
@@ -15,8 +16,8 @@ from trader.domain.events import (
     TradeSlTpHit,
 )
 from trader.domain.journal.context import normalize_origin
-from trader.domain.journal.levels import HitLevel, check_sl_tp_hit
-from trader.domain.models import Side, TradeRecord
+from trader.domain.journal.levels import HitLevel, check_sl_tp_hit, replay_offline_candles
+from trader.domain.models import Candle, Side, TradeRecord
 
 
 class ManualPositionWatcher:
@@ -39,12 +40,138 @@ class ManualPositionWatcher:
         self._excursions: dict[str, list[float]] = {}  # trade_id -> [worst_price, best_price]
         self._alerted_hits: set[tuple[str, str]] = set()
 
-    def track_existing(self, trades: list[TradeRecord]) -> None:
+    def track_existing(
+        self,
+        trades: Sequence[TradeRecord],
+        *,
+        candles_loader: Callable[[str, str, int], Sequence[Candle]] | None = None,
+    ) -> list[TradeRecord]:
+        """Re-hidrata manuales abiertas tras reinicio + catch-up offline High/Low (0 µs en vivo)."""
+        closed_offline: list[TradeRecord] = []
+        for t in trades:
+            if t.closed_at is not None or normalize_origin(t.origin) != "manual":
+                continue
+            worst_p = t.entry_price
+            best_p = t.entry_price
+            if candles_loader is not None:
+                opened_ms = int(t.opened_at.timestamp() * 1000.0)
+                candles = candles_loader(t.symbol.upper(), t.timeframe, opened_ms)
+                res = replay_offline_candles(
+                    side=t.side,
+                    entry_price=t.entry_price,
+                    stop_loss=t.stop_loss,
+                    take_profit=t.take_profit,
+                    opened_at_ms=opened_ms,
+                    candles=candles,
+                )
+                worst_p, best_p = res.worst_price, res.best_price
+                if res.hit_level is not None and res.hit_price is not None:
+                    if self.auto_close_enabled:
+                        closed_at = (
+                            datetime.fromtimestamp(res.hit_close_time_ms / 1000.0, tz=UTC)
+                            if res.hit_close_time_ms is not None
+                            else datetime.now(tz=UTC)
+                        )
+                        closed = self._journal.close_trade(
+                            t.trade_id,
+                            exit_price=res.hit_price,
+                            risk_amount=self._default_risk_amount,
+                            closed_at=closed_at,
+                            worst_price=worst_p,
+                            best_price=best_p,
+                            extra_note=(
+                                f"Cierre offline (catch-up): tocó {res.hit_level.value} "
+                                f"en {res.hit_price:,.5f} mientras la app estuvo cerrada."
+                            ),
+                        )
+                        self._publish(
+                            TradeSlTpHit(
+                                trade=closed,
+                                hit_level=res.hit_level.value,
+                                hit_price=res.hit_price,
+                                auto_closed=True,
+                            )
+                        )
+                        closed_offline.append(closed)
+                        continue
+                    with self._lock:
+                        self._alerted_hits.add((t.trade_id, res.hit_level.value))
+                    self._publish(
+                        TradeSlTpHit(
+                            trade=t,
+                            hit_level=res.hit_level.value,
+                            hit_price=res.hit_price,
+                            auto_closed=False,
+                        )
+                    )
+            with self._lock:
+                self._open_manual[t.trade_id] = t
+                self._excursions[t.trade_id] = [worst_p, best_p]
+        return closed_offline
+
+    def catch_up_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> list[TradeRecord]:
+        """Actualiza MAE/MFE y cierra si hubo toque offline al llegar histórico sincronizado."""
+        sym = symbol.upper()
         with self._lock:
-            for t in trades:
-                if t.closed_at is None and normalize_origin(t.origin) == "manual":
-                    self._open_manual[t.trade_id] = t
-                    self._excursions.setdefault(t.trade_id, [t.entry_price, t.entry_price])
+            candidates = [
+                t
+                for t in self._open_manual.values()
+                if t.symbol.upper() == sym and t.timeframe == timeframe
+            ]
+        if not candidates or not candles:
+            return []
+        closed_list: list[TradeRecord] = []
+        for t in candidates:
+            with self._lock:
+                pair = self._excursions.get(t.trade_id, [t.entry_price, t.entry_price])
+                init_w, init_b = pair[0], pair[1]
+            opened_ms = int(t.opened_at.timestamp() * 1000.0)
+            res = replay_offline_candles(
+                side=t.side,
+                entry_price=t.entry_price,
+                stop_loss=t.stop_loss,
+                take_profit=t.take_profit,
+                opened_at_ms=opened_ms,
+                candles=candles,
+                initial_worst=init_w,
+                initial_best=init_b,
+            )
+            with self._lock:
+                if t.trade_id in self._excursions:
+                    self._excursions[t.trade_id] = [res.worst_price, res.best_price]
+            if res.hit_level is not None and res.hit_price is not None and self.auto_close_enabled:
+                with self._lock:
+                    if t.trade_id not in self._open_manual:
+                        continue
+                    self._open_manual.pop(t.trade_id, None)
+                    self._excursions.pop(t.trade_id, None)
+                closed_at = (
+                    datetime.fromtimestamp(res.hit_close_time_ms / 1000.0, tz=UTC)
+                    if res.hit_close_time_ms is not None
+                    else datetime.now(tz=UTC)
+                )
+                closed = self._journal.close_trade(
+                    t.trade_id,
+                    exit_price=res.hit_price,
+                    risk_amount=self._default_risk_amount,
+                    closed_at=closed_at,
+                    worst_price=res.worst_price,
+                    best_price=res.best_price,
+                    extra_note=(
+                        f"Cierre offline (catch-up): tocó {res.hit_level.value} "
+                        f"en {res.hit_price:,.5f} mientras la app estuvo cerrada."
+                    ),
+                )
+                self._publish(
+                    TradeSlTpHit(
+                        trade=closed,
+                        hit_level=res.hit_level.value,
+                        hit_price=res.hit_price,
+                        auto_closed=True,
+                    )
+                )
+                closed_list.append(closed)
+        return closed_list
 
     def excursions_for(self, trade_id: str) -> tuple[float, float] | None:
         """Devuelve (worst_price, best_price) acumulados en memoria para el cierre manual."""

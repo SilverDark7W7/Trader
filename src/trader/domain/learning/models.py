@@ -187,6 +187,7 @@ class AutoPilotConfig:
     max_consecutive_losses: int = 3
     allow_playbook_switch: bool = True
     hysteresis_candles: int = 3
+    max_open_positions: int = 3
 
 
 @dataclass(frozen=True, slots=True)

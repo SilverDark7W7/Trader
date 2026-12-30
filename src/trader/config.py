@@ -151,6 +151,7 @@ class UiPreferences:
     auto_min_probability: float = 0.52
     auto_max_consecutive_losses: int = 3
     auto_allow_playbook_switch: bool = True
+    max_auto_open_positions: int = 3
     recalibrate_every_n_trades: int = 25
     paper_initial_balance: float = 10_000.0
     paper_risk_per_trade_pct: float = 1.0
@@ -216,6 +217,7 @@ class UiPreferences:
             auto_min_probability=max(0.35, min(0.85, float(self.auto_min_probability))),
             auto_max_consecutive_losses=max(1, min(10, int(self.auto_max_consecutive_losses))),
             auto_allow_playbook_switch=bool(self.auto_allow_playbook_switch),
+            max_auto_open_positions=max(1, min(10, int(self.max_auto_open_positions))),
             recalibrate_every_n_trades=max(5, min(200, int(self.recalibrate_every_n_trades))),
             paper_initial_balance=max(10.0, min(10_000_000.0, float(self.paper_initial_balance))),
             paper_risk_per_trade_pct=max(0.1, min(25.0, float(self.paper_risk_per_trade_pct))),
@@ -291,6 +293,12 @@ def load_ui_preferences(path: Path) -> UiPreferences:
                 raw.get(
                     "auto_allow_playbook_switch",
                     defaults.auto_allow_playbook_switch,
+                )
+            ),
+            max_auto_open_positions=int(
+                raw.get(
+                    "max_auto_open_positions",
+                    defaults.max_auto_open_positions,
                 )
             ),
             recalibrate_every_n_trades=int(

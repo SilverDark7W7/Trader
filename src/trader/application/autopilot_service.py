@@ -12,6 +12,7 @@ from trader.application.paper_trader import PaperTrader
 from trader.application.shadow_tracker import ShadowTracker
 from trader.domain.events import (
     AutoPilotGroupSwitched,
+    AutoPilotSignalSkipped,
     AutoPilotStateChanged,
     DriftStatusUpdated,
     PaperTradeClosed,
@@ -279,6 +280,7 @@ class AutoPilotService:
                 timeframe=sig.timeframe,
                 historical_hint=hist_hint,
             )
+            open_total = len(self._paper.open_positions)
             decision = evaluate_autopilot_entry(
                 score=score,
                 stop_loss=rec.sl_price,
@@ -286,6 +288,7 @@ class AutoPilotService:
                 config=cfg,
                 drift=drift,
                 consecutive_losses=consec,
+                open_positions_count=open_total,
             )
             if decision.action == "BRAKED":
                 self._trigger_brake(decision.reason)
@@ -309,7 +312,13 @@ class AutoPilotService:
                 self._on_note(f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}")
                 return
 
-            # Rechazada -> registrar en Modo Sombra para medir desempeño virtual sin sesgo de selección
+            # Rechazada (por cupo global o probabilidad) -> registrar en Modo Sombra sin perder estadística
+            cap_reached = open_total >= max(1, int(cfg.max_open_positions))
+            skip_msg = (
+                f"Auto omitió señal en {sym}: {decision.reason}"
+                if cap_reached
+                else f"Modo Sombra ({sym} {sig.timeframe}): {decision.reason}"
+            )
             ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
             self._shadow.record_rejected(
                 symbol=sym,
@@ -320,10 +329,20 @@ class AutoPilotService:
                 stop_loss=decision.stop_loss,
                 take_profit=decision.take_profit,
                 probability_tp=score.probability_tp,
-                rejection_reason=decision.reason,
+                rejection_reason=skip_msg,
                 regime=ctx.regime if ctx is not None else "",
                 session=classify_market_session(ts_dt),
                 mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
                 opened_at=ts_dt,
             )
-            self._on_note(f"Modo Sombra ({sym} {sig.timeframe}): {decision.reason}")
+            if cap_reached:
+                self._publish(
+                    AutoPilotSignalSkipped(
+                        symbol=sym,
+                        timeframe=sig.timeframe,
+                        reason=skip_msg,
+                        open_count=open_total,
+                        max_open=max(1, int(cfg.max_open_positions)),
+                    )
+                )
+            self._on_note(skip_msg)

@@ -18,6 +18,7 @@ from trader.domain.engine.indicators import (
 )
 from trader.domain.events import (
     AutoPilotGroupSwitched,
+    AutoPilotSignalSkipped,
     AutoPilotStateChanged,
     CandleUpdated,
     DriftStatusUpdated,
@@ -637,6 +638,18 @@ class MarketViewModel(QObject):
                 f"AUTO PLAYBOOK → {event.new_group_id}",
                 event.reason,
                 SignalStage.PREPARING,
+                None,
+            )
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, AutoPilotSignalSkipped):
+            self._add_alert(
+                event.symbol,
+                event.timeframe,
+                f"AUTO CUPO ({event.open_count}/{event.max_open})",
+                event.reason,
+                SignalStage.NEUTRAL,
                 None,
             )
             self.state_changed.emit()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from trader.application.journal_service import JournalService
 from trader.domain.events import (
@@ -16,8 +17,8 @@ from trader.domain.events import (
     TradeLevelsUpdated,
 )
 from trader.domain.journal.context import normalize_origin
-from trader.domain.journal.levels import HitLevel, check_sl_tp_hit
-from trader.domain.models import MarketType, Side, TradeRecord
+from trader.domain.journal.levels import HitLevel, check_sl_tp_hit, replay_offline_candles
+from trader.domain.models import Candle, MarketType, Side, TradeRecord
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,18 +72,120 @@ class PaperTrader:
     def open_positions(self) -> dict[str, TradeRecord]:
         return {sym: pos.trade for sym, pos in self._open_positions.items()}
 
-    def track_existing(self, trades: Sequence[TradeRecord]) -> None:
-        """Re-hidrata posiciones Paper abiertas tras reiniciar la app (evita trades zombi)."""
+    def track_existing(
+        self,
+        trades: Sequence[TradeRecord],
+        *,
+        candles_loader: Callable[[str, str, int], Sequence[Candle]] | None = None,
+    ) -> list[TradeRecord]:
+        """Re-hidrata posiciones Paper abiertas tras reinicio + catch-up offline High/Low."""
+        closed_offline: list[TradeRecord] = []
         for t in trades:
             if t.closed_at is None and normalize_origin(t.origin) == "paper":
                 sym = t.symbol.upper()
                 risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0)
+                worst_p = t.entry_price
+                best_p = t.entry_price
+                if candles_loader is not None:
+                    opened_ms = int(t.opened_at.timestamp() * 1000.0)
+                    candles = candles_loader(sym, t.timeframe, opened_ms)
+                    res = replay_offline_candles(
+                        side=t.side,
+                        entry_price=t.entry_price,
+                        stop_loss=t.stop_loss,
+                        take_profit=t.take_profit,
+                        opened_at_ms=opened_ms,
+                        candles=candles,
+                    )
+                    worst_p, best_p = res.worst_price, res.best_price
+                    if res.hit_level is not None and res.hit_price is not None:
+                        closed_at = (
+                            datetime.fromtimestamp(res.hit_close_time_ms / 1000.0, tz=UTC)
+                            if res.hit_close_time_ms is not None
+                            else datetime.now(tz=UTC)
+                        )
+                        closed = self._journal.close_trade(
+                            t.trade_id,
+                            exit_price=res.hit_price,
+                            risk_amount=risk_amount,
+                            closed_at=closed_at,
+                            worst_price=worst_p,
+                            best_price=best_p,
+                            extra_note=(
+                                f"Cierre offline (catch-up): tocó {res.hit_level.value} "
+                                f"en {res.hit_price:,.5f} mientras la app estuvo cerrada."
+                            ),
+                        )
+                        if closed.pnl is not None:
+                            self.balance += closed.pnl
+                        self._publish(
+                            PaperTradeClosed(
+                                trade=closed,
+                                balance=self.balance,
+                                open_count=len(self._open_positions),
+                            )
+                        )
+                        closed_offline.append(closed)
+                        continue
+
                 self._open_positions[sym] = _PaperPosition(
                     trade=t,
                     risk_amount=risk_amount,
-                    worst_price=t.entry_price,
-                    best_price=t.entry_price,
+                    worst_price=worst_p,
+                    best_price=best_p,
                 )
+        return closed_offline
+
+    def catch_up_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> TradeRecord | None:
+        """Aplica catch-up High/Low sobre una posición Paper abierta al sincronizar histórico nuevo."""
+        sym = symbol.upper()
+        pos = self._open_positions.get(sym)
+        if pos is None or pos.trade.timeframe != timeframe or not candles:
+            return None
+        t = pos.trade
+        opened_ms = int(t.opened_at.timestamp() * 1000.0)
+        res = replay_offline_candles(
+            side=t.side,
+            entry_price=t.entry_price,
+            stop_loss=t.stop_loss,
+            take_profit=t.take_profit,
+            opened_at_ms=opened_ms,
+            candles=candles,
+            initial_worst=pos.worst_price,
+            initial_best=pos.best_price,
+        )
+        pos.worst_price = res.worst_price
+        pos.best_price = res.best_price
+        if res.hit_level is not None and res.hit_price is not None:
+            self._open_positions.pop(sym, None)
+            closed_at = (
+                datetime.fromtimestamp(res.hit_close_time_ms / 1000.0, tz=UTC)
+                if res.hit_close_time_ms is not None
+                else datetime.now(tz=UTC)
+            )
+            closed = self._journal.close_trade(
+                t.trade_id,
+                exit_price=res.hit_price,
+                risk_amount=pos.risk_amount,
+                closed_at=closed_at,
+                worst_price=pos.worst_price,
+                best_price=pos.best_price,
+                extra_note=(
+                    f"Cierre offline (catch-up): tocó {res.hit_level.value} "
+                    f"en {res.hit_price:,.5f} mientras la app estuvo cerrada."
+                ),
+            )
+            if closed.pnl is not None:
+                self.balance += closed.pnl
+            self._publish(
+                PaperTradeClosed(
+                    trade=closed,
+                    balance=self.balance,
+                    open_count=len(self._open_positions),
+                )
+            )
+            return closed
+        return None
 
     def update_account(
         self,

@@ -190,20 +190,26 @@ class BayesianLogisticScorer:
                 self._group_totals[gkey] = (pw + b.wins, pl + b.losses, pr + b.total_r)
 
     def seed_from_insights(self, insights: Sequence[LearnedInsight]) -> None:
-        """Siembra priors débiles desde fichas VALIDADO del Auto-Estudio (peso moderado)."""
+        """Siembra priors suavizados desde fichas VALIDADO del Auto-Estudio (sale de WARMUP si hay evidencia)."""
         now = datetime.now(tz=UTC)
         with self._lock:
             for ins in insights:
                 if ins.verdict != "VALIDADO":
                     continue
-                # Usar peso moderado (máx 12 pseudo-observaciones) para que los trades reales dominen rápido
-                pseudo_n = min(12.0, max(2.0, float(ins.oos_trades) * 0.5))
+                total_offline = int(ins.study_trades) + int(ins.oos_trades)
+                # Con evidencia offline sólida (>=20 totales y >=8 OOS) sembrar lo suficiente para salir de WARMUP
+                # manteniendo un techo moderado (20) para que los cierres reales en vivo dominen progresivamente.
+                if total_offline >= 20 and ins.oos_trades >= 8:
+                    pseudo_n = min(20.0, max(float(self._min_samples), float(ins.oos_trades)))
+                else:
+                    pseudo_n = min(10.0, max(2.0, float(ins.oos_trades) * 0.5))
                 wr = max(0.05, min(0.95, float(ins.win_rate_oos) / 100.0))
                 wins = pseudo_n * wr
                 losses = pseudo_n * (1.0 - wr)
                 tot_r = pseudo_n * float(ins.expectancy_r_oos)
                 gkey = (ins.symbol.upper(), ins.timeframe, ins.strategy_group_id)
-                if gkey not in self._group_totals:
+                prev_g = self._group_totals.get(gkey)
+                if prev_g is None or (prev_g[0] + prev_g[1]) < pseudo_n:
                     self._group_totals[gkey] = (wins, losses, tot_r)
                 if ins.session != "ALL" or ins.regime != "ALL":
                     key = (

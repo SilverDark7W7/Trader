@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from trader.domain.events import CandleUpdated, ShadowTradeResolved
-from trader.domain.journal.levels import HitLevel, check_sl_tp_hit
+from trader.domain.events import CandleUpdated, PositionPriceTick, ShadowTradeResolved
+from trader.domain.journal.levels import HitLevel, check_sl_tp_hit, replay_offline_candles
 from trader.domain.learning.models import ShadowTrade
-from trader.domain.models import Side
+from trader.domain.models import Candle, Side
 from trader.ports.storage import StorageRepository
 
 
 class ShadowTracker:
-    """Vigila señales rechazadas por el filtro adaptativo hasta SL o TP (evita sesgo de selección)."""
+    """Vigila señales rechazadas por el filtro adaptativo hasta SL o TP (multi-par + catch-up)."""
 
     def __init__(
         self,
@@ -33,6 +33,108 @@ class ShadowTracker:
             if symbol:
                 return len(self._open_shadows.get(symbol.upper(), ()))
             return sum(len(v) for v in self._open_shadows.values())
+
+    def open_shadows(self) -> list[ShadowTrade]:
+        """Devuelve todas las señales Sombra actualmente abiertas (para vigilancia multi-par)."""
+        with self._lock:
+            return [sh for bucket in self._open_shadows.values() for sh in bucket]
+
+    def track_existing(
+        self,
+        shadows: Sequence[ShadowTrade],
+        *,
+        candles_loader: Callable[[str, str, int], Sequence[Candle]] | None = None,
+    ) -> list[ShadowTrade]:
+        """Re-hidrata sombras abiertas tras reinicio y ejecuta catch-up offline con velas High/Low."""
+        resolved_offline: list[ShadowTrade] = []
+        for sh in shadows:
+            if sh.resolved_at is not None:
+                continue
+            sym = sh.symbol.upper()
+            opened_ms = int(sh.opened_at.timestamp() * 1000.0)
+            if candles_loader is not None:
+                candles = candles_loader(sym, sh.timeframe, opened_ms)
+                res = replay_offline_candles(
+                    side=sh.side,
+                    entry_price=sh.entry_price,
+                    stop_loss=sh.stop_loss,
+                    take_profit=sh.take_profit,
+                    opened_at_ms=opened_ms,
+                    candles=candles,
+                )
+                if res.hit_level is not None and res.hit_close_time_ms is not None:
+                    risk = abs(sh.entry_price - sh.stop_loss)
+                    reward = abs(sh.take_profit - sh.entry_price)
+                    r_mult = (reward / risk) if (res.hit_level is HitLevel.TP and risk > 1e-9) else -1.0
+                    done = replace(
+                        sh,
+                        resolved_at=datetime.fromtimestamp(res.hit_close_time_ms / 1000.0, tz=UTC),
+                        hit_level=res.hit_level.value,
+                        r_multiple=round(r_mult, 4),
+                    )
+                    self._repo.save_shadow_trade(done)
+                    self._publish(ShadowTradeResolved(shadow_trade=done))
+                    resolved_offline.append(done)
+                    continue
+
+            with self._lock:
+                bucket = self._open_shadows.setdefault(sym, [])
+                if any(existing.shadow_id == sh.shadow_id for existing in bucket):
+                    continue
+                if len(bucket) >= 20:
+                    bucket.pop(0)
+                bucket.append(sh)
+        return resolved_offline
+
+    def catch_up_candles(self, symbol: str, timeframe: str, candles: Sequence[Candle]) -> list[ShadowTrade]:
+        """Revisa sombras abiertas de (symbol, timeframe) frente a histórico recién sincronizado."""
+        sym = symbol.upper()
+        with self._lock:
+            candidates = list(self._open_shadows.get(sym, ()))
+        if not candidates or not candles:
+            return []
+
+        resolved_list: list[ShadowTrade] = []
+        still_open: list[ShadowTrade] = []
+        for sh in candidates:
+            if sh.timeframe != timeframe:
+                still_open.append(sh)
+                continue
+            opened_ms = int(sh.opened_at.timestamp() * 1000.0)
+            res = replay_offline_candles(
+                side=sh.side,
+                entry_price=sh.entry_price,
+                stop_loss=sh.stop_loss,
+                take_profit=sh.take_profit,
+                opened_at_ms=opened_ms,
+                candles=candles,
+            )
+            if res.hit_level is not None and res.hit_close_time_ms is not None:
+                risk = abs(sh.entry_price - sh.stop_loss)
+                reward = abs(sh.take_profit - sh.entry_price)
+                r_mult = (reward / risk) if (res.hit_level is HitLevel.TP and risk > 1e-9) else -1.0
+                done = replace(
+                    sh,
+                    resolved_at=datetime.fromtimestamp(res.hit_close_time_ms / 1000.0, tz=UTC),
+                    hit_level=res.hit_level.value,
+                    r_multiple=round(r_mult, 4),
+                )
+                resolved_list.append(done)
+            else:
+                still_open.append(sh)
+
+        if not resolved_list:
+            return []
+
+        with self._lock:
+            if still_open:
+                self._open_shadows[sym] = still_open
+            else:
+                self._open_shadows.pop(sym, None)
+        for done in resolved_list:
+            self._repo.save_shadow_trade(done)
+            self._publish(ShadowTradeResolved(shadow_trade=done))
+        return resolved_list
 
     def record_rejected(
         self,
@@ -71,19 +173,21 @@ class ShadowTracker:
         )
         with self._lock:
             bucket = self._open_shadows.setdefault(sym, [])
-            # Limitar memoria acotada a máx 20 sombras abiertas por símbolo
             if len(bucket) >= 20:
                 bucket.pop(0)
             bucket.append(shadow)
         self._repo.save_shadow_trade(shadow)
         return shadow
 
-    def handle(self, event: object) -> None:
-        """Evalúa solo sombras abiertas del símbolo entrante en < 0.3 µs (solo comparaciones float)."""
-        if not isinstance(event, CandleUpdated):
-            return
-        c = event.candle
-        sym = c.symbol.upper()
+    def _evaluate_price(
+        self,
+        sym: str,
+        *,
+        price: float,
+        high: float,
+        low: float,
+        timestamp_ms: int,
+    ) -> None:
         with self._lock:
             active = self._open_shadows.get(sym)
             if not active:
@@ -97,9 +201,9 @@ class ShadowTracker:
                 side=sh.side,
                 stop_loss=sh.stop_loss,
                 take_profit=sh.take_profit,
-                price=c.close,
-                high=c.high,
-                low=c.low,
+                price=price,
+                high=high,
+                low=low,
             )
             if hit is None:
                 still_open.append(sh)
@@ -109,7 +213,7 @@ class ShadowTracker:
             r_mult = (reward / risk) if (hit is HitLevel.TP and risk > 1e-9) else -1.0
             done = replace(
                 sh,
-                resolved_at=datetime.fromtimestamp(c.close_time_ms / 1000.0, tz=UTC),
+                resolved_at=datetime.fromtimestamp(timestamp_ms / 1000.0, tz=UTC),
                 hit_level=hit.value,
                 r_multiple=round(r_mult, 4),
             )
@@ -127,3 +231,24 @@ class ShadowTracker:
         for done in resolved_list:
             self._repo.save_shadow_trade(done)
             self._publish(ShadowTradeResolved(shadow_trade=done))
+
+    def handle(self, event: object) -> None:
+        """Evalúa solo sombras abiertas del símbolo entrante en < 0.3 µs (CandleUpdated o PositionPriceTick)."""
+        if isinstance(event, CandleUpdated):
+            c = event.candle
+            self._evaluate_price(
+                c.symbol.upper(),
+                price=c.close,
+                high=c.high,
+                low=c.low,
+                timestamp_ms=c.close_time_ms,
+            )
+            return
+        if isinstance(event, PositionPriceTick):
+            self._evaluate_price(
+                event.symbol.upper(),
+                price=event.price,
+                high=event.high,
+                low=event.low,
+                timestamp_ms=event.timestamp_ms,
+            )

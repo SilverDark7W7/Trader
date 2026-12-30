@@ -58,6 +58,7 @@ def evaluate_autopilot_entry(
     config: AutoPilotConfig,
     drift: DriftStatus | None = None,
     consecutive_losses: int = 0,
+    open_positions_count: int = 0,
 ) -> AutoPilotDecision:
     """Decide si una señal 4/4 se ejecuta en PaperTrader o se envía a Modo Sombra."""
     braked, brake_reason = evaluate_safety_brake(
@@ -70,6 +71,18 @@ def evaluate_autopilot_entry(
             allow_entry=False,
             action="BRAKED",
             reason=brake_reason,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            risk_multiplier=0.0,
+        )
+
+    # Tope global O(1) de posiciones abiertas simultáneas en Auto
+    max_open = max(1, int(config.max_open_positions))
+    if open_positions_count >= max_open:
+        return AutoPilotDecision(
+            allow_entry=False,
+            action="SEND_TO_SHADOW",
+            reason=f"cupo global {open_positions_count}/{max_open} posiciones abiertas",
             stop_loss=stop_loss,
             take_profit=take_profit,
             risk_multiplier=0.0,

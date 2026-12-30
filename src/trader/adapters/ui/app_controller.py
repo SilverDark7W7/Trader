@@ -148,6 +148,9 @@ def run_desktop_ui(
         closed = [c for c in candles if c.is_closed]
         if closed:
             repo.save_candles(closed)
+            paper_trader.catch_up_candles(sym, tf, closed)
+            position_watcher.catch_up_candles(sym, tf, closed)
+            shadow_tracker.catch_up_candles(sym, tf, closed)
 
     history_bridge.history_loaded.connect(_on_live_history_loaded, Qt.ConnectionType.QueuedConnection)
     journal_service = JournalService(
@@ -156,6 +159,22 @@ def run_desktop_ui(
         default_error_tags=settings.journal.default_error_tags,
         anti_tilt_consecutive_losses=settings.journal.anti_tilt_consecutive_losses,
     )
+    # Fase 4: Membrana Adaptativa (Scorer CPU + LearningService suscrito antes de re-hidratación
+    # para que cierres offline de Paper/Sombra actualicen autopsias, Bayes y Drift al arranque)
+    scorer = BayesianLogisticScorer()
+    trainer_runner = SpawnTrainerRunner()
+    learning_service = LearningService(
+        repo=repo,
+        scorer=scorer,
+        db_path=settings.storage.db_path,
+        trainer=trainer_runner,
+        publish=bus.publish,
+        recalibrate_every_n_trades=ui_prefs.recalibrate_every_n_trades,
+        market=market,
+    )
+    learning_service.load_pair_state(active_symbol, active_tf)
+    bus.subscribe(object, learning_service.handle)
+
     paper_trader = PaperTrader(
         journal=journal_service,
         config=PaperAccountConfig(
@@ -175,32 +194,40 @@ def run_desktop_ui(
         publish=bus.publish,
         auto_close_enabled=ui_prefs.auto_close_manual_sl_tp,
     )
+    def _cached_candles_after(sym: str, tf: str, start_ms: int) -> list[Candle]:
+        return repo.load_candles(sym, tf, start_ms=start_ms)
+
     today_utc = datetime.now(tz=UTC).date()
+    cutoff_7d = datetime.now(tz=UTC) - timedelta(days=7)
     recent_open_trades = [
         t
         for t in journal_service.list_trades_range(today_utc - timedelta(days=7), today_utc)
         if t.closed_at is None and t.origin not in ("gym", "self_study", "backtest")
     ]
-    paper_trader.track_existing(recent_open_trades)
-    position_watcher.track_existing(recent_open_trades)
+    paper_closed_offline = paper_trader.track_existing(
+        recent_open_trades,
+        candles_loader=_cached_candles_after,
+    )
+    manual_closed_offline = position_watcher.track_existing(
+        recent_open_trades,
+        candles_loader=_cached_candles_after,
+    )
+    closed_offline_ids = {t.trade_id for t in (*paper_closed_offline, *manual_closed_offline)}
     for open_t in recent_open_trades:
-        vm.on_event(TradeRecorded(trade=open_t))
+        if open_t.trade_id not in closed_offline_ids:
+            vm.on_event(TradeRecorded(trade=open_t))
     bus.subscribe(object, position_watcher.handle)
 
-    # Fase 4: Membrana Adaptativa (Scorer CPU + ShadowTracker + LearningService + AutoPilot Solo Paper)
-    scorer = BayesianLogisticScorer()
-    trainer_runner = SpawnTrainerRunner()
-    learning_service = LearningService(
-        repo=repo,
-        scorer=scorer,
-        db_path=settings.storage.db_path,
-        trainer=trainer_runner,
-        publish=bus.publish,
-        recalibrate_every_n_trades=ui_prefs.recalibrate_every_n_trades,
-        market=market,
-    )
-    learning_service.load_pair_state(active_symbol, active_tf)
     shadow_tracker = ShadowTracker(repo=repo, publish=bus.publish)
+    recent_open_shadows = [
+        sh
+        for sh in repo.list_shadow_trades(resolved_only=False, limit=200)
+        if sh.resolved_at is None and sh.opened_at >= cutoff_7d
+    ]
+    shadow_tracker.track_existing(
+        recent_open_shadows,
+        candles_loader=_cached_candles_after,
+    )
     autopilot = AutoPilotService(
         paper_trader=paper_trader,
         learning=learning_service,
@@ -212,13 +239,13 @@ def run_desktop_ui(
             min_probability=ui_prefs.auto_min_probability,
             max_consecutive_losses=ui_prefs.auto_max_consecutive_losses,
             allow_playbook_switch=ui_prefs.auto_allow_playbook_switch,
+            max_open_positions=ui_prefs.max_auto_open_positions,
         ),
         publish=bus.publish,
         on_switch_group=history_bridge.push_group_switch,
         on_note=vm.status_message.emit,
     )
-    # Orden importante: LearningService puntúa 4/4 primero, luego AutoPilot decide Paper/Sombra, ShadowTracker vigila sombras
-    bus.subscribe(object, learning_service.handle)
+    # Orden importante: LearningService puntúa 4/4 primero, luego ShadowTracker vigila sombras y AutoPilot decide
     bus.subscribe(object, shadow_tracker.handle)
     bus.subscribe(object, autopilot.handle)
 
@@ -598,6 +625,7 @@ def run_desktop_ui(
                 min_probability=new_prefs.auto_min_probability,
                 max_consecutive_losses=new_prefs.auto_max_consecutive_losses,
                 allow_playbook_switch=new_prefs.auto_allow_playbook_switch,
+                max_open_positions=new_prefs.max_auto_open_positions,
             )
         )
 
@@ -834,6 +862,7 @@ def run_desktop_ui(
     if enable_feed:
         open_pos_poller = OpenPositionsPricePoller(
             get_open_trades=vm.open_positions,
+            get_open_shadows=shadow_tracker.open_shadows,
             get_active_symbol=lambda: vm.active_symbol,
             publish=bus.publish,
             binance_rest_base_url=settings.feeds.binance.rest_base_url,

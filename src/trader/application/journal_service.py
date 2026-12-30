@@ -215,6 +215,7 @@ class JournalService:
         mfe_atr: float | None = None,
         mae_r: float | None = None,
         mfe_r: float | None = None,
+        extra_note: str = "",
     ) -> TradeRecord:
         existing = self._repo.get_trade(trade_id)
         if existing is None:
@@ -253,12 +254,17 @@ class JournalService:
             mae_r = exc.mae_r if mae_r is None else mae_r
             mfe_r = exc.mfe_r if mfe_r is None else mfe_r
 
+        merged_notes = existing.notes
+        if extra_note.strip() and extra_note.strip() not in merged_notes:
+            merged_notes = f"{merged_notes}\n{extra_note.strip()}".strip()
+
         updated = replace(
             existing,
             closed_at=closed_at or datetime.now(tz=UTC),
             exit_price=exit_price,
             pnl=pnl,
             r_multiple=r_mult,
+            notes=merged_notes,
             after_screenshot=after_screenshot or existing.after_screenshot,
             mae_atr=mae_atr,
             mfe_atr=mfe_atr,

@@ -501,3 +501,466 @@ def test_supervised_proposals_do_not_mutate_yaml_files(tmp_path: Path) -> None:
 
     assert hashlib.sha256(settings_yaml.read_bytes()).hexdigest() == h_settings_before
     assert hashlib.sha256(strategies_yaml.read_bytes()).hexdigest() == h_strategies_before
+
+
+def test_fix1_shadow_tracker_rehydration_and_poller_background_resolution(tmp_path: Path) -> None:
+    """Fix 1: ShadowTracker restaura sombras abiertas al reiniciar y las cierra en 2º plano vía poller."""
+    from trader.adapters.feeds.open_positions_poller import OpenPositionsPricePoller
+    from trader.domain.events import DriftStatusUpdated, ShadowTradeResolved
+
+    db_path = tmp_path / "fix1_shadow.db"
+    opened_ts = datetime.now(tz=UTC) - timedelta(minutes=20)
+
+    # 1) Sesión 1: registrar sombra abierta en ETHUSDT y cerrar repositorio (simula reinicio)
+    with SqliteStorageRepository(db_path) as repo1:
+        st1 = ShadowTracker(repo=repo1)
+        sh = st1.record_rejected(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            strategy_group_id="impulso_rapido",
+            side=Side.BUY,
+            entry_price=2_000.0,
+            stop_loss=1_980.0,
+            take_profit=2_040.0,
+            probability_tp=0.40,
+            rejection_reason="Probabilidad baja",
+            opened_at=opened_ts,
+        )
+        assert st1.open_count("ETHUSDT") == 1
+        repo1.flush()
+
+    # 2) Sesión 2: re-hidratar sin perder la sombra abierta y vigilar con OpenPositionsPricePoller
+    with SqliteStorageRepository(db_path) as repo2:
+        events: list[object] = []
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo2, scorer=scorer, db_path=db_path, publish=events.append)
+        st2 = ShadowTracker(repo=repo2, publish=events.append)
+
+        restored = [s for s in repo2.list_shadow_trades(resolved_only=False) if s.resolved_at is None]
+        assert len(restored) == 1 and restored[0].shadow_id == sh.shadow_id
+        st2.track_existing(restored)
+        assert st2.open_count("ETHUSDT") == 1
+
+        fetcher_calls: list[list[str]] = []
+
+        def fake_crypto_fetcher(_base: str, symbols: list[str] | tuple[str, ...]) -> dict[str, float]:
+            fetcher_calls.append(list(symbols))
+            return {"ETHUSDT": 2_045.0}
+
+        def dispatch(evt: object) -> None:
+            events.append(evt)
+            st2.handle(evt)
+            learning.handle(evt)
+
+        poller = OpenPositionsPricePoller(
+            get_open_trades=lambda: [],
+            get_open_shadows=st2.open_shadows,
+            get_active_symbol=lambda: "BTCUSDT",  # ETHUSDT NO está visible en gráfico
+            publish=dispatch,
+            binance_rest_base_url="https://api.binance.com",
+            crypto_fetcher=fake_crypto_fetcher,
+        )
+        # Primer ciclo: consulta ETHUSDT y resuelve la sombra en TP (+2.0R)
+        emitted = poller.poll_once()
+        assert emitted == 1
+        assert fetcher_calls == [["ETHUSDT"]]
+        assert st2.open_count("ETHUSDT") == 0
+
+        resolved_evts = [e for e in events if isinstance(e, ShadowTradeResolved)]
+        assert len(resolved_evts) == 1
+        assert resolved_evts[0].shadow_trade.hit_level == "TP"
+        assert resolved_evts[0].shadow_trade.r_multiple == 2.0
+
+        # Al resolverse la sombra en 2º plano, LearningService refresca Drift automáticamente
+        # (propagamos ShadowTradeResolved a learning si no se reenvió desde st2.publish)
+        learning.handle(resolved_evts[0])
+        assert any(isinstance(e, DriftStatusUpdated) for e in events)
+
+        # Segundo ciclo: con 0 posiciones y 0 sombras abiertas -> 0 peticiones de red
+        emitted2 = poller.poll_once()
+        assert emitted2 == 0
+        assert len(fetcher_calls) == 1
+
+
+def test_fix2_offline_high_low_catchup_for_paper_manual_and_shadow(tmp_path: Path) -> None:
+    """Fix 2: Catch-up offline con velas High/Low cierra en SL aunque luego rebote y actualiza MAE/MFE."""
+    from trader.application.position_watcher import ManualPositionWatcher
+
+    db_path = tmp_path / "fix2_catchup.db"
+    t0 = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    t0_ms = int(t0.timestamp() * 1000)
+
+    def _c(idx: int, o: float, h: float, low: float, c: float) -> Candle:
+        open_ms = t0_ms + (idx + 1) * 900_000
+        return Candle(
+            market=MarketType.CRYPTO,
+            symbol="BTCUSDT",
+            timeframe="15m",
+            open_time_ms=open_ms,
+            close_time_ms=open_ms + 899_999,
+            open=o,
+            high=h,
+            low=low,
+            close=c,
+            volume=100.0,
+            is_closed=True,
+        )
+
+    # Caso A: Vela 1 sube un poco (MFE), Vela 2 baja y toca SL (49_800), Vela 3 rebota arriba de TP (50_600)
+    # Debe cerrarse en SL (conservador) en Vela 2 con MAE/MFE reales y nota de cierre offline.
+    candles_hit_sl_then_bounce = [
+        _c(0, 50_000.0, 50_150.0, 49_950.0, 50_100.0),
+        _c(1, 50_100.0, 50_120.0, 49_750.0, 49_900.0),  # cruzó SL=49_800
+        _c(2, 49_900.0, 50_650.0, 49_880.0, 50_600.0),  # rebotó por encima de TP=50_400
+    ]
+
+    with SqliteStorageRepository(db_path) as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+
+        # 1) Paper trade abierto antes del apagado
+        paper_open = journal.open_trade(
+            market=MarketType.CRYPTO,
+            symbol="BTCUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=50_000.0,
+            stop_loss=49_800.0,
+            take_profit=50_400.0,
+            origin="paper_signal",
+            indicators_snapshot={"atr": 200.0},
+            opened_at=t0,
+        )
+        # 2) Manual trade abierto antes del apagado (en ETHUSDT, sin tocar SL/TP, solo excursión MAE/MFE)
+        manual_open = journal.open_trade(
+            market=MarketType.CRYPTO,
+            symbol="ETHUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=2_000.0,
+            stop_loss=1_960.0,
+            take_profit=2_080.0,
+            origin="manual",
+            indicators_snapshot={"atr": 20.0},
+            opened_at=t0,
+        )
+        # 3) Shadow trade abierto antes del apagado en BTCUSDT
+        shadow_open = ShadowTracker(repo=repo).record_rejected(
+            symbol="BTCUSDT",
+            timeframe="15m",
+            strategy_group_id="impulso_rapido",
+            side=Side.BUY,
+            entry_price=50_000.0,
+            stop_loss=49_800.0,
+            take_profit=50_400.0,
+            probability_tp=0.45,
+            rejection_reason="Test catch-up",
+            opened_at=t0,
+        )
+        repo.flush()
+
+        # Caso B para ETHUSDT: no toca SL (1960) ni TP (2080), pero baja a 1970 (MAE=0.75R) y sube a 2060 (MFE=1.5R)
+        eth_candles_no_hit = [
+            Candle(
+                market=MarketType.CRYPTO,
+                symbol="ETHUSDT",
+                timeframe="15m",
+                open_time_ms=t0_ms + 900_000,
+                close_time_ms=t0_ms + 1_799_999,
+                open=2_000.0,
+                high=2_060.0,
+                low=1_970.0,
+                close=2_020.0,
+                volume=50.0,
+                is_closed=True,
+            )
+        ]
+
+        def loader(sym: str, _tf: str, _start_ms: int) -> list[Candle]:
+            if sym == "BTCUSDT":
+                return candles_hit_sl_then_bounce
+            if sym == "ETHUSDT":
+                return eth_candles_no_hit
+            return []
+
+        # Re-hidratar PaperTrader -> cierra BTCUSDT en SL aunque la vela 3 haya superado TP
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(initial_balance=10_000.0, risk_per_trade_pct=1.0),
+            publish=events.append,
+        )
+        closed_paper = paper.track_existing([paper_open], candles_loader=loader)
+        assert len(closed_paper) == 1
+        cp = closed_paper[0]
+        assert cp.exit_price == 49_800.0
+        assert cp.r_multiple == -1.0
+        assert "Cierre offline" in cp.notes
+        # MAE capturó el low de vela 2 (49_750 -> 250 / 200 = 1.25R) y MFE el high de vela 1 (50_150 -> 0.75R)
+        assert cp.mae_r is not None and abs(cp.mae_r - 1.25) < 1e-3
+        assert cp.mfe_r is not None and abs(cp.mfe_r - 0.75) < 1e-3
+        assert "BTCUSDT" not in paper.open_positions
+
+        # Re-hidratar ShadowTracker -> resuelve BTCUSDT en SL (ignora rebote posterior de vela 3)
+        st = ShadowTracker(repo=repo, publish=events.append)
+        resolved_sh = st.track_existing([shadow_open], candles_loader=loader)
+        assert len(resolved_sh) == 1
+        assert resolved_sh[0].hit_level == "SL"
+        assert resolved_sh[0].r_multiple == -1.0
+        assert st.open_count("BTCUSDT") == 0
+
+        # Re-hidratar ManualPositionWatcher -> ETHUSDT sigue abierta pero conserva worst=1970 y best=2060
+        watcher = ManualPositionWatcher(journal=journal, publish=events.append, auto_close_enabled=True)
+        closed_manual = watcher.track_existing([manual_open], candles_loader=loader)
+        assert closed_manual == []
+        assert len(watcher._open_manual) == 1
+        # Al cerrar después por TP (2080), los MAE/MFE reflejan lo ocurrido offline (MAE=0.75R, MFE=2.0R)
+        watcher.handle(
+            CandleUpdated(
+                candle=Candle(
+                    market=MarketType.CRYPTO,
+                    symbol="ETHUSDT",
+                    timeframe="15m",
+                    open_time_ms=t0_ms + 1_800_000,
+                    close_time_ms=t0_ms + 2_699_999,
+                    open=2_020.0,
+                    high=2_085.0,
+                    low=2_015.0,
+                    close=2_080.0,
+                    volume=60.0,
+                    is_closed=True,
+                ),
+                received_at_ms=t0_ms + 2_700_000,
+            )
+        )
+        repo.flush()
+        closed_eth = repo.get_trade(manual_open.trade_id)
+        assert closed_eth is not None and closed_eth.closed_at is not None
+        assert closed_eth.mae_r is not None and abs(closed_eth.mae_r - 0.75) < 1e-3
+        assert closed_eth.mfe_r is not None and closed_eth.mfe_r >= 2.0
+
+
+def test_fix3_autopilot_global_max_open_positions_blocks_alerts_and_sends_to_shadow(tmp_path: Path) -> None:
+    """Fix 3: Tope global max_open_positions bloquea nuevas entradas en Auto, alerta y registra en Sombra."""
+    from trader.domain.events import AutoPilotSignalSkipped
+
+    settings = load_settings()
+    metas = tuple(
+        GroupMetadata(
+            id=g.id,
+            name=g.name,
+            tier=g.tier,
+            target_regimes=g.target_regimes,
+            ideal_markets=g.ideal_markets,
+            min_timeframe=g.min_timeframe,
+            ideal_timeframes=g.ideal_timeframes,
+            requires_real_volume=g.requires_real_volume,
+            volume_fallback_for_forex=g.volume_fallback_for_forex,
+        )
+        for g in settings.strategies.groups
+    )
+
+    with SqliteStorageRepository(tmp_path / "fix3_cap.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(initial_balance=1_000.0, risk_per_trade_pct=1.0),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "fix3_cap.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            groups_metadata=metas,
+            config=AutoPilotConfig(max_open_positions=2),
+            publish=events.append,
+        )
+        auto.set_enabled(True)
+
+        def _sig(sym: str, price: float, sl: float, tp: float) -> SignalConfirmed:
+            return SignalConfirmed(
+                signal=SignalSnapshot(
+                    symbol=sym,
+                    timeframe="5m",
+                    stage=SignalStage.CONFIRMED,
+                    side=Side.BUY,
+                    confluences=4,
+                    max_confluences=4,
+                    price=price,
+                    timestamp_ms=1_700_000_000_000,
+                    indicators={"atr": price * 0.005, "stop_suggest": sl, "target_suggest": tp},
+                )
+            )
+
+        # Abrir 2 posiciones distintas (BTCUSDT y ETHUSDT) -> permitido (2/2)
+        auto.handle(_sig("BTCUSDT", 50_000.0, 49_700.0, 50_600.0))
+        auto.handle(_sig("ETHUSDT", 2_000.0, 1_980.0, 2_040.0))
+        assert len(paper.open_positions) == 2
+
+        # 3ª señal en SOLUSDT -> BLOQUEADA por cupo global 2/2, alerta emitida y enviada a ShadowTracker
+        auto.handle(_sig("SOLUSDT", 100.0, 99.0, 102.0))
+        assert len(paper.open_positions) == 2
+        assert "SOLUSDT" not in paper.open_positions
+        assert shadow.open_count("SOLUSDT") == 1
+
+        skipped = [e for e in events if isinstance(e, AutoPilotSignalSkipped)]
+        assert len(skipped) == 1
+        assert skipped[0].symbol == "SOLUSDT"
+        assert skipped[0].open_count == 2 and skipped[0].max_open == 2
+        assert "2/2" in skipped[0].reason
+
+
+def test_fix4_clean_rearm_resets_loss_streak_and_validated_insights_exit_warmup(tmp_path: Path) -> None:
+    """Fix 4: Rearmar Auto resetea racha sin tocar Drift; insights VALIDADO sacan al scorer de WARMUP."""
+    from trader.domain.journal.context import LearnedInsight
+
+    # Parte A: Rearme limpio tras Auto: FRENADO
+    settings = load_settings()
+    metas = tuple(
+        GroupMetadata(
+            id=g.id,
+            name=g.name,
+            tier=g.tier,
+            target_regimes=g.target_regimes,
+            ideal_markets=g.ideal_markets,
+            min_timeframe=g.min_timeframe,
+            ideal_timeframes=g.ideal_timeframes,
+            requires_real_volume=g.requires_real_volume,
+            volume_fallback_for_forex=g.volume_fallback_for_forex,
+        )
+        for g in settings.strategies.groups
+    )
+
+    with SqliteStorageRepository(tmp_path / "fix4_rearm.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(initial_balance=1_000.0, risk_per_trade_pct=1.0),
+            publish=events.append,
+        )
+        scorer = BayesianLogisticScorer(min_samples_calibrated=15)
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "fix4_rearm.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            groups_metadata=metas,
+            config=AutoPilotConfig(max_consecutive_losses=3),
+            publish=events.append,
+        )
+        auto.set_enabled(True)
+
+        # Simular 3 pérdidas seguidas -> Auto: FRENADO
+        for _ in range(3):
+            paper.open_autopilot_trade(
+                symbol="BTCUSDT",
+                timeframe="15m",
+                side=Side.BUY,
+                entry_price=50_000.0,
+                stop_loss=49_700.0,
+                take_profit=50_600.0,
+            )
+            paper.close_position("BTCUSDT", 49_700.0)
+            auto.handle(events[-1])
+        assert auto.braked and not auto.enabled and auto.consecutive_losses == 3
+
+        # Rearmar manualmente -> consecutive_losses vuelve a 0 (1 nueva pérdida NO vuelve a frenar)
+        auto.set_enabled(True)
+        assert auto.enabled and not auto.braked and auto.consecutive_losses == 0
+        paper.open_autopilot_trade(
+            symbol="BTCUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=50_000.0,
+            stop_loss=49_700.0,
+            take_profit=50_600.0,
+        )
+        paper.close_position("BTCUSDT", 49_700.0)
+        auto.handle(events[-1])
+        assert auto.enabled and not auto.braked and auto.consecutive_losses == 1
+
+    # Parte B: Semilla desde learned_insights VALIDADO sale de WARMUP; sin evidencia suficiente mantiene WARMUP
+    feat = SignalFeatures(
+        symbol="BTCUSDT",
+        timeframe="15m",
+        market=MarketType.CRYPTO,
+        strategy_group_id="impulso_rapido",
+        side=Side.BUY,
+        entry_price=50_000.0,
+        stop_loss=49_700.0,
+        take_profit=50_600.0,
+        regime="trending",
+        adx=28.0,
+        atr=200.0,
+        atr_pct=0.40,
+        mtf_aligned=True,
+        session="NY",
+        relative_volume=1.8,
+        rr_ratio=2.0,
+    )
+
+    # 1) Sin insights -> WARMUP
+    scorer_empty = BayesianLogisticScorer(min_samples_calibrated=15)
+    assert scorer_empty.score(feat).source == "warmup"
+
+    # 2) Con insight de muestra baja (oos_trades < 8) -> sigue en WARMUP
+    weak_insight = LearnedInsight(
+        symbol="BTCUSDT",
+        timeframe="15m",
+        strategy_group_id="impulso_rapido",
+        session="ALL",
+        regime="ALL",
+        verdict="VALIDADO",
+        study_trades=10,
+        oos_trades=5,
+        win_rate_oos=65.0,
+        profit_factor_oos=1.8,
+        expectancy_r_oos=0.45,
+        bayesian_r=0.30,
+        max_dd_oos=2.0,
+        mae_p75_atr=1.1,
+        mfe_p65_atr=2.0,
+        recommended_sl_atr=1.3,
+        recommended_rr=2.0,
+        updated_at=datetime.now(tz=UTC),
+    )
+    scorer_weak = BayesianLogisticScorer(min_samples_calibrated=15, insights=[weak_insight])
+    assert scorer_weak.score(feat).source == "warmup"
+
+    # 3) Con insight VALIDADO con evidencia real (study+oos >= 20 y oos >= 8) -> sale de WARMUP
+    strong_insight = LearnedInsight(
+        symbol="BTCUSDT",
+        timeframe="15m",
+        strategy_group_id="impulso_rapido",
+        session="ALL",
+        regime="ALL",
+        verdict="VALIDADO",
+        study_trades=32,
+        oos_trades=14,
+        win_rate_oos=64.0,
+        profit_factor_oos=1.9,
+        expectancy_r_oos=0.52,
+        bayesian_r=0.40,
+        max_dd_oos=2.5,
+        mae_p75_atr=1.15,
+        mfe_p65_atr=2.1,
+        recommended_sl_atr=1.35,
+        recommended_rr=2.0,
+        updated_at=datetime.now(tz=UTC),
+    )
+    scorer_seeded = BayesianLogisticScorer(min_samples_calibrated=15, insights=[strong_insight])
+    scored = scorer_seeded.score(feat)
+    assert scored.source == "bayesian"
+    assert scored.confidence == "Calibrado"
+    assert scored.sample_size >= 15
+    assert scored.suggested_action == "OPERAR"

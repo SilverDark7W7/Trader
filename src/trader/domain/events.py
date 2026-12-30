@@ -192,6 +192,17 @@ class AutoPilotGroupSwitched:
 
 
 @dataclass(frozen=True, slots=True)
+class AutoPilotSignalSkipped:
+    """Señal 4/4 omitida por Auto (por ej. cupo global lleno) y enviada a Modo Sombra."""
+
+    symbol: str
+    timeframe: str
+    reason: str
+    open_count: int = 0
+    max_open: int = 3
+
+
+@dataclass(frozen=True, slots=True)
 class TuningProposalCreated:
     """Nueva propuesta supervisada lista para aprobación humana (nunca muta YAML)."""
 
