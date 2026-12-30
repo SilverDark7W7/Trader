@@ -1875,3 +1875,61 @@ def test_bloque1_ui_settings_friction_correlation_cooldown_be_trailing_alerts_an
         assert ms.width() <= 1150, f"Ancho mínimo excedido ({ms.width()}) con {big_px}px"
         assert ms.height() <= 600, f"Alto mínimo excedido ({ms.height()}) con {big_px}px"
     dash.close()
+
+
+def test_journal_widget_cognitive_tabs_and_explicit_button_feedback(tmp_path: Path) -> None:
+    """Diario cognitivo: 3 pestañas ordenadas, paneles secundarios colapsables y feedback visual en cada botón."""
+    from trader.adapters.storage.sqlite import SqliteStorageRepository
+    from trader.adapters.ui.journal_widget import JournalWidget
+    from trader.application.journal_service import JournalService
+    from trader.config import UiPreferences
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+    vm.watchlist_prices["BTCUSDT"] = 50_000.0
+    status_msgs: list[str] = []
+    vm.status_message.connect(status_msgs.append)
+
+    with SqliteStorageRepository(tmp_path / "journal_ux.db") as repo:
+        svc = JournalService(repo=repo, default_error_tags=["FOMO", "Moví el SL"])
+        jw = JournalWidget(svc, vm)
+
+        # 1) 3 sub-pestañas claras y formulario manual + capturas vacías colapsados por defecto
+        assert jw._tabs.count() == 3
+        assert jw._quick_trade_bar.isHidden()
+        assert jw._thumbs_container.isHidden()
+
+        # Desplegar registro manual en 1 clic
+        jw._btn_toggle_quick_trade.setChecked(True)
+        assert not jw._quick_trade_bar.isHidden()
+
+        # 2) Guardar evaluación vacía avisa en ámbar en vez de no hacer nada
+        jw._txt_reflection.clear()
+        jw._on_save_daily_review()
+        assert not jw._feedback_banner.isHidden()
+        assert "Escribe una breve reflexión" in jw._feedback_banner.text()
+
+        # 3) Escribir evaluación y guardar -> confirma en banner verde, estado, botón, barra inferior y SQLite
+        jw._txt_reflection.setPlainText("Probando modo Auto en 15m con disciplina.")
+        jw._on_save_daily_review()
+        assert not jw._feedback_banner.isHidden()
+        assert "Evaluación del día guardada" in jw._feedback_banner.text()
+        assert "Guardada hoy" in jw._lbl_review_status.text()
+        assert "guardada" in jw._btn_save_day.text().lower()
+        assert any("Evaluación del día guardada" in m for m in status_msgs)
+
+        # 4) Registrar operación manual y auditar -> confirma en banner y estado de auditoría
+        jw._prefill_from_market()
+        assert "Precios cargados" in jw._feedback_banner.text()
+        jw._on_open_trade()
+        assert "Operación manual registrada" in jw._feedback_banner.text()
+        jw._on_save_audit()
+        assert "Auditoría guardada" in jw._feedback_banner.text()
+        assert "Guardada" in jw._lbl_audit_status.text()
+
+        # 5) Montado en DashboardWindow conserva minimumSizeHint <= 1150x600 a 22px
+        dash = DashboardWindow(vm, ["BTCUSDT"], ["1m", "5m", "15m"], journal_widget=jw)
+        dash.apply_preferences(UiPreferences(font_size=22))
+        ms = dash.minimumSizeHint()
+        assert ms.width() <= 1150 and ms.height() <= 600
+        dash.close()
