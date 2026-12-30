@@ -36,6 +36,7 @@ from trader.domain.events import (
 )
 from trader.domain.learning.models import DriftStatus, SignalScore
 from trader.domain.journal.context import normalize_origin
+from trader.domain.journal.levels import validate_sl_tp
 from trader.domain.latency import candle_countdown_ms
 from trader.domain.models import (
     Candle,
@@ -208,26 +209,46 @@ class MarketViewModel(QObject):
                 self._planned_levels.pop(key, None)
 
     def active_levels_info(self) -> tuple[float | None, float | None, float | None, bool]:
-        """Devuelve (entry, sl, tp, is_open_position) priorizando posición abierta."""
+        """Devuelve (entry, sl, tp, is_open_position) priorizando posición abierta y validando lado."""
         pos = self._open_positions.get(self.active_symbol)
         if pos is not None:
             return pos.entry_price, pos.stop_loss, pos.take_profit, True
+
         sig = self.signal
-        pref_side = sig.side if (sig is not None and sig.side is not None) else Side.BUY
-        planned = self._planned_levels.get((self.active_symbol, pref_side))
-        if planned is None:
-            other = Side.SELL if pref_side is Side.BUY else Side.BUY
-            planned = self._planned_levels.get((self.active_symbol, other))
-        if planned is not None:
-            live_p = self.watchlist_prices.get(
-                self.active_symbol, sig.price if sig is not None else 0.0
-            )
-            if live_p > 0.0:
-                return live_p, planned[0], planned[1], False
-        if sig is not None and sig.stage in {SignalStage.PREPARING, SignalStage.CONFIRMED}:
+        live_p = self.watchlist_prices.get(
+            self.active_symbol, sig.price if sig is not None else 0.0
+        )
+        has_active_sig = (
+            sig is not None
+            and sig.stage in {SignalStage.PREPARING, SignalStage.CONFIRMED}
+            and sig.side is not None
+        )
+
+        # Limpiar niveles pre-operación caducados si el precio ya los atravesó
+        if live_p > 0.0:
+            for check_side in (Side.BUY, Side.SELL):
+                cand = self._planned_levels.get((self.active_symbol, check_side))
+                if cand is not None and not validate_sl_tp(check_side, live_p, cand[0], cand[1]).valid:
+                    self._planned_levels.pop((self.active_symbol, check_side), None)
+
+        if has_active_sig:
+            assert sig is not None and sig.side is not None
+            # Con señal activa, SOLO usar planned_levels si coinciden con el mismo lado y siguen vigentes
+            # (y si Auto está encendido, priorizar los niveles dinámicos frescos de la señal)
+            if not self.autopilot_enabled:
+                planned = self._planned_levels.get((self.active_symbol, sig.side))
+                if planned is not None and live_p > 0.0:
+                    return live_p, planned[0], planned[1], False
             sl = sig.indicators.get("stop_suggest")
             tp = sig.indicators.get("target_suggest")
             return sig.price, sl, tp, False
+
+        # Sin señal activa: mostrar planned_levels manuales vigentes si existen
+        for check_side in (Side.BUY, Side.SELL):
+            planned = self._planned_levels.get((self.active_symbol, check_side))
+            if planned is not None and live_p > 0.0:
+                return live_p, planned[0], planned[1], False
+
         return None, None, None, False
 
     def active_price_levels(self) -> tuple[float | None, float | None, float | None]:

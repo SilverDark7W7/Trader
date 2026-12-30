@@ -1475,6 +1475,26 @@ def test_phase4_ui_autopilot_criterio_ia_learning_tab_settings_and_min_size(tmp_
         )
         assert "FRENADO" in dash._btn_autopilot.text()
 
+        # 1b) Niveles planeados viejos de un lado opuesto o atravesados por el precio se descartan automáticamente
+        # (nunca deja SL y TP ambos por encima de una señal de VENTA ni pisa sugerencias dinámicas en modo Auto)
+        vm.watchlist_prices["BTCUSDT"] = 47_784.0
+        vm.set_planned_levels("BTCUSDT", Side.BUY, 47_912.79, 48_449.97)
+        vm.signal = SignalSnapshot(
+            symbol="BTCUSDT",
+            timeframe="15m",
+            stage=SignalStage.PREPARING,
+            side=Side.SELL,
+            confluences=3,
+            max_confluences=4,
+            price=47_784.0,
+            timestamp_ms=1_700_000_000_000,
+            indicators={"stop_suggest": 47_925.0, "target_suggest": 47_500.0},
+        )
+        entry_v, sl_v, tp_v, is_pos_v = vm.active_levels_info()
+        assert not is_pos_v
+        assert sl_v == 47_925.0 and tp_v == 47_500.0 and entry_v == 47_784.0
+        assert vm.planned_levels_for("BTCUSDT", Side.BUY) is None
+
         # 2) Tarjeta Criterio IA muestra P(TP), badge y Top 3 razones (+/-)
         score = SignalScore(
             probability_tp=0.64,
