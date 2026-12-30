@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -43,6 +44,7 @@ class SettingsWidget(QWidget):
     test_sound_requested = Signal()
     reset_gym_requested = Signal()
     reset_learning_requested = Signal()
+    apply_paper_balance_requested = Signal(float, float)
 
     def __init__(
         self,
@@ -235,8 +237,47 @@ class SettingsWidget(QWidget):
 
         # Sección 2b: Membrana Adaptativa y Auto (Solo Paper) — Fase 4
         sec_auto, sec_auto_lay = self._make_section(
-            "Membrana Adaptativa y Auto (Solo Paper — Fase 4)", "strategy", ACCENT_CYAN
+            "Paper Trading, Membrana Adaptativa y Auto (Solo Paper)", "strategy", ACCENT_CYAN
         )
+        paper_row = QHBoxLayout()
+        paper_row.setSpacing(10)
+        paper_row.addWidget(QLabel("Capital virtual Paper:"))
+        self._spin_paper_balance = QDoubleSpinBox()
+        self._spin_paper_balance.setRange(10.0, 10_000_000.0)
+        self._spin_paper_balance.setDecimals(2)
+        self._spin_paper_balance.setSingleStep(100.0)
+        self._spin_paper_balance.setPrefix("$")
+        self._spin_paper_balance.setMinimumWidth(140)
+        self._spin_paper_balance.setToolTip(
+            "Elige el capital virtual con el que quieres practicar en Paper Trading (ej. $100, $500, $1,000)."
+        )
+        self._spin_paper_balance.valueChanged.connect(self._emit_live)
+        paper_row.addWidget(self._spin_paper_balance)
+
+        paper_row.addSpacing(8)
+        paper_row.addWidget(QLabel("Riesgo/operación:"))
+        self._spin_paper_risk = QDoubleSpinBox()
+        self._spin_paper_risk.setRange(0.1, 25.0)
+        self._spin_paper_risk.setDecimals(1)
+        self._spin_paper_risk.setSingleStep(0.5)
+        self._spin_paper_risk.setSuffix(" %")
+        self._spin_paper_risk.setToolTip("Porcentaje del balance Paper arriesgado en cada operación.")
+        self._spin_paper_risk.valueChanged.connect(self._emit_live)
+        paper_row.addWidget(self._spin_paper_risk)
+
+        self._btn_apply_paper = QPushButton(" Aplicar balance ahora")
+        self._btn_apply_paper.setIcon(app_icon("paper", COLOR_GREEN))
+        self._btn_apply_paper.setStyleSheet(
+            f"background-color: rgba(16, 185, 129, 0.18); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; font-weight: 800; padding: 5px 10px;"
+        )
+        self._btn_apply_paper.setToolTip(
+            "Fija de inmediato el balance actual de Paper Trading a esta cantidad y la guarda en tus preferencias."
+        )
+        self._btn_apply_paper.clicked.connect(self._on_apply_paper_balance)
+        paper_row.addWidget(self._btn_apply_paper)
+        paper_row.addStretch(1)
+        sec_auto_lay.addLayout(paper_row)
         auto_row1 = QHBoxLayout()
         auto_row1.setSpacing(12)
         auto_row1.addWidget(QLabel("Umbral mínimo de probabilidad Auto:"))
@@ -446,6 +487,8 @@ class SettingsWidget(QWidget):
             self._spin_auto_prob.setValue(int(round(clean.auto_min_probability * 100)))
             self._spin_auto_losses.setValue(clean.auto_max_consecutive_losses)
             self._chk_auto_playbook_switch.setChecked(clean.auto_allow_playbook_switch)
+            self._spin_paper_balance.setValue(clean.paper_initial_balance)
+            self._spin_paper_risk.setValue(clean.paper_risk_per_trade_pct)
             self._update_preset_checks(clean.font_size)
         finally:
             self._building = prev_building
@@ -470,6 +513,8 @@ class SettingsWidget(QWidget):
             auto_min_probability=self._spin_auto_prob.value() / 100.0,
             auto_max_consecutive_losses=self._spin_auto_losses.value(),
             auto_allow_playbook_switch=self._chk_auto_playbook_switch.isChecked(),
+            paper_initial_balance=self._spin_paper_balance.value(),
+            paper_risk_per_trade_pct=self._spin_paper_risk.value(),
         ).normalized()
 
     def _update_preset_checks(self, px: int) -> None:
@@ -581,5 +626,19 @@ class SettingsWidget(QWidget):
         self._show_feedback(
             f"✓ Pesos de aprendizaje reiniciados para {symbol} {timeframe} "
             f"({deleted_rows} registros limpiados; Diario intacto).",
+            color=COLOR_GREEN,
+        )
+
+    def _on_apply_paper_balance(self) -> None:
+        bal = self._spin_paper_balance.value()
+        risk = self._spin_paper_risk.value()
+        self.apply_paper_balance_requested.emit(bal, risk)
+        self._flash_button(
+            self._btn_apply_paper,
+            " ✓ ¡Balance aplicado!",
+            " Aplicar balance ahora",
+        )
+        self._show_feedback(
+            f"✓ Balance Paper actualizado a ${bal:,.2f} (riesgo {risk:.1f}% por operación).",
             color=COLOR_GREEN,
         )

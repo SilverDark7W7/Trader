@@ -1508,18 +1508,23 @@ def test_phase4_ui_autopilot_criterio_ia_learning_tab_settings_and_min_size(tmp_
         bt_widget.refresh_learning_panel()
         assert bt_widget._proposals_container.count() >= 1
 
-        # 4) Configuración expone parámetros Auto y botón reiniciar pesos
+        # 4) Configuración expone parámetros Auto, capital/riesgo Paper y botón reiniciar pesos
         prefs = UiPreferences(
             auto_min_probability=0.60,
             auto_max_consecutive_losses=4,
             auto_allow_playbook_switch=False,
+            paper_initial_balance=500.0,
+            paper_risk_per_trade_pct=2.5,
         )
         dash._settings_widget.load_preferences(prefs)
         cur_p = dash._settings_widget.current_preferences()
         assert cur_p.auto_min_probability == 0.60
         assert cur_p.auto_max_consecutive_losses == 4
         assert cur_p.auto_allow_playbook_switch is False
+        assert cur_p.paper_initial_balance == 500.0
+        assert cur_p.paper_risk_per_trade_pct == 2.5
         assert hasattr(dash._settings_widget, "_btn_reset_learning")
+        assert hasattr(dash._settings_widget, "_btn_apply_paper")
 
         # 5) Invariante X11/Windows intacto: minimumSizeHint <= 1150x600 incluso a 22px
         for big_px in (18, 22):

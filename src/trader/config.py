@@ -152,6 +152,8 @@ class UiPreferences:
     auto_max_consecutive_losses: int = 3
     auto_allow_playbook_switch: bool = True
     recalibrate_every_n_trades: int = 25
+    paper_initial_balance: float = 10_000.0
+    paper_risk_per_trade_pct: float = 1.0
 
     def active_group_for(self, market_value: str) -> str:
         return (
@@ -215,6 +217,8 @@ class UiPreferences:
             auto_max_consecutive_losses=max(1, min(10, int(self.auto_max_consecutive_losses))),
             auto_allow_playbook_switch=bool(self.auto_allow_playbook_switch),
             recalibrate_every_n_trades=max(5, min(200, int(self.recalibrate_every_n_trades))),
+            paper_initial_balance=max(10.0, min(10_000_000.0, float(self.paper_initial_balance))),
+            paper_risk_per_trade_pct=max(0.1, min(25.0, float(self.paper_risk_per_trade_pct))),
         )
 
 
@@ -294,6 +298,12 @@ def load_ui_preferences(path: Path) -> UiPreferences:
                     "recalibrate_every_n_trades",
                     defaults.recalibrate_every_n_trades,
                 )
+            ),
+            paper_initial_balance=float(
+                raw.get("paper_initial_balance", defaults.paper_initial_balance)
+            ),
+            paper_risk_per_trade_pct=float(
+                raw.get("paper_risk_per_trade_pct", defaults.paper_risk_per_trade_pct)
             ),
         ).normalized()
     except (OSError, ValueError, TypeError):

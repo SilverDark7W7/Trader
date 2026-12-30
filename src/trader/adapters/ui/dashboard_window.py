@@ -166,6 +166,7 @@ class DashboardWindow(QMainWindow):
     request_reset_gym = Signal()
     request_toggle_autopilot = Signal(bool)
     request_reset_learning = Signal()
+    request_apply_paper_balance = Signal(float, float)
 
     def __init__(
         self,
@@ -286,6 +287,9 @@ class DashboardWindow(QMainWindow):
         self._settings_widget.test_sound_requested.connect(self.request_test_sound.emit)
         self._settings_widget.reset_gym_requested.connect(self.request_reset_gym.emit)
         self._settings_widget.reset_learning_requested.connect(self.request_reset_learning.emit)
+        self._settings_widget.apply_paper_balance_requested.connect(
+            self.request_apply_paper_balance.emit
+        )
 
         self._pages = QStackedWidget()
         self._pages.setMinimumSize(0, 0)

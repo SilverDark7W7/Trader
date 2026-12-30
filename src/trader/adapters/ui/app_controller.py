@@ -158,8 +158,8 @@ def run_desktop_ui(
     paper_trader = PaperTrader(
         journal=journal_service,
         config=PaperAccountConfig(
-            initial_balance=settings.paper_trading.initial_balance,
-            risk_per_trade_pct=settings.paper_trading.risk_per_trade_pct,
+            initial_balance=ui_prefs.paper_initial_balance,
+            risk_per_trade_pct=ui_prefs.paper_risk_per_trade_pct,
             auto_execute_signals=settings.paper_trading.auto_execute_signals,
         ),
         market=market,
@@ -558,12 +558,38 @@ def run_desktop_ui(
             f"Pesos de aprendizaje reiniciados para {sym} {tf} ({deleted} registros)."
         )
 
+    def apply_paper_balance(balance: float, risk_pct: float) -> None:
+        from dataclasses import replace
+
+        paper_trader.update_account(
+            initial_balance=balance,
+            risk_per_trade_pct=risk_pct,
+            reset_balance=True,
+        )
+        updated = replace(
+            prefs_holder[0],
+            paper_initial_balance=balance,
+            paper_risk_per_trade_pct=risk_pct,
+        ).normalized()
+        prefs_holder[0] = updated
+        save_ui_preferences(updated, settings.storage.ui_preferences_path)
+        dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
+        vm.status_message.emit(
+            f"Capital Paper actualizado a ${paper_trader.balance:,.2f} (riesgo {risk_pct:.1f}%)."
+        )
+
     def apply_live_preferences(new_prefs: UiPreferences) -> None:
         overlay.apply_preferences(new_prefs)
         position_monitor.apply_font_size(new_prefs.font_size)
         sound.enabled = new_prefs.sound_enabled
         position_watcher.auto_close_enabled = new_prefs.auto_close_manual_sl_tp
         learning_service.set_recalibrate_interval(new_prefs.recalibrate_every_n_trades)
+        paper_trader.update_account(
+            initial_balance=new_prefs.paper_initial_balance,
+            risk_per_trade_pct=new_prefs.paper_risk_per_trade_pct,
+            reset_balance=not bool(paper_trader.open_positions),
+        )
+        dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
         autopilot.update_config(
             AutoPilotConfig(
                 min_probability=new_prefs.auto_min_probability,
@@ -783,6 +809,7 @@ def run_desktop_ui(
     dashboard.request_reset_gym.connect(reset_gym)
     dashboard.request_toggle_autopilot.connect(toggle_autopilot)
     dashboard.request_reset_learning.connect(reset_learning)
+    dashboard.request_apply_paper_balance.connect(apply_paper_balance)
     backtest_widget.proposal_approved.connect(apply_approved_proposal)
     history_bridge.autopilot_group_switch.connect(switch_group, Qt.ConnectionType.QueuedConnection)
 

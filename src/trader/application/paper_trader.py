@@ -69,6 +69,24 @@ class PaperTrader:
     def open_positions(self) -> dict[str, TradeRecord]:
         return {sym: pos.trade for sym, pos in self._open_positions.items()}
 
+    def update_account(
+        self,
+        *,
+        initial_balance: float,
+        risk_per_trade_pct: float,
+        reset_balance: bool = False,
+    ) -> None:
+        """Actualiza capital virtual y % de riesgo por operación en Paper Trading."""
+        bal = max(10.0, min(10_000_000.0, float(initial_balance)))
+        risk = max(0.1, min(25.0, float(risk_per_trade_pct)))
+        self._cfg = PaperAccountConfig(
+            initial_balance=bal,
+            risk_per_trade_pct=risk,
+            auto_execute_signals=self._cfg.auto_execute_signals,
+        )
+        if reset_balance:
+            self.balance = bal
+
     def open_manual(
         self,
         *,
