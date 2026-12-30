@@ -264,6 +264,18 @@ class JournalService:
         if extra_note.strip() and extra_note.strip() not in merged_notes:
             merged_notes = f"{merged_notes}\n{extra_note.strip()}".strip()
 
+        est_fee_usd = 0.0
+        if fee_bps_per_side > 0.0 or spread_bps > 0.0:
+            from trader.domain.journal.metrics import compute_friction_r
+
+            _fp, fr_r = compute_friction_r(
+                existing.entry_price,
+                orig_sl,
+                fee_bps_per_side=fee_bps_per_side,
+                spread_bps=spread_bps,
+            )
+            est_fee_usd = round(max(0.0, fr_r * float(risk_amount)), 6)
+
         updated = replace(
             existing,
             closed_at=closed_at or datetime.now(tz=UTC),
@@ -276,6 +288,7 @@ class JournalService:
             mfe_atr=mfe_atr,
             mae_r=mae_r,
             mfe_r=mfe_r,
+            estimated_fee_usd=est_fee_usd,
         )
         self._repo.save_trade(updated)
         self._publish(TradeClosed(trade=updated))

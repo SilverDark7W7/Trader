@@ -154,6 +154,7 @@ class TradeRecord:
     mfe_atr: float | None = None
     mae_r: float | None = None
     mfe_r: float | None = None
+    estimated_fee_usd: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

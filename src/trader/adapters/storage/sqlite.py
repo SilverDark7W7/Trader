@@ -204,6 +204,7 @@ _TRADE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("mfe_atr", "REAL"),
     ("mae_r", "REAL"),
     ("mfe_r", "REAL"),
+    ("estimated_fee_usd", "REAL NOT NULL DEFAULT 0.0"),
 )
 
 _TRADE_SELECT_COLS = """
@@ -213,7 +214,7 @@ _TRADE_SELECT_COLS = """
     before_screenshot, after_screenshot, indicators_json,
     strategy_group_id, regime, adx, atr_pct, mtf_trend,
     mtf_aligned, session, hour_utc, has_real_volume,
-    mae_atr, mfe_atr, mae_r, mfe_r
+    mae_atr, mfe_atr, mae_r, mfe_r, estimated_fee_usd
 """
 
 
@@ -299,6 +300,7 @@ class SqliteStorageRepository(SqliteCandleCache):
             trade.mfe_atr,
             trade.mae_r,
             trade.mfe_r,
+            float(trade.estimated_fee_usd),
         )
 
         def _write(conn: sqlite3.Connection) -> None:
@@ -311,10 +313,10 @@ class SqliteStorageRepository(SqliteCandleCache):
                     before_screenshot, after_screenshot, indicators_json,
                     strategy_group_id, regime, adx, atr_pct, mtf_trend,
                     mtf_aligned, session, hour_utc, has_real_volume,
-                    mae_atr, mfe_atr, mae_r, mfe_r
+                    mae_atr, mfe_atr, mae_r, mfe_r, estimated_fee_usd
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 params,
@@ -380,6 +382,7 @@ class SqliteStorageRepository(SqliteCandleCache):
             mfe_atr=float(row[29]) if row[29] is not None else None,
             mae_r=float(row[30]) if row[30] is not None else None,
             mfe_r=float(row[31]) if row[31] is not None else None,
+            estimated_fee_usd=float(row[32]) if len(row) > 32 and row[32] is not None else 0.0,
         )
 
     def get_trade(self, trade_id: str) -> TradeRecord | None:

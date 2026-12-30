@@ -32,8 +32,10 @@ from trader.domain.trading.broker_rules import (
     InstrumentSpec,
     OrderValidationResult,
     default_instrument_spec,
+    round_sl_to_tick,
     validate_and_size_order,
 )
+from trader.ports.broker import InstrumentSpecProvider
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,10 +92,12 @@ class PaperTrader:
         config: PaperAccountConfig | None = None,
         market: MarketType = MarketType.CRYPTO,
         publish: Callable[[object], None] | None = None,
+        spec_provider: InstrumentSpecProvider | None = None,
     ) -> None:
         self._journal = journal
         self._cfg = config or PaperAccountConfig()
         self._publish = publish or (lambda _evt: None)
+        self._spec_provider = spec_provider
         self.market = market
         self.enabled: bool = True
         self.delegated_to_autopilot: bool = False
@@ -121,6 +125,7 @@ class PaperTrader:
         return max(0.0, round(self.balance - self.used_margin, 6))
 
     def _effective_broker_rules(self, market: MarketType) -> BrokerAccountRules:
+        fee_bps, spread_bps = self._effective_friction_bps(market)
         if market is MarketType.FOREX and self._cfg.broker_profile != "forex_cfd":
             fx_prof = BROKER_PROFILES["forex_cfd"]
             return BrokerAccountRules(
@@ -128,12 +133,41 @@ class PaperTrader:
                 allow_short=fx_prof.allow_short,
                 min_notional_usd=fx_prof.min_notional_usd,
                 min_sl_pct=fx_prof.min_sl_pct,
+                profile="forex_cfd",
+                fee_bps_per_side=0.0,
+                spread_bps=spread_bps or fx_prof.spread_bps,
             )
         return BrokerAccountRules(
             max_leverage=self._cfg.max_leverage,
             allow_short=self._cfg.allow_short,
             min_notional_usd=self._cfg.min_notional_usd,
             min_sl_pct=self._cfg.min_sl_pct,
+            profile=self._cfg.broker_profile,
+            fee_bps_per_side=fee_bps,
+            spread_bps=spread_bps,
+        )
+
+    def _resolve_spec(
+        self,
+        symbol: str,
+        market: MarketType,
+        *,
+        reference_price: float = 0.0,
+        min_notional_override: float | None = None,
+    ) -> InstrumentSpec:
+        if self._spec_provider is not None:
+            return self._spec_provider.get_spec(
+                symbol,
+                market,
+                profile=self._cfg.broker_profile,
+                reference_price=reference_price,
+                min_notional_override=min_notional_override,
+            )
+        return default_instrument_spec(
+            symbol,
+            market,
+            reference_price=reference_price,
+            min_notional_override=min_notional_override,
         )
 
     def validate_order(
@@ -150,7 +184,7 @@ class PaperTrader:
     ) -> OrderValidationResult:
         """Valida y normaliza una orden Paper bajo reglas reales de broker (O(1), < 1 µs)."""
         rules = self._effective_broker_rules(market)
-        inst = spec or default_instrument_spec(
+        inst = spec or self._resolve_spec(
             symbol,
             market,
             reference_price=entry_price,
@@ -651,10 +685,24 @@ class PaperTrader:
             breakeven_applied=pos.breakeven_applied,
         )
         if action.new_sl is not None:
+            inst = self._resolve_spec(t.symbol, t.market, reference_price=t.entry_price)
+            snapped_sl = round_sl_to_tick(
+                action.new_sl,
+                inst.tick_size,
+                t.side,
+                conservative_favor=(action.kind == "BREAKEVEN"),
+            )
+            # Asegurar mejora estricta tras redondeo al tick_size (jamás mover en contra)
+            improved = (
+                (t.side is Side.BUY and snapped_sl > t.stop_loss + 1e-12)
+                or (t.side is Side.SELL and snapped_sl < t.stop_loss - 1e-12)
+            )
+            if not improved:
+                return
             try:
                 updated, _note = self._journal.update_trade_levels(
                     t.trade_id,
-                    stop_loss=action.new_sl,
+                    stop_loss=snapped_sl,
                     take_profit=t.take_profit,
                     lock_sl_widening=True,
                     extra_note=action.reason,

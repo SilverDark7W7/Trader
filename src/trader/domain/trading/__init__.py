@@ -6,8 +6,10 @@ from trader.domain.trading.broker_rules import (
     BrokerProfileSpec,
     InstrumentSpec,
     OrderValidationResult,
+    SizedOrder,
     default_instrument_spec,
     profile_spec_for,
+    round_sl_to_tick,
     validate_and_size_order,
 )
 
@@ -17,7 +19,9 @@ __all__ = [
     "BrokerProfileSpec",
     "InstrumentSpec",
     "OrderValidationResult",
+    "SizedOrder",
     "default_instrument_spec",
     "profile_spec_for",
+    "round_sl_to_tick",
     "validate_and_size_order",
 ]

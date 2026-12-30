@@ -286,3 +286,113 @@ def test_min_notional_min_sl_and_strict_floor_rounding_step_and_tick() -> None:
     assert too_small.accepted is False
     assert too_small.reject_code == "below_min_notional"
     assert "menor al mínimo del broker" in too_small.reason
+
+
+def test_sized_order_exchange_info_parser_tick_snapped_autobe_and_sqlite_fee_persistence(tmp_path: Path) -> None:
+    """Paridad 1:1: SizedOrder completo, parseo exchangeInfo, caché disco, Auto-BE redondeado a tick_size y estimated_fee_usd en SQLite."""
+    from trader.adapters.feeds.instrument_specs import (
+        BinanceInstrumentSpecProvider,
+        parse_binance_exchange_info_specs,
+    )
+    from trader.domain.events import PositionPriceTick
+
+    # 1) Parseo de payload público Binance exchangeInfo (Spot/Futures)
+    fake_payload = {
+        "symbols": [
+            {
+                "symbol": "SOLUSDT",
+                "status": "TRADING",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.0500"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.1000", "minQty": "0.1000"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
+                ],
+            },
+            {
+                "symbol": "PAUSEDUSDT",
+                "status": "BREAK",
+                "filters": [],
+            },
+        ]
+    }
+    parsed = parse_binance_exchange_info_specs(fake_payload)
+    assert set(parsed.keys()) == {"SOLUSDT"}
+    assert parsed["SOLUSDT"].tick_size == pytest.approx(0.05)
+    assert parsed["SOLUSDT"].step_size == pytest.approx(0.1)
+    assert parsed["SOLUSDT"].min_notional_usd == pytest.approx(5.0)
+
+    # 2) Caché en memoria + disco + integración con PaperTrader y SizedOrder
+    cache_file = tmp_path / "specs_cache.json"
+    provider = BinanceInstrumentSpecProvider(cache_path=cache_file)
+    provider.inject_specs(parsed, profile="crypto_futures")
+    provider._save_disk_cache()
+
+    reloaded_provider = BinanceInstrumentSpecProvider(cache_path=cache_file)
+    sp = reloaded_provider.get_spec("SOLUSDT", MarketType.CRYPTO, profile="crypto_futures")
+    assert sp.tick_size == pytest.approx(0.05) and sp.step_size == pytest.approx(0.1)
+
+    with SqliteStorageRepository(tmp_path / "parity.db") as repo:
+        journal = JournalService(repo=repo)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=1_000.0,
+                risk_per_trade_pct=1.0,
+                fee_bps_per_side=5.0,
+                spread_bps=2.0,  # 12 bps total = 0.0012
+                broker_profile="crypto_futures",
+                max_leverage=5.0,
+                allow_short=True,
+                min_notional_usd=5.0,
+                min_sl_pct=0.15,
+                auto_breakeven_enabled=True,
+                auto_breakeven_trigger_r=1.2,
+                auto_trailing_enabled=False,
+            ),
+            market=MarketType.CRYPTO,
+            spec_provider=reloaded_provider,
+        )
+
+        val = paper.validate_order(
+            market=MarketType.CRYPTO,
+            symbol="SOLUSDT",
+            side=Side.BUY,
+            entry_price=100.02,  # -> 100.00 (tick 0.05)
+            stop_loss=99.01,     # -> 99.00 (tick 0.05)
+            take_profit=102.02,  # -> 102.00 (tick 0.05)
+        )
+        assert val.accepted and val.order is not None
+        so = val.order
+        assert so.entry == pytest.approx(100.0)
+        assert so.sl == pytest.approx(99.0)
+        assert so.tp == pytest.approx(102.0)
+        assert so.qty == pytest.approx(10.0)
+        assert so.notional_usd == pytest.approx(1_000.0)
+        assert so.required_margin_usd == pytest.approx(200.0)
+        assert so.friction_pct == pytest.approx(0.0012)
+        assert so.friction_r == pytest.approx(0.12)
+        assert so.estimated_fee_usd == pytest.approx(1.20)
+
+        # Abrir y subir a +1.3R -> Auto-BE neto = 100.0 * 1.0012 = 100.12 -> redondeado favorablemente a tick 0.05 => 100.15!
+        opened = paper.open_manual(
+            market=MarketType.CRYPTO,
+            symbol="SOLUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=100.02,
+            stop_loss=99.01,
+            take_profit=102.02,
+        )
+        assert opened is not None
+        paper.handle(PositionPriceTick("SOLUSDT", 101.30, 101.30, 100.50, 1_700_000_010_000))
+        be_sl = paper.open_positions["SOLUSDT"].stop_loss
+        assert be_sl == pytest.approx(100.15)  # múltiplo exacto de tick_size=0.05, >= 100.12 para cubrir comisión!
+
+        # Cerrar en TP y verificar persistencia de estimated_fee_usd en SQLite
+        closed = paper.close_position("SOLUSDT", 102.00)
+        assert closed is not None
+        repo.flush()
+        stored = repo.get_trade(closed.trade_id)
+        assert stored is not None
+        assert stored.estimated_fee_usd == pytest.approx(1.20, abs=0.01)
+

@@ -1,13 +1,14 @@
 """Validador y normalizador puro de reglas reales de broker para Paper Trading (O(1), < 1 µs).
 
-Garantiza que ninguna operación abierta en Paper (manual o Auto) sea imposible de ejecutar en
-un broker real con el mismo capital, apalancamiento, mínimos nocionales, step_size y tick_size.
+Paridad matemática 1:1 con broker real: SizedOrder, redondeo exacto con Decimal en tick_size
+y step_size (siempre hacia abajo en cantidad), margen libre reservado, apalancamiento, mínimos
+nocionales y fricción neta (comisiones + spread).
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
 
 from trader.domain.models import MarketType, Side
 
@@ -66,7 +67,7 @@ def profile_spec_for(profile_id: str) -> BrokerProfileSpec | None:
 
 @dataclass(frozen=True, slots=True)
 class InstrumentSpec:
-    """Especificación de contrato/exchange (preparada para cargarse desde la API real en el futuro)."""
+    """Especificación de contrato/exchange (cargable desde exchangeInfo público o fallback)."""
 
     symbol: str
     market: MarketType
@@ -84,6 +85,28 @@ class BrokerAccountRules:
     allow_short: bool = True
     min_notional_usd: float = 5.0
     min_sl_pct: float = 0.15  # porcentaje (0.15 => 0.15%)
+    profile: str = "crypto_futures"
+    fee_bps_per_side: float = 0.0
+    spread_bps: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class SizedOrder:
+    """Orden normalizada 1:1 lista para ejecución en Paper hoy o API real mañana."""
+
+    symbol: str
+    side: Side
+    qty: float
+    entry: float
+    sl: float
+    tp: float
+    notional_usd: float
+    required_margin_usd: float
+    risk_usd: float
+    sl_pct: float
+    friction_pct: float
+    friction_r: float
+    estimated_fee_usd: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +116,7 @@ class OrderValidationResult:
     accepted: bool
     reason: str
     reject_code: str  # "" | "short_not_allowed" | "sl_too_tight" | "insufficient_margin" | "below_min_notional" | "invalid_levels"
+    order: SizedOrder | None = None
     entry_price: float = 0.0
     stop_loss: float = 0.0
     take_profit: float = 0.0
@@ -101,6 +125,10 @@ class OrderValidationResult:
     margin_required_usd: float = 0.0
     effective_risk_usd: float = 0.0
     clipped_by_margin: bool = False
+
+    @property
+    def reject_reason(self) -> str:
+        return self.reason
 
 
 _CRYPTO_SPECS: dict[str, tuple[float, float, float, float]] = {
@@ -166,34 +194,50 @@ def default_instrument_spec(
     )
 
 
-def _step_decimals(step: float) -> int:
-    if step <= 0.0 or step >= 1.0:
-        return 0
-    return max(0, min(10, int(round(-math.log10(step)))))
+def _to_dec(val: float) -> Decimal:
+    try:
+        return Decimal(str(val))
+    except InvalidOperation:
+        return Decimal("0")
+
+
+def _quantize_to_step(val: float, step: float, rounding: str) -> float:
+    if step <= 0.0:
+        return float(val)
+    d_val = _to_dec(val)
+    d_step = _to_dec(step)
+    if d_step <= 0:
+        return float(val)
+    units = (d_val / d_step).to_integral_value(rounding=rounding)
+    return float(units * d_step)
 
 
 def _round_to_tick(price: float, tick_size: float) -> float:
-    if tick_size <= 0.0:
-        return price
-    dec = _step_decimals(tick_size)
-    return round(round(price / tick_size) * tick_size, dec)
+    return _quantize_to_step(price, tick_size, ROUND_HALF_UP)
 
 
 def _floor_to_step(qty: float, step_size: float) -> float:
-    """Redondea siempre hacia abajo al múltiplo exacto de step_size (nunca excede riesgo ni margen)."""
+    """Redondea SIEMPRE hacia abajo al múltiplo exacto de step_size con aritmética Decimal."""
     if qty <= 0.0:
         return 0.0
-    if step_size <= 0.0:
-        return qty
-    dec = _step_decimals(step_size)
-    # Pequeño epsilon relativo para evitar que 10.0 / 0.1 = 99.99999999999999 baje a 99
-    ratio = qty / step_size
-    units = math.floor(ratio + 1e-9)
-    floored = round(max(0, units) * step_size, dec)
-    # Garantizar invariante estricto: jamás superar qty original por encima del ruido flotante
-    if floored > qty + (step_size * 1e-7) and units > 0:
-        floored = round((units - 1) * step_size, dec)
-    return max(0.0, floored)
+    return max(0.0, _quantize_to_step(qty, step_size, ROUND_FLOOR))
+
+
+def round_sl_to_tick(
+    price: float,
+    tick_size: float,
+    side: Side,
+    *,
+    conservative_favor: bool = False,
+) -> float:
+    """Redondea un SL al tick_size del instrumento (si conservative_favor=True, asegura cubrir comisión)."""
+    if tick_size <= 0.0:
+        return float(price)
+    if conservative_favor:
+        rounding = ROUND_CEILING if side is Side.BUY else ROUND_FLOOR
+    else:
+        rounding = ROUND_HALF_UP
+    return _quantize_to_step(price, tick_size, rounding)
 
 
 def validate_and_size_order(
@@ -209,7 +253,7 @@ def validate_and_size_order(
     spec: InstrumentSpec,
     risk_multiplier: float = 1.0,
 ) -> OrderValidationResult:
-    """Aplica los 5 candados reales de broker en O(1) (< 1 µs) y devuelve la orden normalizada."""
+    """Aplica los candados reales de broker en O(1) con Decimal y devuelve SizedOrder normalizado."""
     # Candado 1: Cortos permitidos
     if side is Side.SELL and not rules.allow_short:
         return OrderValidationResult(
@@ -238,7 +282,7 @@ def validate_and_size_order(
             reject_code="invalid_levels",
         )
 
-    # Candado 2: Distancia mínima realista de SL
+    # Candado 2: Redondeo de precios a tick_size + distancia mínima realista de SL
     raw_sl_pct = abs(entry_price - stop_loss) / entry_price
     min_sl_ratio = max(0.0, float(rules.min_sl_pct)) / 100.0
     if raw_sl_pct + 1e-12 < min_sl_ratio:
@@ -251,11 +295,14 @@ def validate_and_size_order(
             reject_code="sl_too_tight",
         )
 
-    # Redondeo de precios a tick_size
     entry_r = _round_to_tick(entry_price, spec.tick_size)
     sl_r = _round_to_tick(stop_loss, spec.tick_size)
     tp_r = _round_to_tick(take_profit, spec.tick_size)
-    if entry_r <= 0.0 or abs(entry_r - sl_r) <= 1e-12:
+    d_entry = _to_dec(entry_r)
+    d_sl = _to_dec(sl_r)
+    d_sl_dist = abs(d_entry - d_sl)
+
+    if d_entry <= 0 or d_sl_dist <= 0:
         return OrderValidationResult(
             accepted=False,
             reason="BROKER: SL colapsa sobre la entrada tras redondear al tick_size",
@@ -290,28 +337,34 @@ def validate_and_size_order(
             reject_code="insufficient_margin",
         )
 
-    tick_dec = _step_decimals(spec.tick_size) if spec.tick_size > 0.0 else 10
-    sl_dist = round(abs(entry_r - sl_r), tick_dec)
-    sl_dist_pct = sl_dist / entry_r
+    d_sl_pct = d_sl_dist / d_entry
     mult = max(0.25, min(1.5, float(risk_multiplier)))
-    desired_risk_usd = max(0.0, float(equity)) * (max(0.0, float(risk_pct)) / 100.0) * mult
-    desired_notional = desired_risk_usd / sl_dist_pct if sl_dist_pct > 1e-12 else 0.0
+    d_desired_risk = _to_dec(max(0.0, float(equity))) * (_to_dec(max(0.0, float(risk_pct))) / Decimal("100")) * _to_dec(mult)
+    d_desired_notional = d_desired_risk / d_sl_pct
+    d_buying_power = _to_dec(buying_power)
 
     clipped = False
-    target_notional = desired_notional
-    if target_notional > buying_power:
-        target_notional = buying_power
+    d_target_notional = d_desired_notional
+    if d_target_notional > d_buying_power:
+        d_target_notional = d_buying_power
         clipped = True
 
-    # Candado 4: Redondeo de cantidad SIEMPRE hacia abajo al múltiplo de step_size
-    raw_qty = target_notional / entry_r if entry_r > 0.0 else 0.0
-    qty = _floor_to_step(raw_qty, spec.step_size)
-    notional = qty * entry_r
-    # Asegurar que tras multiplicación no exceda el poder de compra libre
-    if notional > buying_power + 1e-9 and spec.step_size > 0.0 and qty >= spec.step_size:
-        dec = _step_decimals(spec.step_size)
-        qty = round(max(0.0, qty - spec.step_size), dec)
-        notional = qty * entry_r
+    # Candado 4: Redondeo de cantidad SIEMPRE hacia abajo al múltiplo exacto de step_size (Decimal)
+    d_step = _to_dec(spec.step_size)
+    d_raw_qty = d_target_notional / d_entry
+    if d_step > 0:
+        d_units = (d_raw_qty / d_step).to_integral_value(rounding=ROUND_FLOOR)
+        d_qty = max(Decimal("0"), d_units * d_step)
+    else:
+        d_qty = max(Decimal("0"), d_raw_qty)
+
+    d_notional = d_qty * d_entry
+    if d_notional > d_buying_power and d_step > 0 and d_qty >= d_step:
+        d_qty = max(Decimal("0"), d_qty - d_step)
+        d_notional = d_qty * d_entry
+
+    qty = float(d_qty)
+    notional = float(d_notional)
 
     # Candado 5: Mínimos del exchange (min_qty y min_notional_usd)
     if qty + 1e-12 < spec.min_qty or notional + 1e-9 < min_notional:
@@ -329,24 +382,50 @@ def validate_and_size_order(
             notional_usd=notional,
         )
 
-    margin_required = notional / max_lev
-    effective_risk = qty * abs(entry_r - sl_r)
+    sl_pct_f = float(d_sl_pct)
+    eff_fee = max(0.0, float(rules.fee_bps_per_side)) if spec.market is MarketType.CRYPTO else 0.0
+    eff_spread = max(0.0, float(rules.spread_bps))
+    friction_pct = (2.0 * eff_fee + eff_spread) / 10_000.0
+    friction_r = (friction_pct / sl_pct_f) if sl_pct_f > 1e-12 else 0.0
+    estimated_fee_usd = round(notional * friction_pct, 6)
+
+    margin_required = round(notional / max_lev, 6)
+    effective_risk = round(float(d_qty * d_sl_dist), 6)
+    notional_r = round(notional, 6)
+
+    sized = SizedOrder(
+        symbol=spec.symbol,
+        side=side,
+        qty=qty,
+        entry=entry_r,
+        sl=sl_r,
+        tp=tp_r,
+        notional_usd=notional_r,
+        required_margin_usd=margin_required,
+        risk_usd=effective_risk,
+        sl_pct=round(sl_pct_f, 8),
+        friction_pct=round(friction_pct, 8),
+        friction_r=round(friction_r, 6),
+        estimated_fee_usd=estimated_fee_usd,
+    )
+
     note = ""
     if clipped:
         note = (
             f"Tamaño recortado al margen libre "
-            f"(nocional ${notional:,.2f}, margen ${margin_required:,.2f}, riesgo real ${effective_risk:,.2f})."
+            f"(nocional ${notional_r:,.2f}, margen ${margin_required:,.2f}, riesgo real ${effective_risk:,.2f})."
         )
     return OrderValidationResult(
         accepted=True,
         reason=note,
         reject_code="",
+        order=sized,
         entry_price=entry_r,
         stop_loss=sl_r,
         take_profit=tp_r,
         quantity=qty,
-        notional_usd=round(notional, 6),
-        margin_required_usd=round(margin_required, 6),
-        effective_risk_usd=round(effective_risk, 6),
+        notional_usd=notional_r,
+        margin_required_usd=margin_required,
+        effective_risk_usd=effective_risk,
         clipped_by_margin=clipped,
     )

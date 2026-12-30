@@ -15,6 +15,7 @@ from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.feeds.factory import create_market_feed
+from trader.adapters.feeds.instrument_specs import BinanceInstrumentSpecProvider
 from trader.adapters.feeds.open_positions_poller import OpenPositionsPricePoller
 from trader.adapters.feeds.opportunity_scanner import scan_best_asset_opportunity
 from trader.adapters.ml.scorer import BayesianLogisticScorer
@@ -181,6 +182,13 @@ def run_desktop_ui(
     learning_service.load_pair_state(active_symbol, active_tf)
     bus.subscribe(object, learning_service.handle)
 
+    spec_provider = BinanceInstrumentSpecProvider(
+        binance_spot_base_url=settings.feeds.binance.rest_base_url,
+        cache_path=settings.storage.data_dir / "instrument_specs_cache.json",
+    )
+    if enable_feed:
+        spec_provider.refresh_async(profile=ui_prefs.paper_broker_profile)
+
     paper_trader = PaperTrader(
         journal=journal_service,
         config=PaperAccountConfig(
@@ -203,6 +211,7 @@ def run_desktop_ui(
         ),
         market=market,
         publish=bus.publish,
+        spec_provider=spec_provider,
     )
     paper_trader.enabled = enable_paper
     # PaperTrader y ManualPositionWatcher corren en el hilo de datos (bus) sin bloquear Qt
@@ -746,6 +755,8 @@ def run_desktop_ui(
         position_watcher.auto_close_enabled = new_prefs.auto_close_manual_sl_tp
         learning_service.set_recalibrate_interval(new_prefs.recalibrate_every_n_trades)
         # NUNCA reiniciar el balance Paper acumulado al editar otros ajustes (solo con 'Aplicar / Reiniciar balance')
+        if enable_feed and new_prefs.paper_broker_profile != prefs_holder[0].paper_broker_profile:
+            spec_provider.refresh_async(profile=new_prefs.paper_broker_profile)
         paper_trader.update_account(
             initial_balance=new_prefs.paper_initial_balance,
             risk_per_trade_pct=new_prefs.paper_risk_per_trade_pct,
