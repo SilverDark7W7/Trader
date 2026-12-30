@@ -29,6 +29,17 @@ class CandleUpdated:
 
 
 @dataclass(frozen=True, slots=True)
+class PositionPriceTick:
+    """Precio ligero para vigilar SL/TP y PnL de posiciones abiertas en pares no visibles."""
+
+    symbol: str
+    price: float
+    high: float
+    low: float
+    timestamp_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class LatencyUpdated:
     snapshot: LatencySnapshot
 

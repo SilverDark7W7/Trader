@@ -23,6 +23,7 @@ from trader.domain.events import (
     DriftStatusUpdated,
     FeedStatusChanged,
     LatencyUpdated,
+    PositionPriceTick,
     ShadowTradeResolved,
     SignalCleared,
     SignalConfirmed,
@@ -445,6 +446,11 @@ class MarketViewModel(QObject):
 
         if isinstance(event, LatencyUpdated):
             self.latency = event.snapshot
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, PositionPriceTick):
+            self.watchlist_prices[event.symbol.upper()] = event.price
             self.state_changed.emit()
             return
 

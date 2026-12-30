@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -14,6 +14,7 @@ from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.feeds.factory import create_market_feed
+from trader.adapters.feeds.open_positions_poller import OpenPositionsPricePoller
 from trader.adapters.ml.scorer import BayesianLogisticScorer
 from trader.adapters.ml.trainer import SpawnTrainerRunner
 from trader.runtime import run_async
@@ -174,13 +175,15 @@ def run_desktop_ui(
         publish=bus.publish,
         auto_close_enabled=ui_prefs.auto_close_manual_sl_tp,
     )
-    today_open_trades = [
+    today_utc = datetime.now(tz=UTC).date()
+    recent_open_trades = [
         t
-        for t in journal_service.list_day_trades(datetime.now(tz=UTC).date())
-        if t.closed_at is None
+        for t in journal_service.list_trades_range(today_utc - timedelta(days=7), today_utc)
+        if t.closed_at is None and t.origin not in ("gym", "self_study", "backtest")
     ]
-    position_watcher.track_existing(today_open_trades)
-    for open_t in today_open_trades:
+    paper_trader.track_existing(recent_open_trades)
+    position_watcher.track_existing(recent_open_trades)
+    for open_t in recent_open_trades:
         vm.on_event(TradeRecorded(trade=open_t))
     bus.subscribe(object, position_watcher.handle)
 
@@ -827,6 +830,16 @@ def run_desktop_ui(
 
     start_worker(market, active_symbol)
 
+    open_pos_poller: OpenPositionsPricePoller | None = None
+    if enable_feed:
+        open_pos_poller = OpenPositionsPricePoller(
+            get_open_trades=vm.open_positions,
+            get_active_symbol=lambda: vm.active_symbol,
+            publish=bus.publish,
+            binance_rest_base_url=settings.feeds.binance.rest_base_url,
+        )
+        open_pos_poller.start()
+
     # Posicionar overlay en esquina superior derecha
     screen = QApplication.primaryScreen()
     if screen is not None:
@@ -848,6 +861,8 @@ def run_desktop_ui(
     try:
         return int(app.exec())
     finally:
+        if open_pos_poller is not None:
+            open_pos_poller.stop()
         if hotkeys is not None:
             hotkeys.stop()
         if worker_holder[0] is not None:

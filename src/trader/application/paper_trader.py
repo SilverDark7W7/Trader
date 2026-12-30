@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from trader.application.journal_service import JournalService
@@ -10,10 +10,12 @@ from trader.domain.events import (
     CandleUpdated,
     PaperPositionUpdated,
     PaperTradeClosed,
+    PositionPriceTick,
     SignalConfirmed,
     StrategyContextUpdated,
     TradeLevelsUpdated,
 )
+from trader.domain.journal.context import normalize_origin
 from trader.domain.journal.levels import HitLevel, check_sl_tp_hit
 from trader.domain.models import MarketType, Side, TradeRecord
 
@@ -68,6 +70,19 @@ class PaperTrader:
     @property
     def open_positions(self) -> dict[str, TradeRecord]:
         return {sym: pos.trade for sym, pos in self._open_positions.items()}
+
+    def track_existing(self, trades: Sequence[TradeRecord]) -> None:
+        """Re-hidrata posiciones Paper abiertas tras reiniciar la app (evita trades zombi)."""
+        for t in trades:
+            if t.closed_at is None and normalize_origin(t.origin) == "paper":
+                sym = t.symbol.upper()
+                risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0)
+                self._open_positions[sym] = _PaperPosition(
+                    trade=t,
+                    risk_amount=risk_amount,
+                    worst_price=t.entry_price,
+                    best_price=t.entry_price,
+                )
 
     def update_account(
         self,
@@ -200,8 +215,54 @@ class PaperTrader:
         )
         return closed
 
+    def _evaluate_price_for_symbol(
+        self,
+        sym: str,
+        *,
+        price: float,
+        high: float,
+        low: float,
+    ) -> None:
+        pos = self._open_positions.get(sym)
+        if pos is None:
+            return
+        pos.update_excursions(high, low)
+        t = pos.trade
+        hit = check_sl_tp_hit(
+            side=t.side,
+            stop_loss=t.stop_loss,
+            take_profit=t.take_profit,
+            price=price,
+            high=high,
+            low=low,
+        )
+        if hit is HitLevel.SL:
+            self.close_position(sym, t.stop_loss)
+        elif hit is HitLevel.TP:
+            self.close_position(sym, t.take_profit)
+
     def handle(self, event: object) -> None:
         """Escucha eventos del motor y ejecuta entradas/salidas simuladas SL/TP."""
+        if isinstance(event, PositionPriceTick):
+            # Evaluar cierres SL/TP de posiciones abiertas aunque el usuario haya cambiado de par
+            self._evaluate_price_for_symbol(
+                event.symbol.upper(),
+                price=event.price,
+                high=event.high,
+                low=event.low,
+            )
+            return
+
+        if isinstance(event, CandleUpdated):
+            c = event.candle
+            self._evaluate_price_for_symbol(
+                c.symbol.upper(),
+                price=c.close,
+                high=c.high,
+                low=c.low,
+            )
+            return
+
         if not self.enabled:
             return
 
@@ -219,28 +280,6 @@ class PaperTrader:
                     worst_price=pos.worst_price,
                     best_price=pos.best_price,
                 )
-            return
-
-        if isinstance(event, CandleUpdated):
-            c = event.candle
-            sym = c.symbol.upper()
-            pos = self._open_positions.get(sym)
-            if pos is None:
-                return
-            pos.update_excursions(c.high, c.low)
-            t = pos.trade
-            hit = check_sl_tp_hit(
-                side=t.side,
-                stop_loss=t.stop_loss,
-                take_profit=t.take_profit,
-                price=c.close,
-                high=c.high,
-                low=c.low,
-            )
-            if hit is HitLevel.SL:
-                self.close_position(sym, t.stop_loss)
-            elif hit is HitLevel.TP:
-                self.close_position(sym, t.take_profit)
             return
 
         if (

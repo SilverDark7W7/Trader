@@ -460,3 +460,55 @@ def test_risk_advisor_soft_warnings_triggers_and_breakeven_exemption() -> None:
         is_open_trade=True,
     )
     assert w_be == ()
+
+
+def test_paper_trader_rehydrates_after_restart_and_closes_other_symbols_via_position_price_tick(
+    tmp_path: Path,
+) -> None:
+    from trader.domain.events import PositionPriceTick
+
+    with SqliteStorageRepository(tmp_path / "multi_pos.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+
+        # 1) Sesión 1 abre un trade Paper en ETHUSDT
+        paper1 = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(initial_balance=500.0, risk_per_trade_pct=2.0),
+            publish=events.append,
+        )
+        opened = paper1.open_autopilot_trade(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            side=Side.SELL,
+            entry_price=1_536.26,
+            stop_loss=1_542.94,
+            take_profit=1_522.90,
+        )
+        repo.flush()
+
+        # 2) Simular reinicio de app: nueva instancia PaperTrader re-hidratada con track_existing()
+        paper2 = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(initial_balance=500.0, risk_per_trade_pct=2.0),
+            publish=events.append,
+        )
+        paper2.enabled = False  # incluso con Paper apagado, una posición ya abierta debe respetar SL/TP
+        paper2.track_existing([opened])
+        assert "ETHUSDT" in paper2.open_positions
+
+        # 3) Llega PositionPriceTick (desde poller multi-par mientras el gráfico mira SOLUSDT) tocando TP
+        paper2.handle(
+            PositionPriceTick(
+                symbol="ETHUSDT",
+                price=1_522.50,
+                high=1_522.50,
+                low=1_522.50,
+                timestamp_ms=1_700_000_000_000,
+            )
+        )
+        assert "ETHUSDT" not in paper2.open_positions
+        closed = repo.get_trade(opened.trade_id)
+        assert closed is not None and closed.closed_at is not None
+        assert closed.exit_price == 1_522.90
+        assert (closed.r_multiple or 0.0) > 1.9

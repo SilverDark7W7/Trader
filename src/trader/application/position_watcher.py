@@ -8,6 +8,7 @@ from collections.abc import Callable
 from trader.application.journal_service import JournalService
 from trader.domain.events import (
     CandleUpdated,
+    PositionPriceTick,
     TradeClosed,
     TradeLevelsUpdated,
     TradeRecorded,
@@ -79,9 +80,17 @@ class ManualPositionWatcher:
                 self._alerted_hits.discard((tid, HitLevel.TP.value))
             return
 
-        if isinstance(event, CandleUpdated):
-            c = event.candle
-            sym = c.symbol.upper()
+        if isinstance(event, (CandleUpdated, PositionPriceTick)):
+            if isinstance(event, CandleUpdated):
+                sym = event.candle.symbol.upper()
+                c_close = event.candle.close
+                c_high = event.candle.high
+                c_low = event.candle.low
+            else:
+                sym = event.symbol.upper()
+                c_close = event.price
+                c_high = event.high
+                c_low = event.low
             with self._lock:
                 candidates = [
                     t for t in self._open_manual.values() if t.symbol.upper() == sym
@@ -95,24 +104,24 @@ class ManualPositionWatcher:
                     pair = self._excursions.get(trade.trade_id)
                     if pair is not None:
                         if trade.side is Side.BUY:
-                            if c.low < pair[0]:
-                                pair[0] = c.low
-                            if c.high > pair[1]:
-                                pair[1] = c.high
+                            if c_low < pair[0]:
+                                pair[0] = c_low
+                            if c_high > pair[1]:
+                                pair[1] = c_high
                         else:
-                            if c.high > pair[0]:
-                                pair[0] = c.high
-                            if c.low < pair[1]:
-                                pair[1] = c.low
-                    worst_p, best_p = (pair[0], pair[1]) if pair is not None else (c.close, c.close)
+                            if c_high > pair[0]:
+                                pair[0] = c_high
+                            if c_low < pair[1]:
+                                pair[1] = c_low
+                    worst_p, best_p = (pair[0], pair[1]) if pair is not None else (c_close, c_close)
 
                 hit = check_sl_tp_hit(
                     side=trade.side,
                     stop_loss=trade.stop_loss,
                     take_profit=trade.take_profit,
-                    price=c.close,
-                    high=c.high,
-                    low=c.low,
+                    price=c_close,
+                    high=c_high,
+                    low=c_low,
                 )
                 if hit is None:
                     continue
