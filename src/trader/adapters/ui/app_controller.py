@@ -187,6 +187,13 @@ def run_desktop_ui(
             initial_balance=ui_prefs.paper_initial_balance,
             risk_per_trade_pct=ui_prefs.paper_risk_per_trade_pct,
             auto_execute_signals=settings.paper_trading.auto_execute_signals,
+            fee_bps_per_side=ui_prefs.paper_fee_bps_per_side,
+            spread_bps=ui_prefs.paper_spread_bps,
+            auto_breakeven_enabled=ui_prefs.paper_auto_breakeven_enabled,
+            auto_breakeven_trigger_r=ui_prefs.paper_auto_breakeven_trigger_r,
+            auto_trailing_enabled=ui_prefs.paper_auto_trailing_enabled,
+            auto_trailing_trigger_r=ui_prefs.paper_auto_trailing_trigger_r,
+            auto_trailing_atr_mult=ui_prefs.paper_auto_trailing_atr_mult,
         ),
         market=market,
         publish=bus.publish,
@@ -224,7 +231,12 @@ def run_desktop_ui(
             vm.on_event(TradeRecorded(trade=open_t))
     bus.subscribe(object, position_watcher.handle)
 
-    shadow_tracker = ShadowTracker(repo=repo, publish=bus.publish)
+    shadow_tracker = ShadowTracker(
+        repo=repo,
+        publish=bus.publish,
+        fee_bps_per_side=ui_prefs.paper_fee_bps_per_side,
+        spread_bps=ui_prefs.paper_spread_bps,
+    )
     recent_open_shadows = [
         sh
         for sh in repo.list_shadow_trades(resolved_only=False, limit=200)
@@ -314,6 +326,11 @@ def run_desktop_ui(
             max_open_positions=ui_prefs.max_auto_open_positions,
             allow_asset_rotation=ui_prefs.auto_allow_asset_rotation,
             asset_idle_candles=ui_prefs.auto_asset_idle_candles,
+            max_same_side_positions=ui_prefs.auto_max_same_side_positions,
+            sl_cooldown_candles=ui_prefs.auto_sl_cooldown_candles,
+            max_friction_r=ui_prefs.auto_max_friction_r,
+            fee_bps_per_side=ui_prefs.paper_fee_bps_per_side,
+            spread_bps=ui_prefs.paper_spread_bps,
         ),
         publish=bus.publish,
         on_switch_group=history_bridge.push_group_switch,
@@ -701,6 +718,17 @@ def run_desktop_ui(
             initial_balance=new_prefs.paper_initial_balance,
             risk_per_trade_pct=new_prefs.paper_risk_per_trade_pct,
             reset_balance=not bool(paper_trader.open_positions),
+            fee_bps_per_side=new_prefs.paper_fee_bps_per_side,
+            spread_bps=new_prefs.paper_spread_bps,
+            auto_breakeven_enabled=new_prefs.paper_auto_breakeven_enabled,
+            auto_breakeven_trigger_r=new_prefs.paper_auto_breakeven_trigger_r,
+            auto_trailing_enabled=new_prefs.paper_auto_trailing_enabled,
+            auto_trailing_trigger_r=new_prefs.paper_auto_trailing_trigger_r,
+            auto_trailing_atr_mult=new_prefs.paper_auto_trailing_atr_mult,
+        )
+        shadow_tracker.update_friction(
+            fee_bps_per_side=new_prefs.paper_fee_bps_per_side,
+            spread_bps=new_prefs.paper_spread_bps,
         )
         dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
         autopilot.update_config(
@@ -712,6 +740,11 @@ def run_desktop_ui(
                 max_open_positions=new_prefs.max_auto_open_positions,
                 allow_asset_rotation=new_prefs.auto_allow_asset_rotation,
                 asset_idle_candles=new_prefs.auto_asset_idle_candles,
+                max_same_side_positions=new_prefs.auto_max_same_side_positions,
+                sl_cooldown_candles=new_prefs.auto_sl_cooldown_candles,
+                max_friction_r=new_prefs.auto_max_friction_r,
+                fee_bps_per_side=new_prefs.paper_fee_bps_per_side,
+                spread_bps=new_prefs.paper_spread_bps,
             )
         )
 

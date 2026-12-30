@@ -364,6 +364,122 @@ class SettingsWidget(QWidget):
         auto_row3.addStretch(1)
         sec_auto_lay.addLayout(auto_row3)
 
+        # Fila 4: Comisiones/Spread reales en Paper + Filtro Anti-Fricción en Auto
+        friction_row = QHBoxLayout()
+        friction_row.setSpacing(10)
+        friction_row.addWidget(QLabel("Perfil comisiones:"))
+        self._cmb_fee_profile = QComboBox()
+        self._cmb_fee_profile.addItem("Spot (10+2 bps)", "spot")
+        self._cmb_fee_profile.addItem("Futuros (4+2 bps)", "futures")
+        self._cmb_fee_profile.addItem("Personalizado", "custom")
+        self._cmb_fee_profile.currentIndexChanged.connect(self._on_fee_profile_changed)
+        friction_row.addWidget(self._cmb_fee_profile)
+
+        friction_row.addWidget(QLabel("Fee/lado:"))
+        self._spin_paper_fee_bps = QDoubleSpinBox()
+        self._spin_paper_fee_bps.setRange(0.0, 50.0)
+        self._spin_paper_fee_bps.setDecimals(1)
+        self._spin_paper_fee_bps.setSingleStep(1.0)
+        self._spin_paper_fee_bps.setSuffix(" bps")
+        self._spin_paper_fee_bps.setToolTip("Comisión por lado en Paper Trading (10 bps = 0.10% Binance Spot; 4 bps = Futuros).")
+        self._spin_paper_fee_bps.valueChanged.connect(self._on_fee_values_edited)
+        friction_row.addWidget(self._spin_paper_fee_bps)
+
+        friction_row.addWidget(QLabel("Spread:"))
+        self._spin_paper_spread_bps = QDoubleSpinBox()
+        self._spin_paper_spread_bps.setRange(0.0, 30.0)
+        self._spin_paper_spread_bps.setDecimals(1)
+        self._spin_paper_spread_bps.setSingleStep(0.5)
+        self._spin_paper_spread_bps.setSuffix(" bps")
+        self._spin_paper_spread_bps.setToolTip("Spread estimado descontado en Paper y Modo Sombra.")
+        self._spin_paper_spread_bps.valueChanged.connect(self._on_fee_values_edited)
+        friction_row.addWidget(self._spin_paper_spread_bps)
+
+        friction_row.addWidget(QLabel("Máx. fricción Auto:"))
+        self._spin_auto_max_friction = QDoubleSpinBox()
+        self._spin_auto_max_friction.setRange(0.05, 1.0)
+        self._spin_auto_max_friction.setDecimals(2)
+        self._spin_auto_max_friction.setSingleStep(0.05)
+        self._spin_auto_max_friction.setSuffix(" R")
+        self._spin_auto_max_friction.setToolTip(
+            "Si comisiones + spread consumen más de este límite en R respecto al SL, Auto omite la entrada y la manda a Sombra."
+        )
+        self._spin_auto_max_friction.valueChanged.connect(self._emit_live)
+        friction_row.addWidget(self._spin_auto_max_friction)
+        friction_row.addStretch(1)
+        sec_auto_lay.addLayout(friction_row)
+
+        # Fila 5: Correlación por dirección + Cooldown tras SL
+        corr_row = QHBoxLayout()
+        corr_row.setSpacing(10)
+        corr_row.addWidget(QLabel("Máx. mismo lado (correlación):"))
+        self._spin_auto_max_same_side = QSpinBox()
+        self._spin_auto_max_same_side.setRange(1, 10)
+        self._spin_auto_max_same_side.setSuffix(" pos.")
+        self._spin_auto_max_same_side.setToolTip(
+            "Máximo de operaciones simultáneas en la misma dirección (BUY o SELL) dentro del mismo mercado."
+        )
+        self._spin_auto_max_same_side.valueChanged.connect(self._emit_live)
+        corr_row.addWidget(self._spin_auto_max_same_side)
+
+        corr_row.addSpacing(10)
+        corr_row.addWidget(QLabel("Cooldown tras SL:"))
+        self._spin_auto_sl_cooldown = QSpinBox()
+        self._spin_auto_sl_cooldown.setRange(0, 20)
+        self._spin_auto_sl_cooldown.setSuffix(" velas")
+        self._spin_auto_sl_cooldown.setToolTip(
+            "Velas cerradas de espera antes de volver a entrar en una moneda que acaba de tocar SL."
+        )
+        self._spin_auto_sl_cooldown.valueChanged.connect(self._emit_live)
+        corr_row.addWidget(self._spin_auto_sl_cooldown)
+        corr_row.addStretch(1)
+        sec_auto_lay.addLayout(corr_row)
+
+        # Fila 6: Gestión autónoma en Paper (Auto-Breakeven neto + Auto-Trailing opcional)
+        mgmt_row = QHBoxLayout()
+        mgmt_row.setSpacing(10)
+        self._chk_paper_auto_be = QCheckBox("Auto-Breakeven neto en:")
+        self._chk_paper_auto_be.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_paper_auto_be.setToolTip(
+            "Mueve automáticamente el SL de Paper a Breakeven neto (cubriendo comisión + spread) al alcanzar este múltiplo R."
+        )
+        self._chk_paper_auto_be.toggled.connect(self._emit_live)
+        mgmt_row.addWidget(self._chk_paper_auto_be)
+
+        self._spin_paper_be_trigger = QDoubleSpinBox()
+        self._spin_paper_be_trigger.setRange(0.75, 2.0)
+        self._spin_paper_be_trigger.setDecimals(2)
+        self._spin_paper_be_trigger.setSingleStep(0.1)
+        self._spin_paper_be_trigger.setSuffix(" R")
+        self._spin_paper_be_trigger.valueChanged.connect(self._emit_live)
+        mgmt_row.addWidget(self._spin_paper_be_trigger)
+
+        mgmt_row.addSpacing(8)
+        self._chk_paper_auto_trailing = QCheckBox("Auto-Trailing desde:")
+        self._chk_paper_auto_trailing.setToolTip(
+            "Opcional (apagado por defecto): en trades con TP ≥ 2R arrastra el SL a favor por múltiplos de ATR."
+        )
+        self._chk_paper_auto_trailing.toggled.connect(self._emit_live)
+        mgmt_row.addWidget(self._chk_paper_auto_trailing)
+
+        self._spin_paper_trail_trigger = QDoubleSpinBox()
+        self._spin_paper_trail_trigger.setRange(1.0, 3.0)
+        self._spin_paper_trail_trigger.setDecimals(2)
+        self._spin_paper_trail_trigger.setSingleStep(0.1)
+        self._spin_paper_trail_trigger.setSuffix(" R")
+        self._spin_paper_trail_trigger.valueChanged.connect(self._emit_live)
+        mgmt_row.addWidget(self._spin_paper_trail_trigger)
+
+        self._spin_paper_trail_atr = QDoubleSpinBox()
+        self._spin_paper_trail_atr.setRange(0.5, 2.5)
+        self._spin_paper_trail_atr.setDecimals(2)
+        self._spin_paper_trail_atr.setSingleStep(0.1)
+        self._spin_paper_trail_atr.setSuffix("× ATR")
+        self._spin_paper_trail_atr.valueChanged.connect(self._emit_live)
+        mgmt_row.addWidget(self._spin_paper_trail_atr)
+        mgmt_row.addStretch(1)
+        sec_auto_lay.addLayout(mgmt_row)
+
         learn_reset_row = QHBoxLayout()
         learn_reset_row.setSpacing(10)
         self._btn_reset_learning = QPushButton(" Reiniciar pesos de aprendizaje del par actual")
@@ -544,6 +660,17 @@ class SettingsWidget(QWidget):
             self._spin_auto_confirm_candles.setValue(clean.auto_playbook_confirm_candles)
             self._chk_auto_asset_rotation.setChecked(clean.auto_allow_asset_rotation)
             self._spin_auto_idle_candles.setValue(clean.auto_asset_idle_candles)
+            self._spin_paper_fee_bps.setValue(clean.paper_fee_bps_per_side)
+            self._spin_paper_spread_bps.setValue(clean.paper_spread_bps)
+            self._sync_fee_profile_combo(clean.paper_fee_bps_per_side, clean.paper_spread_bps)
+            self._spin_auto_max_friction.setValue(clean.auto_max_friction_r)
+            self._spin_auto_max_same_side.setValue(clean.auto_max_same_side_positions)
+            self._spin_auto_sl_cooldown.setValue(clean.auto_sl_cooldown_candles)
+            self._chk_paper_auto_be.setChecked(clean.paper_auto_breakeven_enabled)
+            self._spin_paper_be_trigger.setValue(clean.paper_auto_breakeven_trigger_r)
+            self._chk_paper_auto_trailing.setChecked(clean.paper_auto_trailing_enabled)
+            self._spin_paper_trail_trigger.setValue(clean.paper_auto_trailing_trigger_r)
+            self._spin_paper_trail_atr.setValue(clean.paper_auto_trailing_atr_mult)
             self._spin_paper_balance.setValue(clean.paper_initial_balance)
             self._spin_paper_risk.setValue(clean.paper_risk_per_trade_pct)
             self._update_preset_checks(clean.font_size)
@@ -574,6 +701,16 @@ class SettingsWidget(QWidget):
             auto_playbook_confirm_candles=self._spin_auto_confirm_candles.value(),
             auto_allow_asset_rotation=self._chk_auto_asset_rotation.isChecked(),
             auto_asset_idle_candles=self._spin_auto_idle_candles.value(),
+            auto_max_same_side_positions=self._spin_auto_max_same_side.value(),
+            auto_sl_cooldown_candles=self._spin_auto_sl_cooldown.value(),
+            auto_max_friction_r=self._spin_auto_max_friction.value(),
+            paper_fee_bps_per_side=self._spin_paper_fee_bps.value(),
+            paper_spread_bps=self._spin_paper_spread_bps.value(),
+            paper_auto_breakeven_enabled=self._chk_paper_auto_be.isChecked(),
+            paper_auto_breakeven_trigger_r=self._spin_paper_be_trigger.value(),
+            paper_auto_trailing_enabled=self._chk_paper_auto_trailing.isChecked(),
+            paper_auto_trailing_trigger_r=self._spin_paper_trail_trigger.value(),
+            paper_auto_trailing_atr_mult=self._spin_paper_trail_atr.value(),
             paper_initial_balance=self._spin_paper_balance.value(),
             paper_risk_per_trade_pct=self._spin_paper_risk.value(),
         ).normalized()
@@ -583,6 +720,47 @@ class SettingsWidget(QWidget):
             btn.blockSignals(True)
             btn.setChecked(val == px)
             btn.blockSignals(False)
+
+    def _sync_fee_profile_combo(self, fee_bps: float, spread_bps: float) -> None:
+        self._cmb_fee_profile.blockSignals(True)
+        try:
+            if abs(fee_bps - 10.0) < 1e-6 and abs(spread_bps - 2.0) < 1e-6:
+                target = "spot"
+            elif abs(fee_bps - 4.0) < 1e-6 and abs(spread_bps - 2.0) < 1e-6:
+                target = "futures"
+            else:
+                target = "custom"
+            idx = self._cmb_fee_profile.findData(target)
+            if idx >= 0:
+                self._cmb_fee_profile.setCurrentIndex(idx)
+        finally:
+            self._cmb_fee_profile.blockSignals(False)
+
+    def _on_fee_profile_changed(self) -> None:
+        if self._building:
+            return
+        prof = self._cmb_fee_profile.currentData()
+        if prof == "spot":
+            self._building = True
+            self._spin_paper_fee_bps.setValue(10.0)
+            self._spin_paper_spread_bps.setValue(2.0)
+            self._building = False
+            self._emit_live()
+        elif prof == "futures":
+            self._building = True
+            self._spin_paper_fee_bps.setValue(4.0)
+            self._spin_paper_spread_bps.setValue(2.0)
+            self._building = False
+            self._emit_live()
+
+    def _on_fee_values_edited(self) -> None:
+        if self._building:
+            return
+        self._sync_fee_profile_combo(
+            self._spin_paper_fee_bps.value(),
+            self._spin_paper_spread_bps.value(),
+        )
+        self._emit_live()
 
     def _on_opacity_changed(self) -> None:
         self._lbl_ov_pct.setText(f"{self._slider_ov_opacity.value()}%")

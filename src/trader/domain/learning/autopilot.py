@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from trader.domain.journal.metrics import compute_friction_r
 from trader.domain.learning.models import (
     AutoPilotConfig,
     AutoPilotDecision,
@@ -30,6 +31,7 @@ class AutoPilotState:
     idle_symbol: str = ""
     idle_closed_candles: int = 0
     sync_playbook_on_symbol: str = ""
+    sl_cooldown_by_symbol: dict[str, int] = field(default_factory=dict)
 
 
 def evaluate_safety_brake(
@@ -62,6 +64,13 @@ def evaluate_autopilot_entry(
     drift: DriftStatus | None = None,
     consecutive_losses: int = 0,
     open_positions_count: int = 0,
+    entry_price: float = 0.0,
+    market: MarketType = MarketType.CRYPTO,
+    same_side_open_count: int = 0,
+    side_label: str = "",
+    sl_cooldown_remaining: int = 0,
+    symbol: str = "",
+    timeframe: str = "",
 ) -> AutoPilotDecision:
     """Decide si una señal 4/4 se ejecuta en PaperTrader o se envía a Modo Sombra."""
     braked, brake_reason = evaluate_safety_brake(
@@ -79,7 +88,7 @@ def evaluate_autopilot_entry(
             risk_multiplier=0.0,
         )
 
-    # Tope global O(1) de posiciones abiertas simultáneas en Auto
+    # 1) Tope global O(1) de posiciones abiertas simultáneas en Auto
     max_open = max(1, int(config.max_open_positions))
     if open_positions_count >= max_open:
         return AutoPilotDecision(
@@ -89,9 +98,67 @@ def evaluate_autopilot_entry(
             stop_loss=stop_loss,
             take_profit=take_profit,
             risk_multiplier=0.0,
+            skip_category="cap",
         )
 
-    # En Warmup permitimos operar en Paper con tamaño conservador para recopilar muestra real
+    # 2) Cooldown tras SL reciente en el mismo símbolo
+    if sl_cooldown_remaining > 0:
+        sym_txt = symbol.upper() if symbol else "Par"
+        total_cd = max(sl_cooldown_remaining, int(config.sl_cooldown_candles))
+        return AutoPilotDecision(
+            allow_entry=False,
+            action="SEND_TO_SHADOW",
+            reason=f"{sym_txt} esperando {sl_cooldown_remaining}/{total_cd} velas tras SL",
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            risk_multiplier=0.0,
+            skip_category="cooldown",
+        )
+
+    # 3) Protección contra correlación en la misma dirección dentro del mercado
+    max_same = max(1, int(config.max_same_side_positions))
+    if same_side_open_count >= max_same:
+        side_txt = side_label.upper() if side_label else "operaciones"
+        mkt_txt = "Cripto" if market is MarketType.CRYPTO else "Forex"
+        return AutoPilotDecision(
+            allow_entry=False,
+            action="SEND_TO_SHADOW",
+            reason=f"Máx. {max_same} {side_txt} abiertas en {mkt_txt}",
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            risk_multiplier=0.0,
+            skip_category="correlation",
+        )
+
+    # 4) Filtro Anti-Fricción O(1): descontar comisiones ida/vuelta + spread en R
+    friction_r = 0.0
+    if entry_price > 0.0 and stop_loss > 0.0:
+        eff_fee = config.fee_bps_per_side if market is MarketType.CRYPTO else 0.0
+        _fp, friction_r = compute_friction_r(
+            entry_price,
+            stop_loss,
+            fee_bps_per_side=eff_fee,
+            spread_bps=config.spread_bps,
+        )
+        max_fr = max(0.05, float(config.max_friction_r))
+        if friction_r > max_fr:
+            ctx_lbl = f"{symbol.upper()} {timeframe}".strip() or "señal"
+            return AutoPilotDecision(
+                allow_entry=False,
+                action="SEND_TO_SHADOW",
+                reason=(
+                    f"{ctx_lbl}: comisiones consumen {friction_r:.2f}R "
+                    f"(máx. {max_fr:.2f}R)"
+                ),
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                risk_multiplier=0.0,
+                skip_category="friction",
+            )
+
+    net_expected_r = score.expected_r - friction_r
+
+    # 5) En Warmup permitimos operar en Paper con tamaño conservador si pasó anti-fricción
     if score.source == "warmup":
         return AutoPilotDecision(
             allow_entry=True,
@@ -105,13 +172,29 @@ def evaluate_autopilot_entry(
             risk_multiplier=min(0.75, score.risk_multiplier),
         )
 
-    if score.probability_tp >= config.min_probability and score.expected_r > 0.0:
+    # 6) En Calibrado exigir esperanza NETA positiva tras descontar fricción
+    if friction_r > 0.0 and net_expected_r <= 0.0:
+        ctx_lbl = f"{symbol.upper()} {timeframe}".strip() or "señal"
+        return AutoPilotDecision(
+            allow_entry=False,
+            action="SEND_TO_SHADOW",
+            reason=(
+                f"{ctx_lbl}: esperanza neta {net_expected_r:+.2f}R "
+                f"(bruta {score.expected_r:+.2f}R − fricción {friction_r:.2f}R)"
+            ),
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            risk_multiplier=0.0,
+            skip_category="friction",
+        )
+
+    if score.probability_tp >= config.min_probability and net_expected_r > 0.0:
         return AutoPilotDecision(
             allow_entry=True,
             action="EXECUTE_PAPER",
             reason=(
                 f"Aprobada por Criterio IA: P(TP) {score.probability_tp * 100:.0f}% "
-                f"(≥ {config.min_probability * 100:.0f}%), E[R] {score.expected_r:+.2f}R."
+                f"(≥ {config.min_probability * 100:.0f}%), E[R] neto {net_expected_r:+.2f}R."
             ),
             stop_loss=stop_loss,
             take_profit=take_profit,
@@ -123,11 +206,12 @@ def evaluate_autopilot_entry(
         action="SEND_TO_SHADOW",
         reason=(
             f"Enviada a Modo Sombra: P(TP) {score.probability_tp * 100:.0f}% "
-            f"(umbral {config.min_probability * 100:.0f}%) · E[R] {score.expected_r:+.2f}R."
+            f"(umbral {config.min_probability * 100:.0f}%) · E[R] neto {net_expected_r:+.2f}R."
         ),
         stop_loss=stop_loss,
         take_profit=take_profit,
         risk_multiplier=0.0,
+        skip_category="score",
     )
 
 

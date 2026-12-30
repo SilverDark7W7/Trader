@@ -53,6 +53,7 @@ class TrainerRunnerProtocol(Protocol):
         symbol: str,
         timeframe: str,
         min_total_samples: int = 20,
+        market: MarketType | None = None,
     ) -> TrainerHandleProtocol: ...
 
     def run_sync(
@@ -63,6 +64,7 @@ class TrainerRunnerProtocol(Protocol):
         timeframe: str,
         min_total_samples: int = 20,
         timeout_s: float = 30.0,
+        market: MarketType | None = None,
     ) -> TrainingOutcome: ...
 
 
@@ -99,9 +101,12 @@ class LearningService:
         self._recalibrate_every = max(5, int(n_trades))
 
     def load_pair_state(self, symbol: str, timeframe: str) -> ModelWeights | None:
-        """Carga pesos calibrados, stats Bayesianos e insights del par al activarlo."""
+        """Carga pesos calibrados, stats Bayesianos (par + pool del mercado) e insights."""
         sym = symbol.upper()
-        weights = self._repo.load_scorer_weights(sym, timeframe)
+        pool_sym = f"__POOL_{self.market.value.upper()}__"
+        weights = self._repo.load_scorer_weights(sym, timeframe) or self._repo.load_scorer_weights(
+            pool_sym, timeframe
+        )
         self._scorer.reload_weights(weights)
         if hasattr(self._scorer, "seed_from_insights"):
             insights = self._repo.list_learned_insights(
@@ -109,8 +114,9 @@ class LearningService:
             )
             self._scorer.seed_from_insights(insights)  # type: ignore[attr-defined]
         if hasattr(self._scorer, "load_buckets"):
-            buckets = self._repo.list_bayesian_buckets(symbol=sym, timeframe=timeframe)
-            self._scorer.load_buckets(buckets)  # type: ignore[attr-defined]
+            pool_buckets = self._repo.list_bayesian_buckets(symbol=pool_sym, timeframe=timeframe)
+            pair_buckets = self._repo.list_bayesian_buckets(symbol=sym, timeframe=timeframe)
+            self._scorer.load_buckets([*pool_buckets, *pair_buckets])  # type: ignore[attr-defined]
         self.refresh_drift(sym, timeframe)
         return weights
 
@@ -203,16 +209,31 @@ class LearningService:
         # No contaminar pesos/stats del motor en vivo con prácticas de Gimnasio
         if origin_norm != "gym" and trade.r_multiple is not None:
             if hasattr(self._scorer, "update_bayesian_observation"):
+                gid_used = trade.strategy_group_id or "impulso_rapido"
+                reg_used = trade.regime or "unknown"
+                sess_used = trade.session or "FUERA_SESION"
                 bucket: BayesianBucket = self._scorer.update_bayesian_observation(  # type: ignore[attr-defined]
                     symbol=sym,
                     timeframe=tf,
-                    strategy_group_id=trade.strategy_group_id or "impulso_rapido",
-                    regime=trade.regime or "unknown",
+                    strategy_group_id=gid_used,
+                    regime=reg_used,
                     mtf_aligned=trade.mtf_aligned,
-                    session=trade.session or "FUERA_SESION",
+                    session=sess_used,
                     r_multiple=float(trade.r_multiple),
+                    market=trade.market,
                 )
                 self._repo.save_bayesian_bucket(bucket)
+                if hasattr(self._scorer, "get_market_pool_bucket"):
+                    pool_bucket = self._scorer.get_market_pool_bucket(  # type: ignore[attr-defined]
+                        market=trade.market,
+                        timeframe=tf,
+                        strategy_group_id=gid_used,
+                        regime=reg_used,
+                        mtf_aligned=trade.mtf_aligned,
+                        session=sess_used,
+                    )
+                    if pool_bucket is not None:
+                        self._repo.save_bayesian_bucket(pool_bucket)
 
             self.refresh_drift(sym, tf)
             self._refresh_proposals(sym, tf, trade.strategy_group_id)
@@ -316,6 +337,7 @@ class LearningService:
                 symbol=symbol.upper(),
                 timeframe=timeframe,
                 min_total_samples=min_total_samples,
+                market=self.market,
             )
             self._active_train_handle = handle
             return handle
@@ -334,6 +356,7 @@ class LearningService:
             symbol=symbol.upper(),
             timeframe=timeframe,
             min_total_samples=min_total_samples,
+            market=self.market,
         )
         self.apply_training_outcome(outcome)
         return outcome

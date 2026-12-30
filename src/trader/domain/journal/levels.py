@@ -354,3 +354,98 @@ def replay_offline_candles(
         hit_close_time_ms=None,
         candles_processed=processed,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SlManagementAction:
+    """Propuesta pura de ajuste protector de SL en Paper (Auto-BE neto o Auto-Trailing)."""
+
+    new_sl: float | None
+    kind: str  # "NONE" | "BREAKEVEN" | "TRAILING"
+    reason: str = ""
+
+
+def compute_paper_sl_management(
+    *,
+    side: Side,
+    entry_price: float,
+    original_sl: float,
+    current_sl: float,
+    take_profit: float,
+    price: float,
+    high: float | None = None,
+    low: float | None = None,
+    atr: float = 0.0,
+    total_friction_pct: float = 0.0,
+    breakeven_enabled: bool = True,
+    breakeven_trigger_r: float = 1.2,
+    trailing_enabled: bool = False,
+    trailing_trigger_r: float = 1.5,
+    trailing_atr_mult: float = 1.0,
+    breakeven_applied: bool = False,
+) -> SlManagementAction:
+    """Evalúa Auto-Breakeven neto y Auto-Trailing opcional en O(1) (JAMÁS mueve el SL en contra)."""
+    orig_risk = abs(entry_price - original_sl)
+    if entry_price <= 0.0 or orig_risk <= 1e-9:
+        return SlManagementAction(None, "NONE")
+
+    tol = max(abs(entry_price) * 1e-6, 1e-9)
+    best_p = max(price, high if high is not None else price) if side is Side.BUY else min(
+        price, low if low is not None else price
+    )
+    fav_r = (
+        (best_p - entry_price) / orig_risk
+        if side is Side.BUY
+        else (entry_price - best_p) / orig_risk
+    )
+    if fav_r <= 0.0:
+        return SlManagementAction(None, "NONE")
+
+    candidate_sl: float | None = None
+    kind = "NONE"
+    reason = ""
+
+    # 1) Auto-Breakeven neto (cubre comisión ida/vuelta + spread)
+    if breakeven_enabled and not breakeven_applied and fav_r >= max(0.5, float(breakeven_trigger_r)):
+        f_pct = max(0.0, float(total_friction_pct))
+        net_be = entry_price * (1.0 + f_pct) if side is Side.BUY else entry_price * (1.0 - f_pct)
+        improves = (net_be > current_sl + tol and net_be < take_profit - tol) if side is Side.BUY else (
+            net_be < current_sl - tol and net_be > take_profit + tol
+        )
+        if improves:
+            candidate_sl = net_be
+            kind = "BREAKEVEN"
+            reason = f"Auto-BE neto activado en +{breakeven_trigger_r:.2f}R (cubre fricción {f_pct * 100:.2f}%)."
+
+    # 2) Auto-Trailing opcional (solo si está activado, TP >= 2.0R y ATR válido)
+    orig_rr = abs(take_profit - entry_price) / orig_risk
+    if (
+        trailing_enabled
+        and orig_rr >= 2.0 - 1e-6
+        and atr > 0.0
+        and fav_r >= max(1.0, float(trailing_trigger_r))
+    ):
+        dist = max(0.5, float(trailing_atr_mult)) * atr
+        trail_sl = (best_p - dist) if side is Side.BUY else (best_p + dist)
+        ref_sl = candidate_sl if candidate_sl is not None else current_sl
+        improves_trail = (
+            trail_sl > ref_sl + tol and trail_sl < take_profit - tol
+        ) if side is Side.BUY else (
+            trail_sl < ref_sl - tol and trail_sl > take_profit + tol
+        )
+        if improves_trail:
+            candidate_sl = trail_sl
+            kind = "TRAILING"
+            reason = f"Auto-Trailing activado en +{fav_r:.2f}R ({trailing_atr_mult:.2f}× ATR)."
+
+    # Regla de oro: jamás mover el SL hacia atrás / en contra del trade
+    if candidate_sl is not None:
+        strictly_better = (
+            candidate_sl > current_sl + tol and candidate_sl >= original_sl - tol
+        ) if side is Side.BUY else (
+            candidate_sl < current_sl - tol and candidate_sl <= original_sl + tol
+        )
+        if strictly_better:
+            return SlManagementAction(candidate_sl, kind, reason)
+
+    return SlManagementAction(None, "NONE")

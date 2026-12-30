@@ -60,6 +60,7 @@ class SignalScore:
     risk_multiplier: float  # 0.5 (conservador) | 1.0 (normal) | 1.25 (alto)
     source: str  # "warmup" | "bayesian" | "hybrid_logistic"
     sample_size: int
+    calibration_origin: str = ""  # ej. "pool Cripto 15m: 24" | "par: 18"
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +191,11 @@ class AutoPilotConfig:
     max_open_positions: int = 3
     allow_asset_rotation: bool = True
     asset_idle_candles: int = 4
+    max_same_side_positions: int = 2
+    sl_cooldown_candles: int = 3
+    max_friction_r: float = 0.35
+    fee_bps_per_side: float = 10.0
+    spread_bps: float = 2.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +208,7 @@ class AutoPilotDecision:
     stop_loss: float
     take_profit: float
     risk_multiplier: float = 1.0
+    skip_category: str = ""  # "" | "cap" | "friction" | "correlation" | "cooldown" | "score"
 
 
 @dataclass(frozen=True, slots=True)

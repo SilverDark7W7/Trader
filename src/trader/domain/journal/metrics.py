@@ -12,21 +12,50 @@ from trader.domain.models import DailyReview, DayVerdict, Side, TradeRecord
 DEFAULT_TILT_TAGS: frozenset[str] = frozenset({"FOMO", "Sobreoperar"})
 
 
+def compute_friction_r(
+    entry_price: float,
+    stop_loss: float,
+    *,
+    fee_bps_per_side: float = 0.0,
+    spread_bps: float = 0.0,
+) -> tuple[float, float]:
+    """Devuelve (total_friction_pct, friction_r) para comisión ida/vuelta + spread en O(1)."""
+    total_friction_pct = (2.0 * max(0.0, float(fee_bps_per_side)) + max(0.0, float(spread_bps))) / 10_000.0
+    if entry_price <= 0.0 or total_friction_pct <= 0.0:
+        return total_friction_pct, 0.0
+    sl_dist_pct = abs(entry_price - stop_loss) / entry_price
+    if sl_dist_pct <= 1e-9:
+        return total_friction_pct, 0.0
+    return total_friction_pct, total_friction_pct / sl_dist_pct
+
+
 def calculate_trade_outcome(
     side: Side,
     entry_price: float,
     stop_loss: float,
     exit_price: float,
     risk_amount: float = 100.0,
+    *,
+    fee_bps_per_side: float = 0.0,
+    spread_bps: float = 0.0,
+    original_stop_loss: float | None = None,
 ) -> tuple[float, float]:
-    """Calcula (pnl, r_multiple) a partir de precios de entrada, SL y salida."""
-    risk_dist = abs(entry_price - stop_loss)
+    """Calcula (pnl_neto, r_multiple_neto) descontando comisiones ida/vuelta + spread si aplican."""
+    ref_sl = original_stop_loss if (original_stop_loss is not None and original_stop_loss > 0.0) else stop_loss
+    risk_dist = abs(entry_price - ref_sl)
     if risk_dist <= 0.0:
         return 0.0, 0.0
     price_diff = (exit_price - entry_price) if side is Side.BUY else (entry_price - exit_price)
-    r_multiple = price_diff / risk_dist
-    pnl = r_multiple * risk_amount
-    return pnl, r_multiple
+    gross_r = price_diff / risk_dist
+    _f_pct, friction_r = compute_friction_r(
+        entry_price,
+        ref_sl,
+        fee_bps_per_side=fee_bps_per_side,
+        spread_bps=spread_bps,
+    )
+    net_r = gross_r - friction_r
+    pnl = net_r * risk_amount
+    return pnl, net_r
 
 
 def aggregate_error_counts(trades: Sequence[TradeRecord]) -> tuple[tuple[str, int], ...]:

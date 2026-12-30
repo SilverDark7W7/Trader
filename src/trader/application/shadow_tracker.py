@@ -10,23 +10,53 @@ from uuid import uuid4
 
 from trader.domain.events import CandleUpdated, PositionPriceTick, ShadowTradeResolved
 from trader.domain.journal.levels import HitLevel, check_sl_tp_hit, replay_offline_candles
+from trader.domain.journal.metrics import compute_friction_r
 from trader.domain.learning.models import ShadowTrade
-from trader.domain.models import Candle, Side
+from trader.domain.models import Candle, MarketType, Side
 from trader.ports.storage import StorageRepository
 
 
 class ShadowTracker:
-    """Vigila señales rechazadas por el filtro adaptativo hasta SL o TP (multi-par + catch-up)."""
+    """Vigila señales rechazadas por el filtro adaptativo hasta SL o TP (multi-par + catch-up + fricción neta)."""
 
     def __init__(
         self,
         repo: StorageRepository,
         publish: Callable[[object], None] | None = None,
+        *,
+        fee_bps_per_side: float = 0.0,
+        spread_bps: float = 0.0,
     ) -> None:
         self._repo = repo
         self._publish = publish or (lambda _evt: None)
+        self._fee_bps_per_side = max(0.0, float(fee_bps_per_side))
+        self._spread_bps = max(0.0, float(spread_bps))
         self._lock = threading.RLock()
         self._open_shadows: dict[str, list[ShadowTrade]] = {}
+
+    def update_friction(self, *, fee_bps_per_side: float, spread_bps: float) -> None:
+        with self._lock:
+            self._fee_bps_per_side = max(0.0, float(fee_bps_per_side))
+            self._spread_bps = max(0.0, float(spread_bps))
+
+    def _net_r_for_hit(self, sh: ShadowTrade, hit: HitLevel) -> float:
+        risk = abs(sh.entry_price - sh.stop_loss)
+        reward = abs(sh.take_profit - sh.entry_price)
+        gross_r = (reward / risk) if (hit is HitLevel.TP and risk > 1e-9) else -1.0
+        with self._lock:
+            fee_bps = self._fee_bps_per_side
+            spread_bps = self._spread_bps
+        # En Forex no aplica comisión Spot de exchange crypto, solo spread
+        sym_u = sh.symbol.upper()
+        is_crypto = sym_u.endswith(("USDT", "BUSD", "USDC", "FDUSD", "BTC", "ETH")) and len(sym_u) > 4
+        eff_fee = fee_bps if is_crypto else 0.0
+        _fp, friction_r = compute_friction_r(
+            sh.entry_price,
+            sh.stop_loss,
+            fee_bps_per_side=eff_fee,
+            spread_bps=spread_bps,
+        )
+        return round(gross_r - friction_r, 4)
 
     def open_count(self, symbol: str | None = None) -> int:
         with self._lock:
@@ -63,14 +93,12 @@ class ShadowTracker:
                     candles=candles,
                 )
                 if res.hit_level is not None and res.hit_close_time_ms is not None:
-                    risk = abs(sh.entry_price - sh.stop_loss)
-                    reward = abs(sh.take_profit - sh.entry_price)
-                    r_mult = (reward / risk) if (res.hit_level is HitLevel.TP and risk > 1e-9) else -1.0
+                    r_mult = self._net_r_for_hit(sh, res.hit_level)
                     done = replace(
                         sh,
                         resolved_at=datetime.fromtimestamp(res.hit_close_time_ms / 1000.0, tz=UTC),
                         hit_level=res.hit_level.value,
-                        r_multiple=round(r_mult, 4),
+                        r_multiple=r_mult,
                     )
                     self._repo.save_shadow_trade(done)
                     self._publish(ShadowTradeResolved(shadow_trade=done))
@@ -110,14 +138,12 @@ class ShadowTracker:
                 candles=candles,
             )
             if res.hit_level is not None and res.hit_close_time_ms is not None:
-                risk = abs(sh.entry_price - sh.stop_loss)
-                reward = abs(sh.take_profit - sh.entry_price)
-                r_mult = (reward / risk) if (res.hit_level is HitLevel.TP and risk > 1e-9) else -1.0
+                r_mult = self._net_r_for_hit(sh, res.hit_level)
                 done = replace(
                     sh,
                     resolved_at=datetime.fromtimestamp(res.hit_close_time_ms / 1000.0, tz=UTC),
                     hit_level=res.hit_level.value,
-                    r_multiple=round(r_mult, 4),
+                    r_multiple=r_mult,
                 )
                 resolved_list.append(done)
             else:
@@ -208,14 +234,12 @@ class ShadowTracker:
             if hit is None:
                 still_open.append(sh)
                 continue
-            risk = abs(sh.entry_price - sh.stop_loss)
-            reward = abs(sh.take_profit - sh.entry_price)
-            r_mult = (reward / risk) if (hit is HitLevel.TP and risk > 1e-9) else -1.0
+            r_mult = self._net_r_for_hit(sh, hit)
             done = replace(
                 sh,
                 resolved_at=datetime.fromtimestamp(timestamp_ms / 1000.0, tz=UTC),
                 hit_level=hit.value,
-                r_multiple=round(r_mult, 4),
+                r_multiple=r_mult,
             )
             resolved_list.append(done)
 

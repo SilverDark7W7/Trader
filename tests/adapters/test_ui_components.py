@@ -1767,3 +1767,111 @@ def test_five_clarity_adjustments_auto_banner_alerts_playbook_pills_and_crossed_
     ms = dash.minimumSizeHint()
     assert ms.width() <= 1150 and ms.height() <= 600
     dash.close()
+
+
+def test_bloque1_ui_settings_friction_correlation_cooldown_be_trailing_alerts_and_min_size() -> None:
+    """Bloque 1 UI: controles de fricción/perfil, correlación, cooldown, Auto-BE/Trailing, alertas, Criterio IA pool y minSize."""
+    from trader.config import UiPreferences
+    from trader.domain.events import AutoPilotSignalSkipped, SignalScoredEvent
+    from trader.domain.learning.models import ScoreReason, SignalScore
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+    candles = [_candle(i, 50_000.0 + i * 5.0) for i in range(60)]
+    vm.load_history("BTCUSDT", "15m", candles)
+    dash = DashboardWindow(vm, ["BTCUSDT", "ETHUSDT"], ["1m", "5m", "15m", "1h", "4h"])
+
+    # 1) Controles de Bloque 1 en SettingsWidget + selector de perfil Spot/Futuros
+    sw = dash._settings_widget
+    p_in = UiPreferences(
+        paper_fee_bps_per_side=4.0,
+        paper_spread_bps=2.0,
+        auto_max_friction_r=0.30,
+        auto_max_same_side_positions=3,
+        auto_sl_cooldown_candles=5,
+        paper_auto_breakeven_enabled=True,
+        paper_auto_breakeven_trigger_r=1.35,
+        paper_auto_trailing_enabled=True,
+        paper_auto_trailing_trigger_r=1.75,
+        paper_auto_trailing_atr_mult=1.2,
+    )
+    sw.load_preferences(p_in)
+    p_out = sw.current_preferences()
+    assert p_out.paper_fee_bps_per_side == 4.0
+    assert p_out.paper_spread_bps == 2.0
+    assert p_out.auto_max_friction_r == 0.30
+    assert p_out.auto_max_same_side_positions == 3
+    assert p_out.auto_sl_cooldown_candles == 5
+    assert p_out.paper_auto_breakeven_enabled is True
+    assert p_out.paper_auto_breakeven_trigger_r == 1.35
+    assert p_out.paper_auto_trailing_enabled is True
+    assert p_out.paper_auto_trailing_trigger_r == 1.75
+    assert p_out.paper_auto_trailing_atr_mult == 1.2
+    assert sw._cmb_fee_profile.currentData() == "futures"
+
+    # Cambiar perfil a Spot (10+2 bps)
+    idx_spot = sw._cmb_fee_profile.findData("spot")
+    assert idx_spot >= 0
+    sw._cmb_fee_profile.setCurrentIndex(idx_spot)
+    assert sw.current_preferences().paper_fee_bps_per_side == 10.0
+    assert sw.current_preferences().paper_spread_bps == 2.0
+
+    # 2) Alertas diferenciadas: AUTO FRICCIÓN, AUTO CORRELACIÓN y AUTO COOLDOWN
+    vm.on_event(
+        AutoPilotSignalSkipped(
+            symbol="BTCUSDT",
+            timeframe="1m",
+            reason="BTCUSDT 1m: comisiones consumen 0.82R (máx. 0.35R)",
+            category="friction",
+        )
+    )
+    vm.on_event(
+        AutoPilotSignalSkipped(
+            symbol="SOLUSDT",
+            timeframe="15m",
+            reason="Máx. 2 SELL abiertas en Cripto",
+            category="correlation",
+        )
+    )
+    vm.on_event(
+        AutoPilotSignalSkipped(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            reason="ETHUSDT esperando 2/3 velas tras SL",
+            category="cooldown",
+        )
+    )
+    labels = [a.label for a in vm.alerts]
+    assert any("AUTO FRICCIÓN" in lbl for lbl in labels)
+    assert any("AUTO CORRELACIÓN" in lbl for lbl in labels)
+    assert any("AUTO COOLDOWN" in lbl for lbl in labels)
+
+    # 3) Tarjeta Criterio IA muestra el origen del pool (ej. 'Calibrado (pool Cripto 15m: 24)')
+    vm.on_event(
+        SignalScoredEvent(
+            symbol="BTCUSDT",
+            timeframe="15m",
+            strategy_group_id="impulso_rapido",
+            side="buy",
+            score=SignalScore(
+                probability_tp=0.61,
+                expected_r=0.83,
+                confidence="Calibrado",
+                reasons=(ScoreReason("A favor de MTF 1h", 9.0, "+"),),
+                suggested_action="OPERAR",
+                risk_multiplier=1.1,
+                source="bayesian",
+                sample_size=24,
+                calibration_origin="pool Cripto 15m: 24",
+            ),
+        )
+    )
+    assert "pool Cripto 15m: 24" in dash._lbl_ai_conf.text()
+
+    # 4) Invariante X11/Windows intacto: minimumSizeHint <= 1150x600 incluso a 18px y 22px
+    for big_px in (18, 22):
+        dash.apply_preferences(UiPreferences(font_size=big_px))
+        ms = dash.minimumSizeHint()
+        assert ms.width() <= 1150, f"Ancho mínimo excedido ({ms.width()}) con {big_px}px"
+        assert ms.height() <= 600, f"Alto mínimo excedido ({ms.height()}) con {big_px}px"
+    dash.close()

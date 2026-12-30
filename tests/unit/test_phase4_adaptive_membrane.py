@@ -19,8 +19,10 @@ from trader.config import load_settings
 from trader.domain.events import (
     CandleUpdated,
     DriftStatusUpdated,
+    PositionPriceTick,
     SignalConfirmed,
     StrategyContextUpdated,
+    TradeClosed,
 )
 from trader.domain.learning.autopsy import diagnose_trade
 from trader.domain.learning.drift import evaluate_drift
@@ -1280,7 +1282,7 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
             max_confluences=4,
             price=1_550.0,
             timestamp_ms=1_700_000_000_000,
-            indicators={"atr": 5.0, "stop_suggest": 1_542.5, "target_suggest": 1_565.0},
+            indicators={"atr": 12.0, "stop_suggest": 1_532.0, "target_suggest": 1_586.0},
         )
         auto.handle(SignalConfirmed(signal=sig))
         assert "ETHUSDT" in paper.open_positions
@@ -1395,3 +1397,490 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
             Path(__file__).resolve().parents[2] / "src" / "trader" / "adapters" / "ui" / "app_controller.py"
         ).read_text(encoding="utf-8")
         assert "list_favorites(" not in app_ctrl_src
+
+
+def test_bloque1_mejora0_net_friction_live_offline_shadow_and_antifriction_filter(tmp_path: Path) -> None:
+    """Bloque 1 · Mejora 0: comisiones+spread netos en Paper (vivo y offline), Shadow y filtro Anti-Fricción."""
+    from trader.config import UiPreferences, load_ui_preferences, save_ui_preferences
+    from trader.domain.events import AutoPilotSignalSkipped, TradeClosed
+    from trader.domain.journal.metrics import compute_friction_r
+
+    # 1) Validación y persistencia en UiPreferences
+    prefs_p = tmp_path / "b1_m0_prefs.json"
+    default_p = UiPreferences()
+    assert default_p.paper_fee_bps_per_side == 10.0
+    assert default_p.paper_spread_bps == 2.0
+    assert default_p.auto_max_friction_r == 0.35
+    clamped = UiPreferences(
+        paper_fee_bps_per_side=99.0,
+        paper_spread_bps=-5.0,
+        auto_max_friction_r=0.01,
+    ).normalized()
+    assert clamped.paper_fee_bps_per_side == 50.0
+    assert clamped.paper_spread_bps == 0.0
+    assert clamped.auto_max_friction_r == 0.05
+    save_ui_preferences(UiPreferences(paper_fee_bps_per_side=4.0, paper_spread_bps=2.0, auto_max_friction_r=0.30), prefs_p)
+    loaded_p = load_ui_preferences(prefs_p)
+    assert loaded_p.paper_fee_bps_per_side == 4.0 and loaded_p.auto_max_friction_r == 0.30
+
+    # 2) Contabilidad neta exacta en PaperTrader (vivo + offline catch-up) y ShadowTracker
+    # Entrada 100.0, SL 99.0 (1.0% dist), TP 102.0 (+2.0R bruto). Spot 10+10+2 = 22 bps (0.22%) => friction_r = 0.22R
+    fp, fr = compute_friction_r(100.0, 99.0, fee_bps_per_side=10.0, spread_bps=2.0)
+    assert abs(fp - 0.0022) < 1e-9
+    assert abs(fr - 0.22) < 1e-9
+
+    with SqliteStorageRepository(tmp_path / "b1_m0.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=1_000.0,
+                risk_per_trade_pct=1.0,  # $10 riesgo base
+                fee_bps_per_side=10.0,
+                spread_bps=2.0,
+                auto_breakeven_enabled=False,
+            ),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        paper.open_autopilot_trade(
+            symbol="SOLUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=100.0,
+            stop_loss=99.0,
+            take_profit=102.0,
+        )
+        # Toca TP en vivo -> neto = +2.00R - 0.22R = +1.78R; PnL = +$17.80
+        paper.handle(PositionPriceTick("SOLUSDT", 102.0, 102.0, 100.0, 1_700_000_060_000))
+        closed_evts = [e for e in events if isinstance(e, TradeClosed) and e.trade.symbol == "SOLUSDT"]
+        assert len(closed_evts) == 1
+        closed_live = closed_evts[-1].trade
+        assert closed_live.r_multiple is not None
+        assert abs(closed_live.r_multiple - 1.78) < 0.01
+        assert closed_live.pnl is not None and abs(closed_live.pnl - 17.80) < 0.05
+        assert "Fricción neta" in closed_live.notes
+
+        # Cierre offline (catch_up_candles) también descuenta fricción neta en SL (-1.00R - 0.22R = -1.22R)
+        opened_off = paper.open_autopilot_trade(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=100.0,
+            stop_loss=99.0,
+            take_profit=102.0,
+        )
+        assert opened_off is not None
+        off_candle = Candle(
+            MarketType.CRYPTO,
+            "ETHUSDT",
+            "15m",
+            int(opened_off.opened_at.timestamp() * 1000) + 60_000,
+            int(opened_off.opened_at.timestamp() * 1000) + 960_000,
+            99.8,
+            100.1,
+            98.9,  # cruza SL 99.0 offline
+            99.5,
+            100.0,
+            True,
+        )
+        closed_off = paper.catch_up_candles("ETHUSDT", "15m", [off_candle])
+        assert closed_off is not None
+        assert closed_off.r_multiple is not None and abs(closed_off.r_multiple - (-1.22)) < 0.01
+
+        # ShadowTracker también descuenta fricción neta
+        from trader.domain.events import ShadowTradeResolved
+
+        shadow = ShadowTracker(repo=repo, publish=events.append, fee_bps_per_side=10.0, spread_bps=2.0)
+        shadow.record_rejected(
+            symbol="ADAUSDT",
+            timeframe="15m",
+            strategy_group_id="impulso_rapido",
+            side=Side.BUY,
+            entry_price=100.0,
+            stop_loss=99.0,
+            take_profit=102.0,
+            probability_tp=0.45,
+            rejection_reason="test",
+        )
+        shadow.handle(PositionPriceTick("ADAUSDT", 102.0, 102.1, 99.9, 1_700_000_060_000))
+        res_evts = [e for e in events if isinstance(e, ShadowTradeResolved) and e.shadow_trade.symbol == "ADAUSDT"]
+        assert len(res_evts) == 1 and res_evts[-1].shadow_trade.hit_level == "TP"
+        assert res_evts[-1].shadow_trade.r_multiple is not None
+        assert abs(res_evts[-1].shadow_trade.r_multiple - 1.78) < 0.01
+
+        # 3) Filtro Anti-Fricción en AutoPilotService: bloquea SL angosto de 1m (0.25% -> 0.88R > 0.35R)
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "b1_m0.db", publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            config=AutoPilotConfig(
+                fee_bps_per_side=10.0,
+                spread_bps=2.0,
+                max_friction_r=0.35,
+            ),
+            publish=events.append,
+        )
+        auto.set_enabled(True)
+        tight_sig = SignalConfirmed(
+            signal=SignalSnapshot(
+                symbol="BTCUSDT",
+                timeframe="1m",
+                stage=SignalStage.CONFIRMED,
+                side=Side.BUY,
+                confluences=4,
+                max_confluences=4,
+                price=50_000.0,
+                timestamp_ms=1_700_000_000_000,
+                # SL a 0.25% ($125) => 22bps / 25bps = 0.88R > 0.35R
+                indicators={"atr": 80.0, "stop_suggest": 49_875.0, "target_suggest": 50_250.0},
+            )
+        )
+        auto.handle(tight_sig)
+        assert "BTCUSDT" not in paper.open_positions
+        assert shadow.open_count("BTCUSDT") == 1
+        fr_skips = [e for e in events if isinstance(e, AutoPilotSignalSkipped) and e.category == "friction"]
+        assert len(fr_skips) == 1
+        assert "comisiones consumen" in fr_skips[0].reason
+        assert any(isinstance(e, TradeClosed) for e in events)
+
+
+def test_bloque1_mejora4_hierarchical_bayesian_pooling_isolation_and_spawn_pool_trainer(tmp_path: Path) -> None:
+    """Bloque 1 · Mejora 4: pooling Bayesiano jerárquico por (mercado, TF), aislamiento estricto y pool en trainer."""
+    from trader.adapters.ml.trainer import SpawnTrainerRunner
+    from trader.domain.models import TradeRecord
+
+    db_path = tmp_path / "b1_m4.db"
+    with SqliteStorageRepository(db_path) as repo:
+        scorer = BayesianLogisticScorer(min_samples_calibrated=15)
+        learning = LearningService(repo=repo, scorer=scorer, db_path=db_path, market=MarketType.CRYPTO)
+
+        # Sembrar 24 cierres repartidos en BTCUSDT, ETHUSDT y SOLUSDT en Cripto 15m (8 por par)
+        base_dt = datetime(2026, 12, 1, 14, 0, tzinfo=UTC)
+        syms = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+        for i in range(24):
+            sym = syms[i % 3]
+            won = i % 3 != 0  # ~67% win rate con MTF alineado
+            r_val = 1.78 if won else -1.22
+            tr = TradeRecord(
+                trade_id=f"pool-{i}",
+                market=MarketType.CRYPTO,
+                symbol=sym,
+                timeframe="15m",
+                side=Side.BUY,
+                origin="paper_signal",
+                opened_at=base_dt + timedelta(hours=i),
+                closed_at=base_dt + timedelta(hours=i, minutes=30),
+                entry_price=100.0,
+                stop_loss=99.0,
+                take_profit=102.0,
+                exit_price=102.0 if won else 99.0,
+                pnl=17.8 if won else -12.2,
+                r_multiple=r_val,
+                strategy_group_id="impulso_rapido",
+                regime="trending",
+                adx=28.0 if won else 14.0,
+                atr_pct=0.80,
+                mtf_aligned=True if won else False,
+                session="NY",
+                has_real_volume=True,
+                indicators_snapshot={"adx": 28.0 if won else 14.0, "atr": 0.7, "volume_ratio": 2.0 if won else 0.7},
+            )
+            repo.save_trade(tr)
+            learning.process_closed_trade(tr)
+        repo.flush()
+
+        # 1) Nuevo par Cripto 15m (AVAXUSDT, 0 operaciones propias) carga pool Cripto 15m y sale de WARMUP
+        learning.load_pair_state("AVAXUSDT", "15m")
+        avax_15m = SignalFeatures(
+            symbol="AVAXUSDT",
+            timeframe="15m",
+            market=MarketType.CRYPTO,
+            strategy_group_id="impulso_rapido",
+            side=Side.BUY,
+            entry_price=20.0,
+            stop_loss=19.7,
+            take_profit=20.6,
+            regime="trending",
+            adx=28.0,
+            atr=0.2,
+            atr_pct=1.0,
+            mtf_aligned=True,
+            session="NY",
+            relative_volume=1.9,
+            rr_ratio=2.0,
+        )
+        sc_avax_15m = scorer.score(avax_15m)
+        assert sc_avax_15m.source == "bayesian"
+        assert sc_avax_15m.confidence == "Calibrado"
+        assert "pool Cripto 15m" in sc_avax_15m.calibration_origin
+
+        # 2) Aislamiento estricto: Cripto 1m NO mezcla con 15m -> sigue en WARMUP
+        avax_1m = SignalFeatures(
+            symbol="AVAXUSDT",
+            timeframe="1m",
+            market=MarketType.CRYPTO,
+            strategy_group_id="impulso_rapido",
+            side=Side.BUY,
+            entry_price=20.0,
+            stop_loss=19.7,
+            take_profit=20.6,
+            regime="trending",
+            adx=28.0,
+            atr=0.2,
+            atr_pct=1.0,
+            mtf_aligned=True,
+            session="NY",
+            relative_volume=1.9,
+            rr_ratio=2.0,
+        )
+        assert scorer.score(avax_1m).source == "warmup"
+
+        # 3) Aislamiento estricto: Forex 15m NO mezcla con Cripto 15m -> sigue en WARMUP
+        eur_15m = SignalFeatures(
+            symbol="EURUSD",
+            timeframe="15m",
+            market=MarketType.FOREX,
+            strategy_group_id="impulso_rapido",
+            side=Side.BUY,
+            entry_price=1.10,
+            stop_loss=1.095,
+            take_profit=1.11,
+            regime="trending",
+            adx=28.0,
+            atr=0.003,
+            atr_pct=0.27,
+            mtf_aligned=True,
+            session="NY",
+            relative_volume=1.0,
+            has_real_volume=False,
+            rr_ratio=2.0,
+        )
+        assert scorer.score(eur_15m).source == "warmup"
+
+        # 4) Entrenador Walk-Forward en subproceso spawn usa el pool combinado (crypto, 15m) para AVAXUSDT (0 ops propias)
+        runner = SpawnTrainerRunner()
+        outcome = runner.run_sync(
+            db_path=db_path,
+            symbol="AVAXUSDT",
+            timeframe="15m",
+            min_total_samples=20,
+            timeout_s=20.0,
+            market=MarketType.CRYPTO,
+        )
+        assert "pool" in outcome.reason.lower()
+        assert outcome.weights is not None
+        assert outcome.weights.train_samples + outcome.weights.oos_samples == 24
+
+
+def test_bloque1_mejora5_same_side_correlation_cap_and_sl_cooldown(tmp_path: Path) -> None:
+    """Bloque 1 · Mejora 5: tope de operaciones del mismo lado (correlación) y cooldown en velas tras SL."""
+    from trader.domain.events import AutoPilotSignalSkipped
+
+    with SqliteStorageRepository(tmp_path / "b1_m5.db") as repo:
+        events: list[object] = []
+        scan_calls: list[str] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=1_000.0,
+                risk_per_trade_pct=1.0,
+                auto_breakeven_enabled=False,
+            ),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "b1_m5.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            config=AutoPilotConfig(
+                max_open_positions=4,
+                max_same_side_positions=2,
+                sl_cooldown_candles=3,
+                allow_asset_rotation=True,
+                allow_playbook_switch=False,
+            ),
+            publish=events.append,
+            on_request_asset_scan=lambda sym, _tf, _mkt, _o: scan_calls.append(sym),
+        )
+        auto.set_enabled(True)
+
+        def _sig(sym: str, side: Side, price: float = 100.0) -> SignalConfirmed:
+            sl = price * (0.99 if side is Side.BUY else 1.01)
+            tp = price * (1.02 if side is Side.BUY else 0.98)
+            return SignalConfirmed(
+                signal=SignalSnapshot(
+                    symbol=sym,
+                    timeframe="15m",
+                    stage=SignalStage.CONFIRMED,
+                    side=side,
+                    confluences=4,
+                    max_confluences=4,
+                    price=price,
+                    timestamp_ms=1_700_000_000_000,
+                    indicators={"atr": price * 0.007, "stop_suggest": sl, "target_suggest": tp},
+                )
+            )
+
+        # Abrir 2 BUY en Cripto (BTCUSDT, ETHUSDT) -> permitido
+        auto.handle(_sig("BTCUSDT", Side.BUY))
+        auto.handle(_sig("ETHUSDT", Side.BUY))
+        assert set(paper.open_positions.keys()) == {"BTCUSDT", "ETHUSDT"}
+
+        # 3ª BUY en SOLUSDT -> BLOQUEADA por correlación (máx 2 BUY en Cripto) + enviada a ShadowTracker
+        auto.handle(_sig("SOLUSDT", Side.BUY))
+        assert "SOLUSDT" not in paper.open_positions
+        assert shadow.open_count("SOLUSDT") == 1
+        corr_evts = [e for e in events if isinstance(e, AutoPilotSignalSkipped) and e.category == "correlation"]
+        assert len(corr_evts) == 1 and "Máx. 2 BUY" in corr_evts[0].reason
+
+        # Pero una SELL en ADAUSDT SÍ se permite (dirección opuesta y cupo global 3/4)
+        auto.handle(_sig("ADAUSDT", Side.SELL))
+        assert "ADAUSDT" in paper.open_positions
+
+        # Cerrar BTCUSDT en SL -> activa cooldown de 3 velas cerradas en BTCUSDT
+        from trader.domain.events import PaperTradeClosed
+
+        btc_sl = paper.open_positions["BTCUSDT"].stop_loss
+        paper.handle(PositionPriceTick("BTCUSDT", btc_sl - 0.1, 100.0, btc_sl - 0.1, 1_700_000_060_000))
+        btc_closed = [e for e in events if isinstance(e, PaperTradeClosed) and e.trade.symbol == "BTCUSDT"]
+        assert len(btc_closed) == 1
+        auto.handle(btc_closed[-1])  # PaperTradeClosed
+
+        # Señal inmediata en BTCUSDT -> BLOQUEADA por cooldown (3/3) + Shadow + dispara AUTO PAR scan
+        scan_calls.clear()
+        auto.handle(_sig("BTCUSDT", Side.SELL))
+        assert "BTCUSDT" not in paper.open_positions
+        assert shadow.open_count("BTCUSDT") == 1
+        cd_evts = [e for e in events if isinstance(e, AutoPilotSignalSkipped) and e.category == "cooldown"]
+        assert len(cd_evts) == 1 and "3/3 velas tras SL" in cd_evts[0].reason
+        assert "BTCUSDT" in scan_calls
+
+        # Cerrar 3 velas en BTCUSDT -> cooldown baja 3 -> 2 -> 1 -> 0 y ya vuelve a permitir entrada
+        ctx_btc = StrategyContextUpdated(
+            symbol="BTCUSDT",
+            timeframe="15m",
+            group_id="impulso_rapido",
+            regime="trending",
+            regime_reason="Ok",
+            mtf_timeframe="1h",
+            mtf_direction="alcista",
+            mtf_aligned=True,
+            recommendation_status="recomendado",
+            recommendation_reason="Ok",
+            recommended_group_id="impulso_rapido",
+            mentor_message="",
+            is_candle_closed=True,
+        )
+        for _ in range(3):
+            auto.handle(ctx_btc)
+        auto.handle(_sig("BTCUSDT", Side.SELL))
+        assert "BTCUSDT" in paper.open_positions
+
+
+def test_bloque1_mejora3_net_auto_breakeven_never_widens_and_optional_trailing(tmp_path: Path) -> None:
+    """Bloque 1 · Mejora 3: Auto-BE neto a +1.2R cubre comisiones sin retroceder nunca; Trailing apagado por defecto y activo cuando se habilita."""
+    from trader.domain.events import TradeLevelsUpdated
+
+    with SqliteStorageRepository(tmp_path / "b1_m3.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        # Caso A: Auto-BE activo (+1.2R), Trailing APAGADO por defecto
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=1_000.0,
+                risk_per_trade_pct=1.0,
+                fee_bps_per_side=10.0,
+                spread_bps=2.0,
+                auto_breakeven_enabled=True,
+                auto_breakeven_trigger_r=1.2,
+                auto_trailing_enabled=False,
+            ),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        # BUY entrada 100.0, SL 99.0 (riesgo = 1.0), TP 102.5 (+2.5R)
+        paper.open_autopilot_trade(
+            symbol="SOLUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=100.0,
+            stop_loss=99.0,
+            take_profit=102.5,
+            indicators_snapshot={"atr": 0.5},
+        )
+        # A +1.0R (101.0) todavía NO activa BE (trigger 1.2R)
+        paper.handle(PositionPriceTick("SOLUSDT", 101.0, 101.0, 100.0, 1_700_000_010_000))
+        assert paper.open_positions["SOLUSDT"].stop_loss == 99.0
+
+        # A +1.25R (101.25) -> activa Auto-BE neto = 100.0 * (1 + 0.0022) = 100.22
+        paper.handle(PositionPriceTick("SOLUSDT", 101.25, 101.25, 100.5, 1_700_000_020_000))
+        be_sl = paper.open_positions["SOLUSDT"].stop_loss
+        assert abs(be_sl - 100.22) < 1e-6
+        assert any(isinstance(e, TradeLevelsUpdated) and e.trade.symbol == "SOLUSDT" for e in events)
+
+        # Aunque suba a +2.0R (102.0), con auto_trailing_enabled=False NO mueve el SL más allá del BE
+        paper.handle(PositionPriceTick("SOLUSDT", 102.0, 102.0, 101.0, 1_700_000_030_000))
+        assert abs(paper.open_positions["SOLUSDT"].stop_loss - 100.22) < 1e-6
+
+        # Si el precio retrocede y toca el BE neto (100.22) -> cierra en ~0.00R neto (cubriendo comisiones reales!)
+        paper.handle(PositionPriceTick("SOLUSDT", 100.22, 101.0, 100.22, 1_700_000_040_000))
+        be_closed_evts = [e for e in events if isinstance(e, TradeClosed) and e.trade.symbol == "SOLUSDT"]
+        assert len(be_closed_evts) == 1
+        closed_be = be_closed_evts[-1].trade
+        assert closed_be.r_multiple is not None
+        assert abs(closed_be.r_multiple) < 0.02, f"BE neto debió cerrar cerca de 0.00R, fue {closed_be.r_multiple}"
+        assert closed_be.pnl is not None and abs(closed_be.pnl) < 0.25
+
+        # Caso B: Auto-Trailing ENCENDIDO (trigger 1.5R, atr_mult=1.0, orig_rr >= 2.0R)
+        paper_tr = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=1_000.0,
+                risk_per_trade_pct=1.0,
+                fee_bps_per_side=10.0,
+                spread_bps=2.0,
+                auto_breakeven_enabled=True,
+                auto_breakeven_trigger_r=1.2,
+                auto_trailing_enabled=True,
+                auto_trailing_trigger_r=1.5,
+                auto_trailing_atr_mult=1.0,
+            ),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        paper_tr.open_autopilot_trade(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=100.0,
+            stop_loss=99.0,
+            take_profit=103.0,  # 3.0R >= 2.0R
+            indicators_snapshot={"atr": 0.6},
+        )
+        # Sube a +1.8R (101.8) -> trailing SL = 101.8 - 0.6 = 101.20 (estrictamente > BE 100.22)
+        paper_tr.handle(PositionPriceTick("ETHUSDT", 101.8, 101.8, 101.0, 1_700_000_050_000))
+        sl_after_trail = paper_tr.open_positions["ETHUSDT"].stop_loss
+        assert abs(sl_after_trail - 101.20) < 1e-6
+
+        # Retroceso parcial a 101.4 -> SL JAMÁS retrocede (monótono a favor)
+        paper_tr.handle(PositionPriceTick("ETHUSDT", 101.4, 101.6, 101.4, 1_700_000_060_000))
+        assert abs(paper_tr.open_positions["ETHUSDT"].stop_loss - 101.20) < 1e-6
+
+        # Nuevo máximo a 102.4 -> trailing SL avanza a 101.80
+        paper_tr.handle(PositionPriceTick("ETHUSDT", 102.4, 102.4, 101.8, 1_700_000_070_000))
+        assert abs(paper_tr.open_positions["ETHUSDT"].stop_loss - 101.80) < 1e-6
+

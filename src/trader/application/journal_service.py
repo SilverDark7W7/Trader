@@ -215,17 +215,23 @@ class JournalService:
         mfe_atr: float | None = None,
         mae_r: float | None = None,
         mfe_r: float | None = None,
+        fee_bps_per_side: float = 0.0,
+        spread_bps: float = 0.0,
         extra_note: str = "",
     ) -> TradeRecord:
         existing = self._repo.get_trade(trade_id)
         if existing is None:
             raise KeyError(f"Operación no encontrada: {trade_id}")
+        orig_sl = float(existing.indicators_snapshot.get("original_sl", existing.stop_loss))
         pnl, r_mult = calculate_trade_outcome(
             side=existing.side,
             entry_price=existing.entry_price,
             stop_loss=existing.stop_loss,
             exit_price=exit_price,
             risk_amount=risk_amount,
+            fee_bps_per_side=fee_bps_per_side,
+            spread_bps=spread_bps,
+            original_stop_loss=orig_sl,
         )
         if mae_r is None or mfe_r is None:
             w_p = exit_price if worst_price is None else worst_price
@@ -244,7 +250,7 @@ class JournalService:
             exc = compute_excursions(
                 side=existing.side,
                 entry_price=existing.entry_price,
-                stop_loss=existing.stop_loss,
+                stop_loss=orig_sl,
                 worst_price=w_p,
                 best_price=b_p,
                 atr=atr_used,
@@ -284,6 +290,7 @@ class JournalService:
         stop_loss: float,
         take_profit: float,
         lock_sl_widening: bool = False,
+        extra_note: str = "",
     ) -> tuple[TradeRecord, str]:
         """Actualiza SL y TP de una operación abierta con validación, candado y auditoría."""
         existing = self._repo.get_trade(trade_id)
@@ -331,6 +338,8 @@ class JournalService:
         elif audit.kind in (SlAdjustmentKind.PROTECTED, SlAdjustmentKind.BREAKEVEN):
             if audit.note and audit.note not in notes:
                 notes = f"{notes}\n{audit.note}".strip()
+        if extra_note.strip() and extra_note.strip() not in notes:
+            notes = f"{notes}\n{extra_note.strip()}".strip()
 
         updated = replace(
             existing,

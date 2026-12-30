@@ -248,111 +248,99 @@ def train_walk_forward_logistic(
     )
 
 
+def _infer_market_value(symbol: str, market_value: str | None) -> str:
+    if market_value:
+        return market_value.strip().lower()
+    sym = symbol.upper()
+    if any(sym.endswith(suf) and len(sym) > len(suf) for suf in ("USDT", "BUSD", "USDC", "FDUSD", "BTC", "ETH")):
+        return "crypto"
+    return "forex"
+
+
 def _load_training_samples_readonly(
     db_path_str: str,
     symbol: str,
     timeframe: str,
-) -> tuple[list[TrainingSample], ModelWeights | None]:
-    """Lee únicamente trades cerrados y shadow_trades resueltos en SQLite solo lectura (0 red)."""
+    *,
+    market_value: str | None = None,
+    min_total_samples: int = 20,
+) -> tuple[list[TrainingSample], ModelWeights | None, bool]:
+    """Lee únicamente trades cerrados y shadow_trades resueltos en SQLite solo lectura (0 red).
+
+    Si el (symbol, timeframe) individual tiene < min_total_samples, usa automáticamente el pool
+    combinado del mismo (market, timeframe) sin mezclar mercados ni temporalidades.
+    """
     path = Path(db_path_str)
     if not path.exists():
-        return [], None
+        return [], None, False
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
     samples: list[TrainingSample] = []
     prev_weights: ModelWeights | None = None
+    used_market_pool = False
+    mkt_val = _infer_market_value(symbol, market_value)
     try:
         conn.execute("PRAGMA query_only=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
 
-        # 1) Trades cerrados reales/paper/self_study/backtest (excluyendo gym para no mezclar errores humanos de práctica)
-        rows = conn.execute(
-            """
-            SELECT market, symbol, timeframe, side, opened_at, entry_price, stop_loss, take_profit,
-                   r_multiple, indicators_json, strategy_group_id, regime, adx, atr_pct,
-                   mtf_aligned, session, has_real_volume
-            FROM trades
-            WHERE symbol = ? AND timeframe = ? AND closed_at IS NOT NULL
-              AND r_multiple IS NOT NULL AND origin NOT IN ('gym')
-            ORDER BY opened_at ASC
-            """,
-            (symbol.upper(), timeframe),
-        ).fetchall()
+        def _query_samples(by_market_pool: bool) -> list[TrainingSample]:
+            out: list[TrainingSample] = []
+            if by_market_pool:
+                rows = conn.execute(
+                    """
+                    SELECT market, symbol, timeframe, side, opened_at, entry_price, stop_loss, take_profit,
+                           r_multiple, indicators_json, strategy_group_id, regime, adx, atr_pct,
+                           mtf_aligned, session, has_real_volume
+                    FROM trades
+                    WHERE LOWER(market) = ? AND timeframe = ? AND closed_at IS NOT NULL
+                      AND r_multiple IS NOT NULL AND origin NOT IN ('gym')
+                    ORDER BY opened_at ASC
+                    """,
+                    (mkt_val, timeframe),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT market, symbol, timeframe, side, opened_at, entry_price, stop_loss, take_profit,
+                           r_multiple, indicators_json, strategy_group_id, regime, adx, atr_pct,
+                           mtf_aligned, session, has_real_volume
+                    FROM trades
+                    WHERE symbol = ? AND timeframe = ? AND closed_at IS NOT NULL
+                      AND r_multiple IS NOT NULL AND origin NOT IN ('gym')
+                    ORDER BY opened_at ASC
+                    """,
+                    (symbol.upper(), timeframe),
+                ).fetchall()
 
-        for r in rows:
-            ind = orjson.loads(str(r[9])) if r[9] else {}
-            entry = float(r[5])
-            sl = float(r[6])
-            tp = float(r[7])
-            risk = abs(entry - sl)
-            rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
-            r_mult = float(r[8])
-            feat = SignalFeatures(
-                symbol=str(r[1]),
-                timeframe=str(r[2]),
-                market=MarketType(str(r[0])),
-                strategy_group_id=str(r[10] or "impulso_rapido"),
-                side=Side(str(r[3])),
-                entry_price=entry,
-                stop_loss=sl,
-                take_profit=tp,
-                regime=str(r[11] or "unknown"),
-                adx=float(r[12]) if r[12] is not None else float(ind.get("adx", 20.0)),
-                atr=float(ind.get("atr", 0.0)),
-                atr_pct=float(r[13]) if r[13] is not None else 0.0,
-                mtf_aligned=None if r[14] is None else bool(int(r[14])),
-                session=str(r[15] or "FUERA_SESION"),
-                relative_volume=float(ind.get("volume_ratio", 1.0)),
-                has_real_volume=bool(int(r[16])) if r[16] is not None else True,
-                rr_ratio=rr,
-                historical_win_rate=0.50,
-            )
-            samples.append(
-                TrainingSample(
-                    timestamp_iso=str(r[4]),
-                    features=feat,
-                    won_tp=1 if r_mult > 0.0 else 0,
-                    r_multiple=r_mult,
-                )
-            )
-
-        # 2) Incluir shadow_trades resueltos (evita sesgo de selección al recalibrar)
-        tables = {
-            str(t[0])
-            for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if "shadow_trades" in tables:
-            srows = conn.execute(
-                """
-                SELECT symbol, timeframe, strategy_group_id, side, opened_at,
-                       entry_price, stop_loss, take_profit, r_multiple, regime,
-                       session, mtf_aligned
-                FROM shadow_trades
-                WHERE symbol = ? AND timeframe = ? AND resolved_at IS NOT NULL
-                  AND r_multiple IS NOT NULL
-                ORDER BY opened_at ASC
-                """,
-                (symbol.upper(), timeframe),
-            ).fetchall()
-            for r in srows:
-                entry, sl, tp = float(r[5]), float(r[6]), float(r[7])
-                risk = abs(entry - sl)
+            for r in rows:
+                ind = orjson.loads(str(r[9])) if r[9] else {}
+                entry = float(r[5])
+                sl = float(r[6])
+                tp = float(r[7])
+                orig_sl = float(ind.get("original_sl", sl))
+                risk = abs(entry - orig_sl)
                 rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
                 r_mult = float(r[8])
                 feat = SignalFeatures(
-                    symbol=str(r[0]),
-                    timeframe=str(r[1]),
-                    market=MarketType.CRYPTO,
-                    strategy_group_id=str(r[2] or "impulso_rapido"),
+                    symbol=str(r[1]),
+                    timeframe=str(r[2]),
+                    market=MarketType(str(r[0])),
+                    strategy_group_id=str(r[10] or "impulso_rapido"),
                     side=Side(str(r[3])),
                     entry_price=entry,
-                    stop_loss=sl,
+                    stop_loss=orig_sl,
                     take_profit=tp,
-                    regime=str(r[9] or "unknown"),
-                    session=str(r[10] or "FUERA_SESION"),
-                    mtf_aligned=None if r[11] is None else bool(int(r[11])),
+                    regime=str(r[11] or "unknown"),
+                    adx=float(r[12]) if r[12] is not None else float(ind.get("adx", 20.0)),
+                    atr=float(ind.get("atr", 0.0)),
+                    atr_pct=float(r[13]) if r[13] is not None else 0.0,
+                    mtf_aligned=None if r[14] is None else bool(int(r[14])),
+                    session=str(r[15] or "FUERA_SESION"),
+                    relative_volume=float(ind.get("volume_ratio", 1.0)),
+                    has_real_volume=bool(int(r[16])) if r[16] is not None else True,
                     rr_ratio=rr,
+                    historical_win_rate=0.50,
                 )
-                samples.append(
+                out.append(
                     TrainingSample(
                         timestamp_iso=str(r[4]),
                         features=feat,
@@ -361,6 +349,80 @@ def _load_training_samples_readonly(
                     )
                 )
 
+            tables_local = {
+                str(t[0])
+                for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "shadow_trades" in tables_local:
+                if by_market_pool:
+                    srows = conn.execute(
+                        """
+                        SELECT symbol, timeframe, strategy_group_id, side, opened_at,
+                               entry_price, stop_loss, take_profit, r_multiple, regime,
+                               session, mtf_aligned
+                        FROM shadow_trades
+                        WHERE timeframe = ? AND resolved_at IS NOT NULL
+                          AND r_multiple IS NOT NULL
+                        ORDER BY opened_at ASC
+                        """,
+                        (timeframe,),
+                    ).fetchall()
+                else:
+                    srows = conn.execute(
+                        """
+                        SELECT symbol, timeframe, strategy_group_id, side, opened_at,
+                               entry_price, stop_loss, take_profit, r_multiple, regime,
+                               session, mtf_aligned
+                        FROM shadow_trades
+                        WHERE symbol = ? AND timeframe = ? AND resolved_at IS NOT NULL
+                          AND r_multiple IS NOT NULL
+                        ORDER BY opened_at ASC
+                        """,
+                        (symbol.upper(), timeframe),
+                    ).fetchall()
+                for r in srows:
+                    sh_sym = str(r[0])
+                    if by_market_pool and _infer_market_value(sh_sym, None) != mkt_val:
+                        continue
+                    entry, sl, tp = float(r[5]), float(r[6]), float(r[7])
+                    risk = abs(entry - sl)
+                    rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
+                    r_mult = float(r[8])
+                    feat = SignalFeatures(
+                        symbol=sh_sym,
+                        timeframe=str(r[1]),
+                        market=MarketType(mkt_val),
+                        strategy_group_id=str(r[2] or "impulso_rapido"),
+                        side=Side(str(r[3])),
+                        entry_price=entry,
+                        stop_loss=sl,
+                        take_profit=tp,
+                        regime=str(r[9] or "unknown"),
+                        session=str(r[10] or "FUERA_SESION"),
+                        mtf_aligned=None if r[11] is None else bool(int(r[11])),
+                        rr_ratio=rr,
+                    )
+                    out.append(
+                        TrainingSample(
+                            timestamp_iso=str(r[4]),
+                            features=feat,
+                            won_tp=1 if r_mult > 0.0 else 0,
+                            r_multiple=r_mult,
+                        )
+                    )
+            return out
+
+        samples = _query_samples(by_market_pool=False)
+        if len(samples) < min_total_samples:
+            pool_samples = _query_samples(by_market_pool=True)
+            if len(pool_samples) > len(samples):
+                samples = pool_samples
+                used_market_pool = True
+
+        tables = {
+            str(t[0])
+            for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
         # 3) Cargar pesos previos si existen para validar mejora OOS
         if "scorer_weights" in tables:
             wrow = conn.execute(
@@ -391,7 +453,7 @@ def _load_training_samples_readonly(
                 )
     finally:
         conn.close()
-    return samples, prev_weights
+    return samples, prev_weights, used_market_pool
 
 
 def _trainer_subprocess_entry(
@@ -400,17 +462,25 @@ def _trainer_subprocess_entry(
     symbol: str,
     timeframe: str,
     min_total_samples: int,
+    market_value: str | None = None,
 ) -> None:
     """Punto de entrada picklable en subproceso spawn aislado (0 Qt, 0 red, SQLite mode=ro)."""
     _lower_process_priority()
     try:
         out_queue.put(("progress", 10, f"Leyendo historial local de {symbol} {timeframe}..."))
-        samples, prev_weights = _load_training_samples_readonly(db_path_str, symbol, timeframe)
+        samples, prev_weights, used_pool = _load_training_samples_readonly(
+            db_path_str,
+            symbol,
+            timeframe,
+            market_value=market_value,
+            min_total_samples=min_total_samples,
+        )
+        scope_txt = f"pool {(market_value or _infer_market_value(symbol, None)).upper()} {timeframe}" if used_pool else f"{symbol} {timeframe}"
         out_queue.put(
             (
                 "progress",
                 45,
-                f"Calibrando regresión logística L2 Walk-Forward ({len(samples)} muestras)...",
+                f"Calibrando regresión logística L2 Walk-Forward ({len(samples)} muestras · {scope_txt})...",
             )
         )
         outcome = train_walk_forward_logistic(
@@ -420,6 +490,16 @@ def _trainer_subprocess_entry(
             previous_weights=prev_weights,
             min_total_samples=min_total_samples,
         )
+        if used_pool and outcome.accepted:
+            outcome = TrainingOutcome(
+                symbol=outcome.symbol,
+                timeframe=outcome.timeframe,
+                accepted=outcome.accepted,
+                reason=f"[{scope_txt}] {outcome.reason}",
+                weights=outcome.weights,
+                previous_brier_oos=outcome.previous_brier_oos,
+                previous_expectancy_r_oos=outcome.previous_expectancy_r_oos,
+            )
         out_queue.put(("progress", 100, outcome.reason))
         out_queue.put(("done", outcome))
     except BaseException as exc:  # pragma: no cover
@@ -490,13 +570,15 @@ class SpawnTrainerRunner:
         symbol: str,
         timeframe: str,
         min_total_samples: int = 20,
+        market: MarketType | None = None,
     ) -> SpawnTrainerHandle:
         ctx = mp.get_context("spawn")
         out_q = ctx.Queue()
+        mkt_val = market.value if market is not None else None
         proc = ctx.Process(
             target=_trainer_subprocess_entry,
             name=f"trader-train-{symbol.upper()}-{timeframe}",
-            args=(out_q, str(db_path), symbol.upper(), timeframe, int(min_total_samples)),
+            args=(out_q, str(db_path), symbol.upper(), timeframe, int(min_total_samples), mkt_val),
             daemon=True,
         )
         proc.start()
@@ -510,12 +592,14 @@ class SpawnTrainerRunner:
         timeframe: str,
         min_total_samples: int = 20,
         timeout_s: float = 30.0,
+        market: MarketType | None = None,
     ) -> TrainingOutcome:
         handle = self.start(
             db_path=db_path,
             symbol=symbol,
             timeframe=timeframe,
             min_total_samples=min_total_samples,
+            market=market,
         )
         deadline = datetime.now(tz=UTC).timestamp() + timeout_s
         while datetime.now(tz=UTC).timestamp() < deadline:

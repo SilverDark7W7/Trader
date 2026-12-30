@@ -260,6 +260,9 @@ class AutoPilotService:
                     self._state.consecutive_losses = 0
                 else:
                     self._state.consecutive_losses += 1
+                    cd_n = max(0, int(self._cfg.sl_cooldown_candles))
+                    if cd_n > 0:
+                        self._state.sl_cooldown_by_symbol[event.trade.symbol.upper()] = cd_n
                 consec = self._state.consecutive_losses
                 cfg = self._cfg
                 drift = self._last_drift.get(
@@ -346,6 +349,12 @@ class AutoPilotService:
                 return
             validated_ids = self._validated_groups_for(sym, event.timeframe)
             with self._lock:
+                if sym in self._state.sl_cooldown_by_symbol:
+                    rem_cd = self._state.sl_cooldown_by_symbol[sym] - 1
+                    if rem_cd <= 0:
+                        self._state.sl_cooldown_by_symbol.pop(sym, None)
+                    else:
+                        self._state.sl_cooldown_by_symbol[sym] = rem_cd
                 if not self._state.enabled:
                     return
                 cfg = self._cfg
@@ -490,7 +499,15 @@ class AutoPilotService:
                 timeframe=sig.timeframe,
                 historical_hint=hist_hint,
             )
-            open_total = len(self._paper.open_positions)
+            open_map = self._paper.open_positions
+            open_total = len(open_map)
+            same_side_total = sum(
+                1
+                for t_op in open_map.values()
+                if t_op.market is self._paper.market and t_op.side is sig.side
+            )
+            with self._lock:
+                cd_rem = self._state.sl_cooldown_by_symbol.get(sym, 0)
             decision = evaluate_autopilot_entry(
                 score=score,
                 stop_loss=rec.sl_price,
@@ -499,6 +516,13 @@ class AutoPilotService:
                 drift=drift,
                 consecutive_losses=consec,
                 open_positions_count=open_total,
+                entry_price=sig.price,
+                market=self._paper.market,
+                same_side_open_count=same_side_total,
+                side_label=sig.side.value.upper(),
+                sl_cooldown_remaining=cd_rem,
+                symbol=sym,
+                timeframe=sig.timeframe,
             )
             if decision.action == "BRAKED":
                 self._trigger_brake(decision.reason)
@@ -534,13 +558,18 @@ class AutoPilotService:
                     self._on_request_asset_scan(sym, sig.timeframe, self._paper.market, open_after)
                 return
 
-            # Rechazada (por cupo global o probabilidad) -> registrar en Modo Sombra sin perder estadística
-            cap_reached = open_total >= max(1, int(cfg.max_open_positions))
-            skip_msg = (
-                f"Auto omitió señal en {sym}: {decision.reason}"
-                if cap_reached
-                else f"Modo Sombra ({sym} {sig.timeframe}): {decision.reason}"
-            )
+            # Rechazada (por cupo, fricción, correlación, cooldown o probabilidad) -> Modo Sombra
+            cat = decision.skip_category or "score"
+            if cat == "cap":
+                skip_msg = f"Auto omitió señal en {sym}: {decision.reason}"
+            elif cat == "friction":
+                skip_msg = f"AUTO FRICCIÓN · {decision.reason}"
+            elif cat == "correlation":
+                skip_msg = f"AUTO CORRELACIÓN · {decision.reason}"
+            elif cat == "cooldown":
+                skip_msg = f"AUTO COOLDOWN · {decision.reason}"
+            else:
+                skip_msg = f"Modo Sombra ({sym} {sig.timeframe}): {decision.reason}"
             ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
             self._shadow.record_rejected(
                 symbol=sym,
@@ -557,7 +586,7 @@ class AutoPilotService:
                 mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
                 opened_at=ts_dt,
             )
-            if cap_reached:
+            if cat in ("cap", "friction", "correlation", "cooldown"):
                 self._publish(
                     AutoPilotSignalSkipped(
                         symbol=sym,
@@ -565,6 +594,20 @@ class AutoPilotService:
                         reason=skip_msg,
                         open_count=open_total,
                         max_open=max(1, int(cfg.max_open_positions)),
+                        category=cat,
                     )
                 )
             self._on_note(skip_msg)
+            # Si el bloqueo fue por cooldown tras SL y queda cupo libre, rotar a otro par libre
+            if (
+                cat == "cooldown"
+                and cfg.allow_asset_rotation
+                and self._on_request_asset_scan is not None
+                and open_total < max(1, int(cfg.max_open_positions))
+            ):
+                self._on_request_asset_scan(
+                    sym,
+                    sig.timeframe,
+                    self._paper.market,
+                    frozenset(open_map.keys()),
+                )

@@ -17,6 +17,31 @@ from trader.domain.learning.models import (
     SignalScore,
 )
 
+from trader.domain.models import MarketType
+
+POOL_SYMBOL_PREFIX = "__POOL_"
+
+
+def market_pool_symbol(market: MarketType | str) -> str:
+    """Clave sintética de pool por mercado (ej. '__POOL_CRYPTO__' / '__POOL_FOREX__')."""
+    val = market.value if isinstance(market, MarketType) else str(market)
+    return f"{POOL_SYMBOL_PREFIX}{val.strip().upper()}__"
+
+
+def _infer_market_label(market: MarketType | str) -> str:
+    val = market.value if isinstance(market, MarketType) else str(market)
+    return "Cripto" if val.strip().lower() == "crypto" else "Forex"
+
+
+def _infer_market_from_symbol(symbol: str) -> str:
+    sym = symbol.upper()
+    if sym.startswith(POOL_SYMBOL_PREFIX) and sym.endswith("__"):
+        return sym[len(POOL_SYMBOL_PREFIX) : -2].lower()
+    if any(sym.endswith(suf) and len(sym) > len(suf) for suf in ("USDT", "BUSD", "USDC", "FDUSD", "BTC", "ETH")):
+        return "crypto"
+    return "forex"
+
+
 FEATURE_NAMES: tuple[str, ...] = (
     "adx",
     "atr_pct",
@@ -136,12 +161,16 @@ class BayesianLogisticScorer:
     ) -> None:
         self._lock = threading.RLock()
         self._min_samples = max(5, int(min_samples_calibrated))
+        self._shrinkage_k = 15.0
         self._weights: ModelWeights | None = weights
         self._drift_active: bool = False
-        # Clave exacta: (symbol, timeframe, strategy_group_id, regime, mtf_aligned, session)
+        # Nivel 2 (par específico): (symbol, timeframe, strategy_group_id, regime, mtf_aligned, session)
         self._buckets: dict[tuple[str, str, str, str, str, str], BayesianBucket] = {}
-        # Clave amplia por grupo: (symbol, timeframe, strategy_group_id)
         self._group_totals: dict[tuple[str, str, str], tuple[float, float, float]] = {}
+        # Nivel 1 (pool compartido por mercado + temporalidad estricta — nunca mezcla 1m con 15m ni Cripto con Forex)
+        self._market_buckets: dict[tuple[str, str, str, str, str, str], BayesianBucket] = {}
+        self._market_group_totals: dict[tuple[str, str, str], tuple[float, float, float]] = {}
+        self._market_tf_totals: dict[tuple[str, str], tuple[float, float, float]] = {}
         if insights:
             self.seed_from_insights(insights)
         if buckets:
@@ -176,18 +205,51 @@ class BayesianLogisticScorer:
     def load_buckets(self, buckets: Sequence[BayesianBucket]) -> None:
         with self._lock:
             for b in buckets:
+                sym_u = b.symbol.upper()
                 key = (
-                    b.symbol.upper(),
+                    sym_u,
                     b.timeframe,
                     b.strategy_group_id,
                     b.regime.lower(),
                     b.mtf_aligned.lower(),
                     b.session.upper(),
                 )
-                self._buckets[key] = b
-                gkey = (b.symbol.upper(), b.timeframe, b.strategy_group_id)
-                pw, pl, pr = self._group_totals.get(gkey, (0.0, 0.0, 0.0))
-                self._group_totals[gkey] = (pw + b.wins, pl + b.losses, pr + b.total_r)
+                if sym_u.startswith(POOL_SYMBOL_PREFIX):
+                    mkt_val = _infer_market_from_symbol(sym_u)
+                    mkey = (
+                        mkt_val,
+                        b.timeframe,
+                        b.strategy_group_id,
+                        b.regime.lower(),
+                        b.mtf_aligned.lower(),
+                        b.session.upper(),
+                    )
+                    prev_m = self._market_buckets.get(mkey)
+                    if prev_m is not None:
+                        dw = b.wins - prev_m.wins
+                        dl = b.losses - prev_m.losses
+                        dr = b.total_r - prev_m.total_r
+                    else:
+                        dw, dl, dr = b.wins, b.losses, b.total_r
+                    self._market_buckets[mkey] = b
+                    mgkey = (mkt_val, b.timeframe, b.strategy_group_id)
+                    pw, pl, pr = self._market_group_totals.get(mgkey, (0.0, 0.0, 0.0))
+                    self._market_group_totals[mgkey] = (pw + dw, pl + dl, pr + dr)
+                    mtkey = (mkt_val, b.timeframe)
+                    tw, tl, tr = self._market_tf_totals.get(mtkey, (0.0, 0.0, 0.0))
+                    self._market_tf_totals[mtkey] = (tw + dw, tl + dl, tr + dr)
+                else:
+                    prev_b = self._buckets.get(key)
+                    if prev_b is not None:
+                        dw = b.wins - prev_b.wins
+                        dl = b.losses - prev_b.losses
+                        dr = b.total_r - prev_b.total_r
+                    else:
+                        dw, dl, dr = b.wins, b.losses, b.total_r
+                    self._buckets[key] = b
+                    gkey = (sym_u, b.timeframe, b.strategy_group_id)
+                    pw, pl, pr = self._group_totals.get(gkey, (0.0, 0.0, 0.0))
+                    self._group_totals[gkey] = (pw + dw, pl + dl, pr + dr)
 
     def seed_from_insights(self, insights: Sequence[LearnedInsight]) -> None:
         """Siembra priors suavizados desde fichas VALIDADO del Auto-Estudio (sale de WARMUP si hay evidencia)."""
@@ -246,9 +308,10 @@ class BayesianLogisticScorer:
         mtf_aligned: bool | None,
         session: str,
         r_multiple: float,
+        market: MarketType | None = None,
         now: datetime | None = None,
     ) -> BayesianBucket:
-        """Actualización incremental O(1) al cierre de cada operación."""
+        """Actualización incremental O(1) en 2 niveles: par específico + pool compartido (market, timeframe)."""
         ts = now or datetime.now(tz=UTC)
         sym = symbol.upper()
         reg = (regime or "unknown").lower()
@@ -256,9 +319,14 @@ class BayesianLogisticScorer:
         sess = (session or "FUERA_SESION").upper()
         won = 1.0 if r_multiple > 0.0 else 0.0
         lost = 0.0 if r_multiple > 0.0 else 1.0
+        mkt_val = market.value if market is not None else _infer_market_from_symbol(sym)
 
         key = (sym, timeframe, strategy_group_id, reg, mtf_k, sess)
         gkey = (sym, timeframe, strategy_group_id)
+        mkey = (mkt_val, timeframe, strategy_group_id, reg, mtf_k, sess)
+        mgkey = (mkt_val, timeframe, strategy_group_id)
+        mtkey = (mkt_val, timeframe)
+        pool_sym = market_pool_symbol(mkt_val)
         with self._lock:
             prev = self._buckets.get(key)
             updated = BayesianBucket(
@@ -276,53 +344,139 @@ class BayesianLogisticScorer:
             self._buckets[key] = updated
             pw, pl, pr = self._group_totals.get(gkey, (0.0, 0.0, 0.0))
             self._group_totals[gkey] = (pw + won, pl + lost, pr + float(r_multiple))
+
+            prev_m = self._market_buckets.get(mkey)
+            updated_m = BayesianBucket(
+                symbol=pool_sym,
+                timeframe=timeframe,
+                strategy_group_id=strategy_group_id,
+                regime=reg,
+                mtf_aligned=mtf_k,
+                session=sess,
+                wins=(prev_m.wins if prev_m is not None else 0.0) + won,
+                losses=(prev_m.losses if prev_m is not None else 0.0) + lost,
+                total_r=(prev_m.total_r if prev_m is not None else 0.0) + float(r_multiple),
+                updated_at=ts,
+            )
+            self._market_buckets[mkey] = updated_m
+            mpw, mpl, mpr = self._market_group_totals.get(mgkey, (0.0, 0.0, 0.0))
+            self._market_group_totals[mgkey] = (mpw + won, mpl + lost, mpr + float(r_multiple))
+            mtw, mtl, mtr = self._market_tf_totals.get(mtkey, (0.0, 0.0, 0.0))
+            self._market_tf_totals[mtkey] = (mtw + won, mtl + lost, mtr + float(r_multiple))
             return updated
 
-    def _lookup_bayesian(self, features: SignalFeatures) -> tuple[float, float, int]:
-        """Devuelve (prob_bayes, avg_r_bayes, sample_size) con jerarquía exacta -> grupo -> prior."""
+    def get_market_pool_bucket(
+        self,
+        *,
+        market: MarketType | str,
+        timeframe: str,
+        strategy_group_id: str,
+        regime: str,
+        mtf_aligned: bool | None,
+        session: str,
+    ) -> BayesianBucket | None:
+        mkt_val = market.value if isinstance(market, MarketType) else str(market).lower()
+        mkey = (
+            mkt_val,
+            timeframe,
+            strategy_group_id,
+            (regime or "unknown").lower(),
+            _mtf_key(mtf_aligned),
+            (session or "FUERA_SESION").upper(),
+        )
+        with self._lock:
+            return self._market_buckets.get(mkey)
+
+    def _lookup_bayesian(self, features: SignalFeatures) -> tuple[float, float, int, str]:
+        """Devuelve (prob_bayes, avg_r_bayes, effective_samples, calibration_origin) con shrinkage jerárquico."""
         sym = features.symbol.upper()
         tf = features.timeframe
         gid = features.strategy_group_id
         reg = (features.regime or "unknown").lower()
         mtf_k = _mtf_key(features.mtf_aligned)
         sess = (features.session or "FUERA_SESION").upper()
+        mkt_val = features.market.value
+        mkt_lbl = _infer_market_label(features.market)
 
         with self._lock:
             exact = self._buckets.get((sym, tf, gid, reg, mtf_k, sess))
             gtot = self._group_totals.get((sym, tf, gid))
+            m_exact = self._market_buckets.get((mkt_val, tf, gid, reg, mtf_k, sess))
+            m_gtot = self._market_group_totals.get((mkt_val, tf, gid))
+            m_tftot = self._market_tf_totals.get((mkt_val, tf))
 
-        # Prior jerárquico: primero el grupo general, luego el contexto exacto
+        # Nivel 1: Pool compartido del mercado + temporalidad (estrictamente aislado)
+        mkt_n = 0.0
+        mkt_p = max(0.15, min(0.85, float(features.historical_win_rate)))
+        mkt_r = 0.0
+        if m_tftot is not None:
+            tw, tl, tr = m_tftot
+            mkt_n = tw + tl
+            if mkt_n > 0.0:
+                mkt_p = (tw + 4.0) / (mkt_n + 8.0)
+                mkt_r = tr / (mkt_n + 6.0)
+        if m_gtot is not None:
+            mgw, mgl, mgr = m_gtot
+            mg_n = mgw + mgl
+            if mg_n > 0.0:
+                mkt_n = max(mkt_n, mg_n)
+                mkt_p = (mgw + 4.0 * mkt_p) / (mg_n + 4.0)
+                mkt_r = (mgr + 4.0 * mkt_r) / (mg_n + 4.0)
+        if m_exact is not None and m_exact.total > 0.0:
+            prior_s = 6.0
+            mkt_p = (m_exact.wins + prior_s * mkt_p) / (m_exact.total + prior_s)
+            mkt_r = (m_exact.total_r + prior_s * mkt_r) / (m_exact.total + prior_s)
+            mkt_n = max(mkt_n, m_exact.total)
+
+        # Nivel 2: Par específico
+        sym_n = 0.0
+        sym_p = mkt_p
+        sym_r = mkt_r
         if gtot is not None:
             gw, gl, gr = gtot
-            group_n = gw + gl
-            group_p = (gw + 4.0) / (group_n + 8.0)
-            group_r = gr / (group_n + 6.0)
-        else:
-            group_n = 0.0
-            group_p = max(0.15, min(0.85, float(features.historical_win_rate)))
-            group_r = 0.0
-
+            sym_n = gw + gl
+            if sym_n > 0.0:
+                sym_p = (gw + 4.0 * mkt_p) / (sym_n + 4.0)
+                sym_r = (gr + 4.0 * mkt_r) / (sym_n + 4.0)
         if exact is not None and exact.total > 0.0:
-            # Suavizado jerárquico hacia el promedio del grupo
-            prior_strength = 6.0
-            p = (exact.wins + prior_strength * group_p) / (exact.total + prior_strength)
-            avg_r = (exact.total_r + prior_strength * group_r) / (exact.total + prior_strength)
-            return p, avg_r, int(round(max(group_n, exact.total)))
+            prior_s = 6.0
+            sym_p = (exact.wins + prior_s * sym_p) / (exact.total + prior_s)
+            sym_r = (exact.total_r + prior_s * sym_r) / (exact.total + prior_s)
+            sym_n = max(sym_n, exact.total)
 
-        return group_p, group_r, int(round(group_n))
+        # Mezcla Empirical Bayes (shrinkage): w_sym = n_sym / (n_sym + k)
+        if mkt_n > 0.0:
+            w_sym = sym_n / (sym_n + self._shrinkage_k)
+            p_final = w_sym * sym_p + (1.0 - w_sym) * mkt_p
+            r_final = w_sym * sym_r + (1.0 - w_sym) * mkt_r
+        else:
+            p_final = sym_p
+            r_final = sym_r
+
+        n_sym_int = int(round(sym_n))
+        n_mkt_int = int(round(mkt_n))
+        eff_n = max(n_sym_int, n_mkt_int)
+        if n_sym_int >= self._min_samples:
+            origin = f"par: {n_sym_int}"
+        elif n_mkt_int >= self._min_samples:
+            origin = f"pool {mkt_lbl} {tf}: {n_mkt_int}"
+        else:
+            origin = ""
+        return p_final, r_final, eff_n, origin
 
     def score(self, features: SignalFeatures) -> SignalScore:
         """Evalúa una señal 4/4 cerrada en < 100 µs con Top 3 razones explicables (+/-)."""
-        bayes_p, _bayes_r, sample_n = self._lookup_bayesian(features)
+        bayes_p, _bayes_r, sample_n, cal_origin = self._lookup_bayesian(features)
         rr = max(0.25, float(features.rr_ratio))
 
         with self._lock:
             weights = self._weights
             drift_flag = self._drift_active
 
+        pool_sym = market_pool_symbol(features.market)
         has_matching_weights = (
             weights is not None
-            and weights.symbol.upper() == features.symbol.upper()
+            and weights.symbol.upper() in (features.symbol.upper(), pool_sym)
             and weights.timeframe == features.timeframe
             and len(weights.weights) == len(FEATURE_NAMES)
         )
@@ -461,6 +615,7 @@ class BayesianLogisticScorer:
             risk_multiplier=risk_mult,
             source=source,
             sample_size=total_samples,
+            calibration_origin=cal_origin,
         )
 
     @staticmethod

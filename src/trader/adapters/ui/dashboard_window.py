@@ -1536,7 +1536,8 @@ class DashboardWindow(QMainWindow):
             if score.confidence == "Drift"
             else (COLOR_GREEN if score.confidence == "Calibrado" else ACCENT_CYAN)
         )
-        self._lbl_ai_conf.setText(f"{score.confidence} ({score.sample_size})")
+        origin_txt = score.calibration_origin or str(score.sample_size)
+        self._lbl_ai_conf.setText(f"{score.confidence} ({origin_txt})")
         self._lbl_ai_conf.setStyleSheet(
             f"color: {conf_col}; border: 1px solid {conf_col}; border-radius: 5px; "
             "padding: 1px 6px; font-size: 10px; font-weight: 800; background: transparent;"

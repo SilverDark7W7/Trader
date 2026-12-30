@@ -220,13 +220,14 @@ class AutoPilotAssetSwitched:
 
 @dataclass(frozen=True, slots=True)
 class AutoPilotSignalSkipped:
-    """Señal 4/4 omitida por Auto (por ej. cupo global lleno) y enviada a Modo Sombra."""
+    """Señal 4/4 omitida por Auto (cupo, fricción, correlación o cooldown) y enviada a Modo Sombra."""
 
     symbol: str
     timeframe: str
     reason: str
     open_count: int = 0
     max_open: int = 3
+    category: str = "cap"  # "cap" | "friction" | "correlation" | "cooldown"
 
 
 @dataclass(frozen=True, slots=True)

@@ -676,10 +676,19 @@ class MarketViewModel(QObject):
             return
 
         if isinstance(event, AutoPilotSignalSkipped):
+            cat = getattr(event, "category", "cap")
+            if cat == "friction":
+                lbl = "AUTO FRICCIÓN"
+            elif cat == "correlation":
+                lbl = "AUTO CORRELACIÓN"
+            elif cat == "cooldown":
+                lbl = "AUTO COOLDOWN"
+            else:
+                lbl = f"AUTO CUPO ({event.open_count}/{event.max_open})"
             self._add_alert(
                 event.symbol,
                 event.timeframe,
-                f"AUTO CUPO ({event.open_count}/{event.max_open})",
+                lbl,
                 event.reason,
                 SignalStage.NEUTRAL,
                 None,

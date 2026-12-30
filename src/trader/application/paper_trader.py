@@ -17,7 +17,13 @@ from trader.domain.events import (
     TradeLevelsUpdated,
 )
 from trader.domain.journal.context import normalize_origin
-from trader.domain.journal.levels import HitLevel, check_sl_tp_hit, replay_offline_candles
+from trader.domain.journal.levels import (
+    HitLevel,
+    check_sl_tp_hit,
+    compute_paper_sl_management,
+    replay_offline_candles,
+)
+from trader.domain.journal.metrics import compute_friction_r
 from trader.domain.models import Candle, MarketType, Side, TradeRecord
 
 
@@ -26,14 +32,23 @@ class PaperAccountConfig:
     initial_balance: float = 10_000.0
     risk_per_trade_pct: float = 1.0
     auto_execute_signals: bool = True
+    fee_bps_per_side: float = 0.0
+    spread_bps: float = 0.0
+    auto_breakeven_enabled: bool = False
+    auto_breakeven_trigger_r: float = 1.2
+    auto_trailing_enabled: bool = False
+    auto_trailing_trigger_r: float = 1.5
+    auto_trailing_atr_mult: float = 1.0
 
 
 @dataclass(slots=True)
 class _PaperPosition:
     trade: TradeRecord
     risk_amount: float
+    original_sl: float = 0.0
     worst_price: float = 0.0
     best_price: float = 0.0
+    breakeven_applied: bool = False
 
     def update_excursions(self, high: float, low: float) -> None:
         if self.trade.side is Side.BUY:
@@ -72,6 +87,25 @@ class PaperTrader:
     def open_positions(self) -> dict[str, TradeRecord]:
         return {sym: pos.trade for sym, pos in self._open_positions.items()}
 
+    def _effective_friction_bps(self, market: MarketType) -> tuple[float, float]:
+        """En Cripto aplica fee_bps_per_side + spread_bps; en Forex solo spread_bps (0 fee Spot)."""
+        fee = self._cfg.fee_bps_per_side if market is MarketType.CRYPTO else 0.0
+        return max(0.0, float(fee)), max(0.0, float(self._cfg.spread_bps))
+
+    def _friction_note(self, trade: TradeRecord, risk_amount: float) -> str:
+        fee_bps, spread_bps = self._effective_friction_bps(trade.market)
+        if fee_bps <= 0.0 and spread_bps <= 0.0:
+            return ""
+        orig_sl = float(trade.indicators_snapshot.get("original_sl", trade.stop_loss))
+        _fp, fr_r = compute_friction_r(
+            trade.entry_price,
+            orig_sl,
+            fee_bps_per_side=fee_bps,
+            spread_bps=spread_bps,
+        )
+        est_cost = fr_r * risk_amount
+        return f"Fricción neta descontada: -{fr_r:.2f}R (-${est_cost:.2f}; {fee_bps:g}×2+{spread_bps:g} bps)."
+
     def track_existing(
         self,
         trades: Sequence[TradeRecord],
@@ -104,6 +138,12 @@ class PaperTrader:
                             if res.hit_close_time_ms is not None
                             else datetime.now(tz=UTC)
                         )
+                        fee_bps, spread_bps = self._effective_friction_bps(t.market)
+                        f_note = self._friction_note(t, risk_amount)
+                        off_note = (
+                            f"Cierre offline (catch-up): tocó {res.hit_level.value} "
+                            f"en {res.hit_price:,.5f} mientras la app estuvo cerrada."
+                        )
                         closed = self._journal.close_trade(
                             t.trade_id,
                             exit_price=res.hit_price,
@@ -111,10 +151,9 @@ class PaperTrader:
                             closed_at=closed_at,
                             worst_price=worst_p,
                             best_price=best_p,
-                            extra_note=(
-                                f"Cierre offline (catch-up): tocó {res.hit_level.value} "
-                                f"en {res.hit_price:,.5f} mientras la app estuvo cerrada."
-                            ),
+                            fee_bps_per_side=fee_bps,
+                            spread_bps=spread_bps,
+                            extra_note=f"{off_note} {f_note}".strip(),
                         )
                         if closed.pnl is not None:
                             self.balance += closed.pnl
@@ -128,11 +167,17 @@ class PaperTrader:
                         closed_offline.append(closed)
                         continue
 
+                orig_sl = float(t.indicators_snapshot.get("original_sl", t.stop_loss))
                 self._open_positions[sym] = _PaperPosition(
                     trade=t,
                     risk_amount=risk_amount,
+                    original_sl=orig_sl,
                     worst_price=worst_p,
                     best_price=best_p,
+                    breakeven_applied=bool(
+                        (t.side is Side.BUY and t.stop_loss >= t.entry_price)
+                        or (t.side is Side.SELL and t.stop_loss <= t.entry_price)
+                    ),
                 )
         return closed_offline
 
@@ -163,6 +208,12 @@ class PaperTrader:
                 if res.hit_close_time_ms is not None
                 else datetime.now(tz=UTC)
             )
+            fee_bps, spread_bps = self._effective_friction_bps(t.market)
+            f_note = self._friction_note(t, pos.risk_amount)
+            off_note = (
+                f"Cierre offline (catch-up): tocó {res.hit_level.value} "
+                f"en {res.hit_price:,.5f} mientras la app estuvo cerrada."
+            )
             closed = self._journal.close_trade(
                 t.trade_id,
                 exit_price=res.hit_price,
@@ -170,10 +221,9 @@ class PaperTrader:
                 closed_at=closed_at,
                 worst_price=pos.worst_price,
                 best_price=pos.best_price,
-                extra_note=(
-                    f"Cierre offline (catch-up): tocó {res.hit_level.value} "
-                    f"en {res.hit_price:,.5f} mientras la app estuvo cerrada."
-                ),
+                fee_bps_per_side=fee_bps,
+                spread_bps=spread_bps,
+                extra_note=f"{off_note} {f_note}".strip(),
             )
             if closed.pnl is not None:
                 self.balance += closed.pnl
@@ -193,14 +243,56 @@ class PaperTrader:
         initial_balance: float,
         risk_per_trade_pct: float,
         reset_balance: bool = False,
+        fee_bps_per_side: float | None = None,
+        spread_bps: float | None = None,
+        auto_breakeven_enabled: bool | None = None,
+        auto_breakeven_trigger_r: float | None = None,
+        auto_trailing_enabled: bool | None = None,
+        auto_trailing_trigger_r: float | None = None,
+        auto_trailing_atr_mult: float | None = None,
     ) -> None:
-        """Actualiza capital virtual y % de riesgo por operación en Paper Trading."""
+        """Actualiza capital virtual, fricción y gestión autónoma (Auto-BE/Trailing) en Paper."""
         bal = max(10.0, min(10_000_000.0, float(initial_balance)))
         risk = max(0.1, min(25.0, float(risk_per_trade_pct)))
         self._cfg = PaperAccountConfig(
             initial_balance=bal,
             risk_per_trade_pct=risk,
             auto_execute_signals=self._cfg.auto_execute_signals,
+            fee_bps_per_side=(
+                self._cfg.fee_bps_per_side
+                if fee_bps_per_side is None
+                else max(0.0, min(50.0, float(fee_bps_per_side)))
+            ),
+            spread_bps=(
+                self._cfg.spread_bps
+                if spread_bps is None
+                else max(0.0, min(30.0, float(spread_bps)))
+            ),
+            auto_breakeven_enabled=(
+                self._cfg.auto_breakeven_enabled
+                if auto_breakeven_enabled is None
+                else bool(auto_breakeven_enabled)
+            ),
+            auto_breakeven_trigger_r=(
+                self._cfg.auto_breakeven_trigger_r
+                if auto_breakeven_trigger_r is None
+                else max(0.75, min(2.0, float(auto_breakeven_trigger_r)))
+            ),
+            auto_trailing_enabled=(
+                self._cfg.auto_trailing_enabled
+                if auto_trailing_enabled is None
+                else bool(auto_trailing_enabled)
+            ),
+            auto_trailing_trigger_r=(
+                self._cfg.auto_trailing_trigger_r
+                if auto_trailing_trigger_r is None
+                else max(1.0, min(3.0, float(auto_trailing_trigger_r)))
+            ),
+            auto_trailing_atr_mult=(
+                self._cfg.auto_trailing_atr_mult
+                if auto_trailing_atr_mult is None
+                else max(0.5, min(2.5, float(auto_trailing_atr_mult)))
+            ),
         )
         if reset_balance:
             self.balance = bal
@@ -219,6 +311,8 @@ class PaperTrader:
     ) -> TradeRecord:
         sym = symbol.upper()
         risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0)
+        ind = dict(indicators_snapshot or {})
+        ind.setdefault("original_sl", stop_loss)
         trade = self._journal.open_trade(
             market=market,
             symbol=sym,
@@ -228,11 +322,12 @@ class PaperTrader:
             stop_loss=stop_loss,
             take_profit=take_profit,
             origin="paper_manual",
-            indicators_snapshot=indicators_snapshot,
+            indicators_snapshot=ind,
         )
         self._open_positions[sym] = _PaperPosition(
             trade=trade,
             risk_amount=risk_amount,
+            original_sl=stop_loss,
             worst_price=entry_price,
             best_price=entry_price,
         )
@@ -265,6 +360,8 @@ class PaperTrader:
         sym = symbol.upper()
         mult = max(0.25, min(1.5, float(risk_multiplier)))
         risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0) * mult
+        ind = dict(indicators_snapshot or {})
+        ind.setdefault("original_sl", stop_loss)
         trade = self._journal.open_trade(
             market=self.market,
             symbol=sym,
@@ -274,7 +371,7 @@ class PaperTrader:
             stop_loss=stop_loss,
             take_profit=take_profit,
             origin="paper_signal",
-            indicators_snapshot=indicators_snapshot,
+            indicators_snapshot=ind,
             strategy_group_id=strategy_group_id,
             regime=regime,
             mtf_trend=mtf_trend,
@@ -283,6 +380,7 @@ class PaperTrader:
         self._open_positions[sym] = _PaperPosition(
             trade=trade,
             risk_amount=risk_amount,
+            original_sl=stop_loss,
             worst_price=entry_price,
             best_price=entry_price,
         )
@@ -300,12 +398,17 @@ class PaperTrader:
         pos = self._open_positions.pop(sym, None)
         if pos is None:
             return None
+        fee_bps, spread_bps = self._effective_friction_bps(pos.trade.market)
+        f_note = self._friction_note(pos.trade, pos.risk_amount)
         closed = self._journal.close_trade(
             pos.trade.trade_id,
             exit_price=exit_price,
             risk_amount=pos.risk_amount,
             worst_price=pos.worst_price if pos.worst_price > 0.0 else exit_price,
             best_price=pos.best_price if pos.best_price > 0.0 else exit_price,
+            fee_bps_per_side=fee_bps,
+            spread_bps=spread_bps,
+            extra_note=f_note,
         )
         if closed.pnl is not None:
             self.balance += closed.pnl
@@ -341,8 +444,54 @@ class PaperTrader:
         )
         if hit is HitLevel.SL:
             self.close_position(sym, t.stop_loss)
-        elif hit is HitLevel.TP:
+            return
+        if hit is HitLevel.TP:
             self.close_position(sym, t.take_profit)
+            return
+
+        # Gestión autónoma (< 1 µs solo con posición abierta): Auto-BE neto y Auto-Trailing opcional
+        if not (self._cfg.auto_breakeven_enabled or self._cfg.auto_trailing_enabled):
+            return
+        fee_bps, spread_bps = self._effective_friction_bps(t.market)
+        total_f_pct, _ = compute_friction_r(
+            t.entry_price,
+            pos.original_sl or t.stop_loss,
+            fee_bps_per_side=fee_bps,
+            spread_bps=spread_bps,
+        )
+        atr_val = float(t.indicators_snapshot.get("atr", 0.0))
+        action = compute_paper_sl_management(
+            side=t.side,
+            entry_price=t.entry_price,
+            original_sl=pos.original_sl or t.stop_loss,
+            current_sl=t.stop_loss,
+            take_profit=t.take_profit,
+            price=price,
+            high=high,
+            low=low,
+            atr=atr_val,
+            total_friction_pct=total_f_pct,
+            breakeven_enabled=self._cfg.auto_breakeven_enabled,
+            breakeven_trigger_r=self._cfg.auto_breakeven_trigger_r,
+            trailing_enabled=self._cfg.auto_trailing_enabled,
+            trailing_trigger_r=self._cfg.auto_trailing_trigger_r,
+            trailing_atr_mult=self._cfg.auto_trailing_atr_mult,
+            breakeven_applied=pos.breakeven_applied,
+        )
+        if action.new_sl is not None:
+            try:
+                updated, _note = self._journal.update_trade_levels(
+                    t.trade_id,
+                    stop_loss=action.new_sl,
+                    take_profit=t.take_profit,
+                    lock_sl_widening=True,
+                    extra_note=action.reason,
+                )
+            except ValueError:
+                return
+            pos.trade = updated
+            if action.kind == "BREAKEVEN":
+                pos.breakeven_applied = True
 
     def handle(self, event: object) -> None:
         """Escucha eventos del motor y ejecuta entradas/salidas simuladas SL/TP."""
@@ -380,8 +529,10 @@ class PaperTrader:
                 self._open_positions[sym] = _PaperPosition(
                     trade=event.trade,
                     risk_amount=pos.risk_amount,
+                    original_sl=pos.original_sl or event.trade.stop_loss,
                     worst_price=pos.worst_price,
                     best_price=pos.best_price,
+                    breakeven_applied=pos.breakeven_applied,
                 )
             return
 
@@ -400,6 +551,8 @@ class PaperTrader:
                 return
             risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0)
             ctx = self._last_ctx_by_symbol.get(sym)
+            ind = dict(sig.indicators)
+            ind.setdefault("original_sl", sl)
             trade = self._journal.open_trade(
                 market=self.market,
                 symbol=sym,
@@ -409,7 +562,7 @@ class PaperTrader:
                 stop_loss=sl,
                 take_profit=tp,
                 origin="paper_signal",
-                indicators_snapshot=sig.indicators,
+                indicators_snapshot=ind,
                 strategy_group_id=ctx.group_id if ctx is not None else "",
                 regime=ctx.regime if ctx is not None else "",
                 mtf_trend=ctx.mtf_direction if ctx is not None else "",
@@ -418,6 +571,7 @@ class PaperTrader:
             self._open_positions[sym] = _PaperPosition(
                 trade=trade,
                 risk_amount=risk_amount,
+                original_sl=sl,
                 worst_price=sig.price,
                 best_price=sig.price,
             )
