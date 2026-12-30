@@ -994,10 +994,21 @@ def test_strategy_dropdown_colors_recommendations_and_instant_overlay_refresh() 
     assert isinstance(fg_imp, QBrush) and fg_imp.color().name().lower() == COLOR_GREEN.lower()
     assert not dash._cmb_group.itemIcon(idx_vwap).isNull()
 
-    # Cambiar de grupo redibuja overlays INMEDIATAMENTE sin esperar nuevo tick
-    dash._cmb_group.setCurrentIndex(dash._cmb_group.findData("cazador_rangos"))
+    # Cambiar de grupo redibuja overlays INMEDIATAMENTE sin mezclar líneas del grupo anterior
+    dash._cmb_group.setCurrentIndex(dash._cmb_group.findData("ruptura_volatilidad"))
     assert dash._chart._overlay_curves["bb_upper"].isVisible()
+    assert dash._chart._overlay_curves["kc_upper"].isVisible()
     assert not dash._chart._overlay_curves["ema_20"].isVisible()
+
+    # Al volver a impulso_rapido, NO deben quedar líneas de Squeeze/Bollinger/Keltner ni SMA 200
+    dash._cmb_group.setCurrentIndex(dash._cmb_group.findData("impulso_rapido"))
+    assert dash._chart._overlay_curves["ema_20"].isVisible()
+    assert dash._chart._overlay_curves["ema_50"].isVisible()
+    assert not dash._chart._overlay_curves["bb_upper"].isVisible()
+    assert not dash._chart._overlay_curves["kc_upper"].isVisible()
+    assert not dash._chart._overlay_curves["sma_200"].isVisible()
+    assert "Bollinger" not in dash._chart._lbl_legend.text()
+    assert "Keltner" not in dash._chart._lbl_legend.text()
     dash.close()
 
 

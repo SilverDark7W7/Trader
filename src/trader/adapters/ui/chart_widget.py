@@ -165,6 +165,7 @@ class LiveChartWidget(QWidget):
         self._min_intrabar_interval_s: float = 1.0 / 12.0  # máx. ~12 FPS intravela
         self._last_closed_count: int = 0
         self._last_overlay_group: str = ""
+        self._last_overlay_keys: frozenset[str] = frozenset()
         self._last_fib_zone: tuple[float, float] | None = None
         self._candles: list[Candle] = []
         self._levels: tuple[float | None, float | None, float | None] = (None, None, None)
@@ -394,6 +395,7 @@ class LiveChartWidget(QWidget):
         """Fuerza re-enfoque automático y redibujado de overlays en la próxima llegada."""
         self._last_series_key = None
         self._last_overlay_group = ""
+        self._last_overlay_keys = frozenset()
         self._last_fib_zone = None
         self._last_intrabar_paint_ts = 0.0
 
@@ -464,12 +466,18 @@ class LiveChartWidget(QWidget):
             else None
         )
         closed_count = sum(1 for c in new_candles if c.is_closed)
+        current_overlay_keys = (
+            frozenset(overlay_series.keys())
+            if overlay_series is not None
+            else frozenset({"ema_20", "ema_50"})
+        )
         structure_changed = (
             force_focus
             or not had_candles
             or series_key != self._last_series_key
             or closed_count != self._last_closed_count
             or (group_id and group_id != self._last_overlay_group)
+            or current_overlay_keys != self._last_overlay_keys
             or fib_zone != self._last_fib_zone
         )
 
@@ -487,6 +495,7 @@ class LiveChartWidget(QWidget):
         if structure_changed:
             self._last_closed_count = closed_count
             self._last_overlay_group = group_id
+            self._last_overlay_keys = current_overlay_keys
             self._last_fib_zone = fib_zone
             if overlay_series is not None:
                 self.update_dynamic_overlays(overlay_series, fib_zone=fib_zone)

@@ -577,7 +577,7 @@ class GymWidget(QWidget):
         overlay_keys: set[str] = set(cfg.overlays) if cfg is not None else {"ema_20", "ema_50"}
         fib_zone: tuple[float, float] | None = None
         ctx = self._gym.last_context
-        if ctx is not None:
+        if ctx is not None and ctx.group_id == cur_gid:
             for ov in ctx.overlays:
                 if isinstance(ov, ChartOverlay):
                     if ov.kind is OverlayKind.ZONE and ov.value_low is not None and ov.value_high is not None:

@@ -1222,6 +1222,11 @@ class DashboardWindow(QMainWindow):
 
     def set_active_group(self, group_id: str) -> None:
         self._vm.active_group_id = group_id
+        if (
+            self._vm.strategy_context is not None
+            and self._vm.strategy_context.group_id != group_id
+        ):
+            self._vm.strategy_context = None
         self._cmb_group.blockSignals(True)
         idx = self._cmb_group.findData(group_id)
         if idx >= 0:
@@ -1441,12 +1446,12 @@ class DashboardWindow(QMainWindow):
         entry, sl, tp, is_pos = self._vm.active_levels_info()
         self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
 
-        # Overlays dinámicos del grupo activo (solo calcula los que el grupo dibuja)
+        # Overlays dinámicos del grupo activo (ignorar ctx si pertenece a un grupo anterior)
         cfg = self._strategies_catalog.get(self._vm.active_group_id)
         overlay_keys: set[str] = set(cfg.overlays) if cfg is not None else {"ema_20", "ema_50"}
         fib_zone: tuple[float, float] | None = None
         ctx = self._vm.strategy_context
-        if ctx is not None:
+        if ctx is not None and ctx.group_id == self._vm.active_group_id:
             for ov in ctx.overlays:
                 if isinstance(ov, ChartOverlay):
                     if ov.kind is OverlayKind.ZONE and ov.value_low is not None and ov.value_high is not None:
