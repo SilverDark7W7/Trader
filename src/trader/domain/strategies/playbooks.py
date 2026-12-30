@@ -180,15 +180,21 @@ class TendenciaInstitucionalPlaybook:
         ]
         fib = snapshot.fib
         if fib is not None:
-            overlays_list.append(
-                ChartOverlay(
-                    "fib_golden_zone",
-                    OverlayKind.ZONE,
-                    "Zona Dorada Fib (0.50–0.618)",
-                    "#f59e0b",
-                    value_low=fib.golden_low,
-                    value_high=fib.golden_high,
-                )
+            overlays_list.extend(
+                [
+                    ChartOverlay(
+                        "fib_golden_zone",
+                        OverlayKind.ZONE,
+                        "Zona Dorada Fib (0.50–0.618)",
+                        "#F59E0B",
+                        value_low=fib.golden_low,
+                        value_high=fib.golden_high,
+                    ),
+                    ChartOverlay("fib_382", OverlayKind.LEVEL, "Fib 0.382", "#F59E0B", value_low=fib.r382),
+                    ChartOverlay("fib_500", OverlayKind.LEVEL, "Fib 0.50", "#F59E0B", value_low=fib.r500),
+                    ChartOverlay("fib_618", OverlayKind.LEVEL, "Fib 0.618", "#F59E0B", value_low=fib.r618),
+                    ChartOverlay("fib_786", OverlayKind.LEVEL, "Fib 0.786", "#F59E0B", value_low=fib.r786),
+                ]
             )
         overlays = tuple(overlays_list)
 
@@ -524,10 +530,31 @@ class FlujoIntradiaVwapPlaybook:
     requires_real_volume = True
 
     def evaluate(self, snapshot: MarketSnapshot, regime: RegimeState) -> GroupEvaluation:
-        overlays = (
-            ChartOverlay("vwap", OverlayKind.SERIES, "VWAP Diario", "#f59e0b"),
-            ChartOverlay("ema_20", OverlayKind.SERIES, "EMA 20", "#38bdf8"),
-        )
+        overlays_list: list[ChartOverlay] = [
+            ChartOverlay("vwap", OverlayKind.SERIES, "VWAP Diario", "#F472B6"),
+            ChartOverlay("ema_20", OverlayKind.SERIES, "EMA 20", "#38BDF8"),
+        ]
+        if snapshot.last_pivot_high is not None:
+            overlays_list.append(
+                ChartOverlay(
+                    "pivot_high",
+                    OverlayKind.LEVEL,
+                    "Resistencia",
+                    "#CBD5E1",
+                    value_low=snapshot.last_pivot_high,
+                )
+            )
+        if snapshot.last_pivot_low is not None:
+            overlays_list.append(
+                ChartOverlay(
+                    "pivot_low",
+                    OverlayKind.LEVEL,
+                    "Soporte",
+                    "#CBD5E1",
+                    value_low=snapshot.last_pivot_low,
+                )
+            )
+        overlays = tuple(overlays_list)
         if not snapshot.has_real_volume:
             return GroupEvaluation(
                 group_id=self.group_id,

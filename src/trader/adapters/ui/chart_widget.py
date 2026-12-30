@@ -1,4 +1,4 @@
-"""Gráfico de velas en PyQtGraph con eje horario real, precio actual y niveles SL/TP."""
+"""Gráfico de velas en PyQtGraph con paleta centralizada, Z-Order y gestor determinístico de overlays."""
 
 from __future__ import annotations
 
@@ -8,27 +8,55 @@ import math
 import time
 
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPicture
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
+from PySide6.QtGui import QBrush, QColor, QFont, QMouseEvent, QPainter, QPen, QPicture
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
     BG_PANEL,
-    COLOR_AMBER,
+    CHART_ENTRY_LABEL_BG_RGBA,
+    CHART_LABEL_BG_RGBA,
+    CHART_LEGEND_BG_CSS,
+    CHART_LEGEND_BORDER,
+    CHART_MARKER_BORDER,
     COLOR_GREEN,
     COLOR_RED,
+    INDICATOR_STYLES,
+    TEXT_MUTED,
     TEXT_PRIMARY,
+    Z_CANDLES,
+    Z_FILL,
+    Z_GRID,
+    Z_INDICATORS,
+    Z_OVERLAYS_TOP,
+    IndicatorStyle,
 )
 from trader.adapters.ui.view_model import ChartMarker
 from trader.domain.models import Candle, Side
 
+_PEN_STYLE_MAP: dict[str, Qt.PenStyle] = {
+    "solid": Qt.PenStyle.SolidLine,
+    "dash": Qt.PenStyle.DashLine,
+    "dot": Qt.PenStyle.DotLine,
+}
+
 
 def format_price_label(price: float) -> str:
-    """Formatea precios con 5/4 decimales en Forex (<10) y 2 en Cripto/Metales."""
+    """Formatea precios con 5 decimales en Forex (<10) y 2 en Cripto/Metales."""
     if abs(price) < 10.0:
         return f"{price:,.5f}"
     return f"{price:,.2f}"
+
+
+def _build_pen(color: str, width: float, line_style: str = "solid") -> QPen:
+    return pg.mkPen(color=color, width=width, style=_PEN_STYLE_MAP.get(line_style, Qt.PenStyle.SolidLine))
+
+
+def _build_alpha_brush(hex_color: str, alpha: int) -> QBrush:
+    c = QColor(hex_color)
+    c.setAlpha(max(0, min(255, int(alpha))))
+    return pg.mkBrush(c)
 
 
 class CandleTimeAxis(pg.AxisItem):
@@ -58,7 +86,6 @@ class CandleTimeAxis(pg.AxisItem):
         span = max(1, hi - lo)
         max_labels = max(2, int(size / 88.0))
         step = max(1, int(math.ceil(span / max_labels)))
-        # Redondear paso a múltiplos legibles (1, 2, 5, 10, 15, 30, 60...)
         for nice in (1, 2, 3, 5, 10, 15, 20, 30, 60, 120):
             if step <= nice:
                 step = nice
@@ -89,12 +116,16 @@ class CandleTimeAxis(pg.AxisItem):
 
 
 class CandlestickItem(pg.GraphicsObject):
-    """Renderiza velas japonesas con QPicture cacheada para fluidez a 60+ FPS."""
+    """Renderiza velas japonesas con QPicture y QPen/QBrush pre-cacheados (60+ FPS)."""
 
     def __init__(self) -> None:
         super().__init__()
         self._picture = QPicture()
         self._candles: list[Candle] = []
+        self._pen_up: QPen = pg.mkPen(COLOR_GREEN, width=1.2)
+        self._brush_up: QBrush = pg.mkBrush(COLOR_GREEN)
+        self._pen_down: QPen = pg.mkPen(COLOR_RED, width=1.2)
+        self._brush_down: QBrush = pg.mkBrush(COLOR_RED)
 
     def set_candles(self, candles: Sequence[Candle]) -> None:
         self._candles = list(candles)
@@ -107,10 +138,10 @@ class CandlestickItem(pg.GraphicsObject):
         if not self._candles:
             return
         painter = QPainter(self._picture)
-        pen_up = pg.mkPen(COLOR_GREEN, width=1.2)
-        brush_up = pg.mkBrush(COLOR_GREEN)
-        pen_down = pg.mkPen(COLOR_RED, width=1.2)
-        brush_down = pg.mkBrush(COLOR_RED)
+        pen_up = self._pen_up
+        brush_up = self._brush_up
+        pen_down = self._pen_down
+        brush_down = self._brush_down
         half_w = 0.32
 
         for idx, c in enumerate(self._candles):
@@ -127,7 +158,6 @@ class CandlestickItem(pg.GraphicsObject):
             if body_h > 0.0:
                 painter.fillRect(QRectF(idx - half_w, bottom, half_w * 2.0, body_h), brush)
             else:
-                # Vela doji/plana: trazo horizontal limpio sin explotar verticalmente
                 painter.setPen(pen)
                 painter.drawLine(QPointF(idx - half_w, bottom), QPointF(idx + half_w, bottom))
         painter.end()
@@ -139,27 +169,16 @@ class CandlestickItem(pg.GraphicsObject):
         return QRectF(self._picture.boundingRect())
 
 
-_OVERLAY_META: dict[str, tuple[str, str, str]] = {
-    # key -> (etiqueta clara en español, color único de alto contraste, símbolo de trazo)
-    "ema_20": ("EMA 20 (rápida)", "#38bdf8", "━"),
-    "ema_50": ("EMA 50 (lenta)", "#f59e0b", "━"),
-    "sma_50": ("SMA 50 (media)", "#22d3ee", "━"),
-    "sma_200": ("SMA 200 (macro)", "#c084fc", "━"),
-    "bb_upper": ("Bollinger (Sup/Inf)", "#60a5fa", "╍"),
-    "bb_mid": ("Media Bollinger 20", "#facc15", "┈"),
-    "kc_upper": ("Canal Keltner", "#fb7185", "┈"),
-    "vwap": ("VWAP intradía", "#f472b6", "━"),
-}
-
-
 class LiveChartWidget(QWidget):
-    """Widget de gráfico en vivo con horas reales, leyenda dinámica, SL/TP estáticos y límites finitos."""
+    """Gráfico financiero con capas Z explícitas, gestor determinístico y leyenda flotante TradingView."""
 
     def __init__(self, parent: QWidget | None = None, visible_bars: int = 90) -> None:
         super().__init__(parent)
-        pg.setConfigOptions(antialias=True)
+        pg.setConfigOptions(antialias=False)
         self._visible_bars = max(20, visible_bars)
         self._show_levels: bool = True
+        self._font_size: int = 14
+        self._context_generation: int = 0
         self._last_series_key: tuple[str, str] | None = None
         self._last_intrabar_paint_ts: float = 0.0
         self._min_intrabar_interval_s: float = 1.0 / 12.0  # máx. ~12 FPS intravela
@@ -167,25 +186,37 @@ class LiveChartWidget(QWidget):
         self._last_overlay_group: str = ""
         self._last_overlay_keys: frozenset[str] = frozenset()
         self._last_fib_zone: tuple[float, float] | None = None
+        self._last_hlevels: tuple[tuple[str, str, float], ...] = ()
         self._candles: list[Candle] = []
         self._levels: tuple[float | None, float | None, float | None] = (None, None, None)
         self._levels_is_position: bool = False
 
+        # Registro exclusivo de ítems de estrategia (separado de capas protegidas)
+        self._strategy_overlay_items: dict[str, pg.GraphicsObject] = {}
+
+        # Pre-cache de todos los QPen y QBrush desde theme.py (0 llamadas en el hot path)
+        self._indicator_pens: dict[str, QPen] = {
+            key: _build_pen(st.color, st.width, st.line_style)
+            for key, st in INDICATOR_STYLES.items()
+        }
+        self._indicator_brushes: dict[str, QBrush] = {
+            key: _build_alpha_brush(st.color, st.fill_alpha)
+            for key, st in INDICATOR_STYLES.items()
+            if st.fill_alpha > 0
+        }
+        self._sl_pen_pos: QPen = _build_pen(COLOR_RED, 1.8, "solid")
+        self._sl_pen_sug: QPen = _build_pen(COLOR_RED, 1.2, "dash")
+        self._tp_pen_pos: QPen = _build_pen(COLOR_GREEN, 1.8, "solid")
+        self._tp_pen_sug: QPen = _build_pen(COLOR_GREEN, 1.2, "dash")
+        self._entry_pen: QPen = _build_pen(ACCENT_CYAN, 1.1, "dot")
+        self._price_pen: QPen = _build_pen(TEXT_PRIMARY, 1.1, "dash")
+        self._marker_pen: QPen = _build_pen(CHART_MARKER_BORDER, 0.8, "solid")
+        self._buy_brush: QBrush = pg.mkBrush(COLOR_GREEN)
+        self._sell_brush: QBrush = pg.mkBrush(COLOR_RED)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-
-        # Leyenda compacta y dinámica de líneas activas (actualizada solo al cambiar overlays: 0% FPS)
-        legend_row = QHBoxLayout()
-        legend_row.setContentsMargins(6, 2, 6, 0)
-        legend_row.setSpacing(8)
-        self._lbl_legend = QLabel("")
-        self._lbl_legend.setTextFormat(Qt.TextFormat.RichText)
-        self._lbl_legend.setMinimumWidth(0)
-        self._lbl_legend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._lbl_legend.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 700; background: transparent;")
-        legend_row.addWidget(self._lbl_legend, 1)
-        layout.addLayout(legend_row)
+        layout.setSpacing(0)
 
         self._time_axis = CandleTimeAxis()
         self._plot = pg.PlotWidget(axisItems={"bottom": self._time_axis})
@@ -193,89 +224,140 @@ class LiveChartWidget(QWidget):
         self._plot.showGrid(x=True, y=True, alpha=0.16)
         self._plot.setMouseEnabled(x=True, y=True)
         self._plot.setMenuEnabled(False)
-        self._plot.getAxis("left").setTextPen("#94a3b8")
-        self._plot.getAxis("bottom").setTextPen("#94a3b8")
+        self._plot.enableAutoRange(x=False, y=False)
+        self._plot.getAxis("left").setTextPen(TEXT_MUTED)
+        self._plot.getAxis("bottom").setTextPen(TEXT_MUTED)
+        self._plot.getAxis("left").setZValue(Z_GRID)
+        self._plot.getAxis("bottom").setZValue(Z_GRID)
 
+        # --- CAPAS PROTEGIDAS (nunca eliminadas por clear_strategy_overlays) ---
         self._candles_item = CandlestickItem()
+        self._candles_item.setZValue(Z_CANDLES)
         self._plot.addItem(self._candles_item)
 
-        self._ema_fast_curve = self._plot.plot(pen=pg.mkPen("#38bdf8", width=1.8), name="EMA 20 (rápida)")
-        self._ema_slow_curve = self._plot.plot(pen=pg.mkPen("#f59e0b", width=1.8), name="EMA 50 (lenta)")
-
-        # Overlays dinámicos con colores únicos bien diferenciados (sin colores repetidos en pantalla)
-        self._overlay_curves: dict[str, pg.PlotDataItem] = {
-            "ema_20": self._ema_fast_curve,
-            "ema_50": self._ema_slow_curve,
-            "sma_50": self._plot.plot(pen=pg.mkPen("#22d3ee", width=1.8), name="SMA 50 (media)"),
-            "sma_200": self._plot.plot(pen=pg.mkPen("#c084fc", width=2.1), name="SMA 200 (macro)"),
-            "bb_upper": self._plot.plot(pen=pg.mkPen("#60a5fa", width=1.4, style=Qt.PenStyle.DashLine)),
-            "bb_mid": self._plot.plot(pen=pg.mkPen("#facc15", width=1.4, style=Qt.PenStyle.DotLine)),
-            "bb_lower": self._plot.plot(pen=pg.mkPen("#60a5fa", width=1.4, style=Qt.PenStyle.DashLine)),
-            "kc_upper": self._plot.plot(pen=pg.mkPen("#fb7185", width=1.4, style=Qt.PenStyle.DotLine)),
-            "kc_lower": self._plot.plot(pen=pg.mkPen("#fb7185", width=1.4, style=Qt.PenStyle.DotLine)),
-            "vwap": self._plot.plot(pen=pg.mkPen("#f472b6", width=2.0), name="VWAP intradía"),
-        }
-        for key, curve in self._overlay_curves.items():
-            if key not in ("ema_20", "ema_50"):
-                curve.hide()
-        self._refresh_legend(("ema_20", "ema_50"), has_fib=False)
-
-        # Zona sombreada causal para Zona Dorada Fibonacci (0.50–0.618)
-        self._fib_zone = pg.LinearRegionItem(
-            orientation="horizontal",
-            movable=False,
-            brush=pg.mkBrush(245, 158, 11, 36),
-            pen=pg.mkPen("#f59e0b", width=1.0, style=Qt.PenStyle.DotLine),
-        )
-        self._fib_zone.hide()
-        self._plot.addItem(self._fib_zone)
         self._buy_scatter = pg.ScatterPlotItem(
-            size=12, symbol="t1", brush=pg.mkBrush(COLOR_GREEN), pen=pg.mkPen("#ffffff", width=0.8)
+            size=12, symbol="t1", brush=self._buy_brush, pen=self._marker_pen
         )
         self._sell_scatter = pg.ScatterPlotItem(
-            size=12, symbol="t", brush=pg.mkBrush(COLOR_RED), pen=pg.mkPen("#ffffff", width=0.8)
+            size=12, symbol="t", brush=self._sell_brush, pen=self._marker_pen
         )
+        self._buy_scatter.setZValue(Z_OVERLAYS_TOP)
+        self._sell_scatter.setZValue(Z_OVERLAYS_TOP)
         self._plot.addItem(self._buy_scatter)
         self._plot.addItem(self._sell_scatter)
 
-        # Línea horizontal del precio actual
         self._price_line = pg.InfiniteLine(
             angle=0,
             movable=False,
-            pen=pg.mkPen(TEXT_PRIMARY, width=1.1, style=Qt.PenStyle.DashLine),
+            pen=self._price_pen,
             label="",
-            labelOpts={"position": 0.96, "color": TEXT_PRIMARY, "fill": (15, 23, 42, 210)},
+            labelOpts={"position": 0.96, "color": TEXT_PRIMARY, "fill": CHART_LABEL_BG_RGBA},
         )
+        self._price_line.setZValue(Z_OVERLAYS_TOP)
         self._price_line.hide()
         self._plot.addItem(self._price_line)
 
-        # Líneas visuales de Entrada, Stop Loss (roja) y Take Profit (verde)
         self._entry_line = pg.InfiniteLine(
             angle=0,
             movable=False,
-            pen=pg.mkPen(ACCENT_CYAN, width=1.1, style=Qt.PenStyle.DotLine),
+            pen=self._entry_pen,
             label="",
-            labelOpts={"position": 0.06, "color": ACCENT_CYAN, "fill": (15, 23, 42, 200)},
+            labelOpts={"position": 0.06, "color": ACCENT_CYAN, "fill": CHART_ENTRY_LABEL_BG_RGBA},
         )
         self._sl_line = pg.InfiniteLine(
             angle=0,
             movable=False,
-            pen=pg.mkPen(COLOR_RED, width=1.4, style=Qt.PenStyle.DashLine),
+            pen=self._sl_pen_sug,
             label="",
-            labelOpts={"position": 0.94, "color": COLOR_RED, "fill": (15, 23, 42, 210)},
+            labelOpts={"position": 0.94, "color": COLOR_RED, "fill": CHART_LABEL_BG_RGBA},
         )
         self._tp_line = pg.InfiniteLine(
             angle=0,
             movable=False,
-            pen=pg.mkPen(COLOR_GREEN, width=1.4, style=Qt.PenStyle.DashLine),
+            pen=self._tp_pen_sug,
             label="",
-            labelOpts={"position": 0.94, "color": COLOR_GREEN, "fill": (15, 23, 42, 210)},
+            labelOpts={"position": 0.94, "color": COLOR_GREEN, "fill": CHART_LABEL_BG_RGBA},
         )
         for line in (self._entry_line, self._sl_line, self._tp_line):
+            line.setZValue(Z_OVERLAYS_TOP)
             line.hide()
             self._plot.addItem(line)
 
         layout.addWidget(self._plot)
+
+        # Leyenda flotante limpia tipo TradingView (arriba a la izquierda, atraviesa clics)
+        self._lbl_legend = QLabel(self._plot)
+        self._lbl_legend.setTextFormat(Qt.TextFormat.RichText)
+        self._lbl_legend.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._lbl_legend.setWordWrap(True)
+        self._lbl_legend.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._apply_legend_style(self._font_size)
+        self._lbl_legend.hide()
+        self._plot.installEventFilter(self)
+
+    def _apply_legend_style(self, font_size: int) -> None:
+        px = max(11, int(font_size) - 2)
+        self._lbl_legend.setStyleSheet(
+            f"background-color: {CHART_LEGEND_BG_CSS}; "
+            f"border: 1px solid {CHART_LEGEND_BORDER}; "
+            "border-radius: 6px; padding: 4px 8px; "
+            f"color: {TEXT_MUTED}; font-size: {px}px; font-weight: 700;"
+        )
+
+    def _position_legend(self) -> None:
+        if not self._lbl_legend.text():
+            self._lbl_legend.hide()
+            return
+        axis_w = int(self._plot.getAxis("left").width())
+        left_x = max(56, axis_w + 8) if axis_w > 0 else 64
+        max_w = max(160, self._plot.width() - left_x - 16)
+        self._lbl_legend.setMaximumWidth(max_w)
+        self._lbl_legend.adjustSize()
+        self._lbl_legend.move(left_x, 8)
+        self._lbl_legend.show()
+        self._lbl_legend.raise_()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._plot and event.type() == QEvent.Type.Resize:
+            self._position_legend()
+        return super().eventFilter(watched, event)
+
+    @property
+    def context_generation(self) -> int:
+        return self._context_generation
+
+    def set_context_generation(self, generation: int) -> None:
+        """Actualiza la generación de contexto para descartar eventos/redibujos rezagados."""
+        if generation >= self._context_generation:
+            self._context_generation = generation
+
+    def bump_context_generation(self) -> int:
+        """Incrementa internamente la generación de contexto y la devuelve."""
+        self._context_generation += 1
+        return self._context_generation
+
+    def active_strategy_overlay_keys(self) -> frozenset[str]:
+        """Devuelve las claves actualmente registradas en el PlotItem para la estrategia activa."""
+        return frozenset(self._strategy_overlay_items.keys())
+
+    def clear_strategy_overlays(self) -> None:
+        """Elimina determinísticamente TODOS los ítems de estrategia sin tocar capas protegidas."""
+        # Remover primero rellenos (FillBetweenItem) antes de las curvas que referencian
+        ordered_keys = sorted(
+            self._strategy_overlay_items.keys(),
+            key=lambda k: (0 if k == "bb_fill" else 1, k),
+        )
+        for key in ordered_keys:
+            item = self._strategy_overlay_items.pop(key, None)
+            if item is not None:
+                self._plot.removeItem(item)
+        self._strategy_overlay_items.clear()
+        self._last_overlay_group = ""
+        self._last_overlay_keys = frozenset()
+        self._last_fib_zone = None
+        self._last_hlevels = ()
+        self._lbl_legend.setText("")
+        self._lbl_legend.hide()
 
     def apply_visual_settings(
         self,
@@ -285,13 +367,13 @@ class LiveChartWidget(QWidget):
         show_grid: bool = True,
         show_levels: bool = True,
     ) -> None:
-        """Aplica en vivo tamaño de ejes, cuadrícula, velas visibles y visibilidad SL/TP."""
-        axis_font = QFont("Inter", max(9, font_size - 2))
+        """Aplica en vivo tamaño de ejes, leyenda flotante, cuadrícula y visibilidad SL/TP."""
+        self._font_size = max(11, min(22, int(font_size)))
+        axis_font = QFont("Inter", max(9, self._font_size - 2))
         self._plot.getAxis("left").setTickFont(axis_font)
         self._plot.getAxis("bottom").setTickFont(axis_font)
-        self._lbl_legend.setStyleSheet(
-            f"color: #94a3b8; font-size: {max(11, font_size - 2)}px; font-weight: 700; background: transparent;"
-        )
+        self._apply_legend_style(self._font_size)
+        self._position_legend()
         self._plot.showGrid(x=show_grid, y=show_grid, alpha=0.16 if show_grid else 0.0)
         self._visible_bars = max(30, min(200, int(visible_bars)))
         self._show_levels = bool(show_levels)
@@ -307,7 +389,7 @@ class LiveChartWidget(QWidget):
         *,
         is_position: bool = False,
     ) -> None:
-        """Muestra u oculta las líneas visuales de Entrada, SL (rojo) y TP (verde)."""
+        """Muestra u oculta las líneas estáticas de Entrada, SL (rojo) y TP (verde) con pens cacheados."""
         self._levels = (entry, stop_loss, take_profit)
         self._levels_is_position = is_position
         if not self._show_levels:
@@ -318,11 +400,9 @@ class LiveChartWidget(QWidget):
         prefix_entry = "MI ENTRADA" if is_position else "Señal"
         prefix_sl = "MI SL" if is_position else "Sug. SL"
         prefix_tp = "MI TP" if is_position else "Sug. TP"
-        style_sl_tp = Qt.PenStyle.SolidLine if is_position else Qt.PenStyle.DashLine
-        width_sl_tp = 1.8 if is_position else 1.2
 
-        self._sl_line.setPen(pg.mkPen(COLOR_RED, width=width_sl_tp, style=style_sl_tp))
-        self._tp_line.setPen(pg.mkPen(COLOR_GREEN, width=width_sl_tp, style=style_sl_tp))
+        self._sl_line.setPen(self._sl_pen_pos if is_position else self._sl_pen_sug)
+        self._tp_line.setPen(self._tp_pen_pos if is_position else self._tp_pen_sug)
         # Líneas estrictamente estáticas (movable=False) para preservar 0% de costo en FPS
         self._sl_line.setMovable(False)
         self._tp_line.setMovable(False)
@@ -349,7 +429,7 @@ class LiveChartWidget(QWidget):
             self._tp_line.hide()
 
     def _apply_bounds(self, candles: Sequence[Candle]) -> None:
-        """Restringe el ViewBox alrededor de las velas reales para no perderse en el vacío."""
+        """Restringe el ViewBox alrededor de velas y SL/TP activos (sin aplastar por indicadores lejanos)."""
         if not candles:
             return
         n = len(candles)
@@ -362,7 +442,7 @@ class LiveChartWidget(QWidget):
         min_low = min(lows)
         max_high = max(highs)
         span_y = max(max_high - min_low, abs(max_high) * 0.002, 1e-4)
-        pad_y = span_y * 0.40
+        pad_y = span_y * 0.45
 
         vb = self._plot.getViewBox()
         vb.setLimits(
@@ -370,14 +450,14 @@ class LiveChartWidget(QWidget):
             xMax=float(n + 12),
             minXRange=10.0,
             maxXRange=float(max(n + 18, 40)),
-            yMin=min_low - pad_y * 2.0,
-            yMax=max_high + pad_y * 2.0,
+            yMin=min_low - pad_y * 2.5,
+            yMax=max_high + pad_y * 2.5,
             minYRange=max(span_y * 0.05, 1e-5),
-            maxYRange=span_y * 4.0,
+            maxYRange=span_y * 5.0,
         )
 
     def fit_to_candles(self) -> None:
-        """Enfoca la vista directamente en las últimas velas y su rango de precios."""
+        """Auto-encuadre inteligente: prioriza velas visibles y SL/TP activos sin que SMA 200/Fib aplasten."""
         if not self._candles:
             return
         n = len(self._candles)
@@ -385,62 +465,226 @@ class LiveChartWidget(QWidget):
         visible = self._candles[x_start:]
         min_low = min(c.low for c in visible)
         max_high = max(c.high for c in visible)
+        candle_span = max(max_high - min_low, abs(max_high) * 0.002, 1e-4)
+
+        # Incluir niveles SL/TP activos si están dentro de un margen razonable (o siempre en posición abierta)
+        if self._show_levels:
+            for lvl in self._levels:
+                if lvl is None or lvl <= 0:
+                    continue
+                if self._levels_is_position or (
+                    min_low - candle_span * 1.5 <= lvl <= max_high + candle_span * 1.5
+                ):
+                    min_low = min(min_low, lvl)
+                    max_high = max(max_high, lvl)
+
         span_y = max(max_high - min_low, abs(max_high) * 0.002, 1e-4)
         pad_y = span_y * 0.12
 
         self._plot.setXRange(float(x_start) - 1.0, float(n) + 2.0, padding=0.0)
         self._plot.setYRange(min_low - pad_y, max_high + pad_y, padding=0.0)
 
-    def reset_series_focus(self) -> None:
-        """Fuerza re-enfoque automático y redibujado de overlays en la próxima llegada."""
+    def reset_series_focus(self, *, clear_overlays: bool = False) -> None:
+        """Fuerza re-enfoque automático y opcionalmente limpia overlays de estrategia."""
         self._last_series_key = None
-        self._last_overlay_group = ""
-        self._last_overlay_keys = frozenset()
-        self._last_fib_zone = None
         self._last_intrabar_paint_ts = 0.0
+        if clear_overlays:
+            self.clear_strategy_overlays()
+        else:
+            self._last_overlay_group = ""
+            self._last_overlay_keys = frozenset()
+            self._last_fib_zone = None
+            self._last_hlevels = ()
 
-    def _refresh_legend(self, active_keys: Sequence[str], *, has_fib: bool) -> None:
+    @staticmethod
+    def _latest_value(vals: Sequence[float | None]) -> float | None:
+        for v in reversed(vals):
+            if v is not None:
+                return float(v)
+        return None
+
+    def _style_for(self, key: str) -> IndicatorStyle:
+        st = INDICATOR_STYLES.get(key)
+        if st is not None:
+            return st
+        return IndicatorStyle(key, key.upper(), ACCENT_CYAN, 1.5, "solid")
+
+    def _pen_for(self, key: str) -> QPen:
+        pen = self._indicator_pens.get(key)
+        if pen is not None:
+            return pen
+        st = self._style_for(key)
+        pen = _build_pen(st.color, st.width, st.line_style)
+        self._indicator_pens[key] = pen
+        return pen
+
+    def _refresh_legend(
+        self,
+        overlay_series: dict[str, Sequence[float | None]],
+        *,
+        fib_zone: tuple[float, float] | None,
+        horizontal_levels: Sequence[tuple[str, str, float]],
+    ) -> None:
         parts: list[str] = []
         seen: set[str] = set()
-        for key in active_keys:
-            meta = _OVERLAY_META.get(key)
-            if meta is None or key in seen:
+        for key, vals in overlay_series.items():
+            st = INDICATOR_STYLES.get(key)
+            if st is None or not st.show_in_legend or key in seen:
                 continue
             seen.add(key)
-            label, color, sym = meta
-            parts.append(f"<span style='color:{color};'>{sym} {label}</span>")
-        if has_fib:
-            parts.append("<span style='color:#f59e0b;'>■ Zona Dorada Fib (0.50–0.618)</span>")
-        self._lbl_legend.setText("   ·   ".join(parts))
+            latest = self._latest_value(vals)
+            val_txt = f": {format_price_label(latest)}" if latest is not None else ""
+            parts.append(
+                f"<span style='color:{st.color};'>{st.legend_symbol} {st.label}{val_txt}</span>"
+            )
+
+        if fib_zone is not None and fib_zone[1] > fib_zone[0]:
+            st = INDICATOR_STYLES["fib_golden_zone"]
+            parts.append(
+                f"<span style='color:{st.color};'>{st.legend_symbol} {st.label}: "
+                f"{format_price_label(fib_zone[0])}–{format_price_label(fib_zone[1])}</span>"
+            )
+
+        for key, _lbl, price in horizontal_levels:
+            st = INDICATOR_STYLES.get(key)
+            if st is None or not st.show_in_legend or key in seen:
+                continue
+            seen.add(key)
+            parts.append(
+                f"<span style='color:{st.color};'>{st.legend_symbol} {st.label}: "
+                f"{format_price_label(price)}</span>"
+            )
+
+        self._lbl_legend.setText("&nbsp;&nbsp;&nbsp;".join(parts))
+        self._position_legend()
 
     def update_dynamic_overlays(
         self,
         overlay_series: dict[str, Sequence[float | None]],
         *,
         fib_zone: tuple[float, float] | None = None,
+        horizontal_levels: Sequence[tuple[str, str, float]] = (),
+        group_id: str = "",
+        generation: int | None = None,
     ) -> None:
-        """Dibuja únicamente los overlays del grupo activo (oculta el resto) y actualiza leyenda."""
-        visible_keys: list[str] = []
-        for key, curve in self._overlay_curves.items():
-            vals = overlay_series.get(key)
-            if vals:
-                xs = [i for i, v in enumerate(vals) if v is not None]
-                ys = [float(v) for v in vals if v is not None]
-                curve.setData(xs, ys)
-                curve.show()
-                visible_keys.append(key)
-            else:
-                curve.setData([], [])
-                curve.hide()
+        """Reconstruye o actualiza en su sitio los overlays del grupo activo con 0 duplicados/fugas."""
+        if generation is not None and generation < self._context_generation:
+            return
 
         has_fib = fib_zone is not None and fib_zone[1] > fib_zone[0]
+        norm_levels = tuple(
+            (k, lbl, float(val))
+            for k, lbl, val in horizontal_levels
+            if val is not None and math.isfinite(val) and val > 0.0
+        )
+
+        desired_keys: set[str] = {k for k, v in overlay_series.items() if v}
+        has_bb_fill = "bb_upper" in desired_keys and "bb_lower" in desired_keys
+        if has_bb_fill:
+            desired_keys.add("bb_fill")
+        if has_fib:
+            desired_keys.add("fib_golden_zone")
+        for k, _lbl, _val in norm_levels:
+            desired_keys.add(f"level:{k}")
+
+        existing_keys = set(self._strategy_overlay_items.keys())
+        group_changed = bool(group_id) and bool(self._last_overlay_group) and (
+            group_id != self._last_overlay_group
+        )
+        if group_changed or desired_keys != existing_keys:
+            self.clear_strategy_overlays()
+
+        # 1) Curvas de series temporales (clipToView=True, z=Z_INDICATORS, pens pre-cacheados)
+        for key, vals in overlay_series.items():
+            if not vals:
+                continue
+            xs = [i for i, v in enumerate(vals) if v is not None]
+            ys = [float(v) for v in vals if v is not None]
+            item = self._strategy_overlay_items.get(key)
+            if isinstance(item, pg.PlotDataItem):
+                item.setData(xs, ys)
+            else:
+                st = self._style_for(key)
+                curve = pg.PlotDataItem(
+                    xs,
+                    ys,
+                    pen=self._pen_for(key),
+                    name=st.label,
+                )
+                curve.setZValue(Z_INDICATORS)
+                self._plot.addItem(curve)
+                curve.setClipToView(True)
+                self._strategy_overlay_items[key] = curve
+
+        # 2) Relleno sutil entre Bandas de Bollinger (z=Z_FILL detrás de velas)
+        if has_bb_fill and "bb_fill" not in self._strategy_overlay_items:
+            u_item = self._strategy_overlay_items.get("bb_upper")
+            l_item = self._strategy_overlay_items.get("bb_lower")
+            if isinstance(u_item, pg.PlotDataItem) and isinstance(l_item, pg.PlotDataItem):
+                fill_brush = self._indicator_brushes.get("bb_upper") or _build_alpha_brush(
+                    INDICATOR_STYLES["bb_upper"].color, 20
+                )
+                fill_item = pg.FillBetweenItem(u_item, l_item, brush=fill_brush)
+                fill_item.setZValue(Z_FILL)
+                self._plot.addItem(fill_item)
+                self._strategy_overlay_items["bb_fill"] = fill_item
+
+        # 3) Zona Dorada Fibonacci (0.50–0.618) con relleno dorado suave (z=Z_FILL)
         if has_fib:
             assert fib_zone is not None
-            self._fib_zone.setRegion(fib_zone)
-            self._fib_zone.show()
-        else:
-            self._fib_zone.hide()
-        self._refresh_legend(visible_keys, has_fib=has_fib)
+            fz = self._strategy_overlay_items.get("fib_golden_zone")
+            if isinstance(fz, pg.LinearRegionItem):
+                fz.setRegion(fib_zone)
+            else:
+                fib_brush = self._indicator_brushes.get("fib_golden_zone") or _build_alpha_brush(
+                    INDICATOR_STYLES["fib_golden_zone"].color, 24
+                )
+                fz_new = pg.LinearRegionItem(
+                    values=fib_zone,
+                    orientation="horizontal",
+                    movable=False,
+                    brush=fib_brush,
+                    pen=self._pen_for("fib_golden_zone"),
+                )
+                fz_new.setZValue(Z_FILL)
+                self._plot.addItem(fz_new)
+                self._strategy_overlay_items["fib_golden_zone"] = fz_new
+
+        # 4) Niveles horizontales (Fibonacci 0.382/0.50/0.618/0.786 y Pivotes) a z=Z_INDICATORS
+        for k, lbl, price in norm_levels:
+            reg_key = f"level:{k}"
+            st = self._style_for(k)
+            tag_text = f"{lbl or st.label} {format_price_label(price)}"
+            existing = self._strategy_overlay_items.get(reg_key)
+            if isinstance(existing, pg.InfiniteLine):
+                existing.setValue(price)
+                existing.label.setFormat(tag_text)
+            else:
+                hline = pg.InfiniteLine(
+                    pos=price,
+                    angle=0,
+                    movable=False,
+                    pen=self._pen_for(k),
+                    label=tag_text,
+                    labelOpts={
+                        "position": 0.94,
+                        "color": st.color,
+                        "fill": CHART_LABEL_BG_RGBA,
+                    },
+                )
+                hline.setZValue(Z_INDICATORS)
+                self._plot.addItem(hline)
+                self._strategy_overlay_items[reg_key] = hline
+
+        self._last_overlay_group = group_id
+        self._last_overlay_keys = frozenset(overlay_series.keys())
+        self._last_fib_zone = fib_zone if has_fib else None
+        self._last_hlevels = norm_levels
+        self._refresh_legend(
+            overlay_series,
+            fib_zone=fib_zone if has_fib else None,
+            horizontal_levels=norm_levels,
+        )
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         self.fit_to_candles()
@@ -456,8 +700,13 @@ class LiveChartWidget(QWidget):
         force_focus: bool = False,
         overlay_series: dict[str, Sequence[float | None]] | None = None,
         fib_zone: tuple[float, float] | None = None,
+        horizontal_levels: Sequence[tuple[str, str, float]] = (),
         group_id: str = "",
+        generation: int | None = None,
     ) -> None:
+        if generation is not None and generation < self._context_generation:
+            return
+
         had_candles = bool(self._candles)
         new_candles = list(candles)
         series_key = (
@@ -466,10 +715,16 @@ class LiveChartWidget(QWidget):
             else None
         )
         closed_count = sum(1 for c in new_candles if c.is_closed)
-        current_overlay_keys = (
-            frozenset(overlay_series.keys())
+        eff_series = (
+            overlay_series
             if overlay_series is not None
-            else frozenset({"ema_20", "ema_50"})
+            else {"ema_20": ema_fast, "ema_50": ema_slow}
+        )
+        current_overlay_keys = frozenset(eff_series.keys())
+        norm_levels = tuple(
+            (k, lbl, float(val))
+            for k, lbl, val in horizontal_levels
+            if val is not None and math.isfinite(val) and val > 0.0
         )
         structure_changed = (
             force_focus
@@ -479,6 +734,7 @@ class LiveChartWidget(QWidget):
             or (group_id and group_id != self._last_overlay_group)
             or current_overlay_keys != self._last_overlay_keys
             or fib_zone != self._last_fib_zone
+            or norm_levels != self._last_hlevels
         )
 
         # Throttling intravela: máx ~12 FPS cuando solo cambia el último precio
@@ -487,23 +743,26 @@ class LiveChartWidget(QWidget):
             return
         self._last_intrabar_paint_ts = now
 
+        if series_key != self._last_series_key and self._last_series_key is not None:
+            self.clear_strategy_overlays()
+
         self._candles = new_candles
         self._time_axis.set_timestamps([c.open_time_ms for c in self._candles])
         self._candles_item.set_candles(self._candles)
 
-        # Overlays pesados solo se recalculan/dibujan al cierre de vela o cambio de par/grupo
+        # Overlays pesados solo se actualizan al cierre de vela o cambio de par/TF/grupo
         if structure_changed:
             self._last_closed_count = closed_count
-            self._last_overlay_group = group_id
-            self._last_overlay_keys = current_overlay_keys
-            self._last_fib_zone = fib_zone
-            if overlay_series is not None:
-                self.update_dynamic_overlays(overlay_series, fib_zone=fib_zone)
-            else:
+            if self._candles:
                 self.update_dynamic_overlays(
-                    {"ema_20": ema_fast, "ema_50": ema_slow},
+                    eff_series,
                     fib_zone=fib_zone,
+                    horizontal_levels=norm_levels,
+                    group_id=group_id,
+                    generation=generation,
                 )
+            else:
+                self.clear_strategy_overlays()
 
         buy_pts = [{"pos": (m.index, m.price)} for m in markers if m.side is Side.BUY]
         sell_pts = [{"pos": (m.index, m.price)} for m in markers if m.side is Side.SELL]

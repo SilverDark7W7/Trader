@@ -1145,7 +1145,9 @@ class DashboardWindow(QMainWindow):
         self._active_market = asset.market
         self._loading_symbol = asset.symbol
         self._lbl_loading.setText(f"Cargando {asset.symbol}...")
-        self._chart.reset_series_focus()
+        gen = self._vm.bump_context_generation()
+        self._chart.set_context_generation(gen)
+        self._chart.reset_series_focus(clear_overlays=True)
         self.request_switch_market.emit(asset.market.value, asset.symbol)
         self._update_fav_button()
 
@@ -1160,7 +1162,7 @@ class DashboardWindow(QMainWindow):
     def _on_group_selected_id(self, group_id: str) -> None:
         self.set_active_group(group_id)
         self._regime_banner.hide()
-        self._chart.reset_series_focus()
+        self._chart.reset_series_focus(clear_overlays=True)
         # Redibujar overlays y banners (Swing/contexto) de inmediato sin esperar al próximo tick
         self.refresh_state()
         self.refresh_chart()
@@ -1221,12 +1223,8 @@ class DashboardWindow(QMainWindow):
             self._cmb_group.blockSignals(False)
 
     def set_active_group(self, group_id: str) -> None:
-        self._vm.active_group_id = group_id
-        if (
-            self._vm.strategy_context is not None
-            and self._vm.strategy_context.group_id != group_id
-        ):
-            self._vm.strategy_context = None
+        gen = self._vm.set_active_group(group_id)
+        self._chart.set_context_generation(gen)
         self._cmb_group.blockSignals(True)
         idx = self._cmb_group.findData(group_id)
         if idx >= 0:
@@ -1394,8 +1392,9 @@ class DashboardWindow(QMainWindow):
         self._sync_timeframe_controls(tf)
         self._loading_symbol = self._vm.active_symbol
         self._lbl_loading.setText(f"Cargando {tf}...")
-        self._chart.reset_series_focus()
         self._vm.set_active(self._vm.active_symbol, tf)
+        self._chart.set_context_generation(self._vm.context_generation)
+        self._chart.reset_series_focus(clear_overlays=True)
         self.request_change_timeframe.emit(tf)
 
     def _sync_ghost_action(self, enabled: bool) -> None:
@@ -1446,19 +1445,28 @@ class DashboardWindow(QMainWindow):
         entry, sl, tp, is_pos = self._vm.active_levels_info()
         self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
 
-        # Overlays dinámicos del grupo activo (ignorar ctx si pertenece a un grupo anterior)
+        # Overlays dinámicos del grupo activo (ignorar ctx si pertenece a un grupo/par/TF anterior)
         cfg = self._strategies_catalog.get(self._vm.active_group_id)
         overlay_keys: set[str] = set(cfg.overlays) if cfg is not None else {"ema_20", "ema_50"}
         fib_zone: tuple[float, float] | None = None
+        horizontal_levels: list[tuple[str, str, float]] = []
         ctx = self._vm.strategy_context
-        if ctx is not None and ctx.group_id == self._vm.active_group_id:
+        if (
+            ctx is not None
+            and ctx.symbol.upper() == self._vm.active_symbol
+            and ctx.timeframe == self._vm.active_timeframe
+            and ctx.group_id == self._vm.active_group_id
+        ):
             for ov in ctx.overlays:
                 if isinstance(ov, ChartOverlay):
                     if ov.kind is OverlayKind.ZONE and ov.value_low is not None and ov.value_high is not None:
                         fib_zone = (ov.value_low, ov.value_high)
+                    elif ov.kind is OverlayKind.LEVEL and ov.value_low is not None:
+                        horizontal_levels.append((ov.key, ov.label, ov.value_low))
                     else:
                         overlay_keys.add(ov.key)
         overlay_series = self._vm.active_overlay_series(overlay_keys)
+        self._chart.set_context_generation(self._vm.context_generation)
         self._chart.update_chart(
             candles,
             ema_f,
@@ -1466,7 +1474,9 @@ class DashboardWindow(QMainWindow):
             markers,
             overlay_series=overlay_series,
             fib_zone=fib_zone,
+            horizontal_levels=horizontal_levels,
             group_id=self._vm.active_group_id,
+            generation=self._vm.context_generation,
         )
         self._refresh_position_banner()
 

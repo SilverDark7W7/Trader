@@ -1,6 +1,8 @@
-"""Paleta oscura fintech y generador dinámico de estilos QSS con escalado de fuentes."""
+"""Paleta oscura fintech, estilos de indicadores y QSS dinámico con escalado de fuentes."""
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from trader.domain.models import LatencyStatus, Side, SignalStage
 
@@ -16,6 +18,75 @@ COLOR_GREEN = "#10b981"
 COLOR_AMBER = "#f59e0b"
 COLOR_RED = "#ef4444"
 COLOR_NEUTRAL = "#64748b"
+
+# Constantes de color y capas (Z-Value) centralizadas para PyQtGraph
+CHART_MARKER_BORDER = "#ffffff"
+CHART_LABEL_BG_RGBA: tuple[int, int, int, int] = (15, 23, 42, 210)
+CHART_ENTRY_LABEL_BG_RGBA: tuple[int, int, int, int] = (15, 23, 42, 200)
+CHART_LEGEND_BG_CSS = "rgba(13, 17, 23, 210)"
+CHART_LEGEND_BORDER = BORDER_SUBTLE
+
+Z_GRID = -20.0
+Z_FILL = -10.0
+Z_CANDLES = 0.0
+Z_INDICATORS = 10.0
+Z_OVERLAYS_TOP = 20.0
+
+
+@dataclass(frozen=True, slots=True)
+class IndicatorStyle:
+    """Estilo visual semántico e inmutable para cada indicador del gráfico."""
+
+    key: str
+    label: str
+    color: str
+    width: float
+    line_style: str = "solid"  # "solid" | "dash" | "dot"
+    fill_alpha: int = 0
+    legend_symbol: str = "●"
+    show_in_legend: bool = True
+
+
+# Paleta fija de alto contraste sobre tema oscuro fintech (cero choques con velas/SL/TP)
+INDICATOR_STYLES: dict[str, IndicatorStyle] = {
+    "ema_20": IndicatorStyle("ema_20", "EMA 20", "#38BDF8", 1.8, "solid"),
+    "ema_50": IndicatorStyle("ema_50", "EMA 50", "#FB923C", 1.8, "solid"),
+    "sma_50": IndicatorStyle("sma_50", "SMA 50", "#FACC15", 2.0, "solid"),
+    "sma_200": IndicatorStyle("sma_200", "SMA 200", "#C084FC", 2.2, "solid"),
+    "vwap": IndicatorStyle("vwap", "VWAP", "#F472B6", 2.0, "solid"),
+    "bb_upper": IndicatorStyle("bb_upper", "Bollinger", "#818CF8", 1.4, "solid", fill_alpha=20),
+    "bb_mid": IndicatorStyle("bb_mid", "BB Media", "#94A3B8", 1.2, "dot"),
+    "bb_lower": IndicatorStyle(
+        "bb_lower", "Bollinger Inf", "#818CF8", 1.4, "solid", fill_alpha=20, show_in_legend=False
+    ),
+    "kc_upper": IndicatorStyle("kc_upper", "Keltner", "#2DD4BF", 1.4, "dash"),
+    "kc_lower": IndicatorStyle(
+        "kc_lower", "Keltner Inf", "#2DD4BF", 1.4, "dash", show_in_legend=False
+    ),
+    "fib_golden_zone": IndicatorStyle(
+        "fib_golden_zone",
+        "Fib 0.50–0.618",
+        "#F59E0B",
+        1.0,
+        "dot",
+        fill_alpha=24,
+        legend_symbol="■",
+    ),
+    "fib_382": IndicatorStyle(
+        "fib_382", "Fib 0.382", "#F59E0B", 1.0, "dot", show_in_legend=False
+    ),
+    "fib_500": IndicatorStyle(
+        "fib_500", "Fib 0.50", "#F59E0B", 1.1, "dot", show_in_legend=False
+    ),
+    "fib_618": IndicatorStyle(
+        "fib_618", "Fib 0.618", "#F59E0B", 1.1, "dot", show_in_legend=False
+    ),
+    "fib_786": IndicatorStyle(
+        "fib_786", "Fib 0.786", "#F59E0B", 1.0, "dot", show_in_legend=False
+    ),
+    "pivot_high": IndicatorStyle("pivot_high", "Pivote Res.", "#CBD5E1", 1.2, "dot"),
+    "pivot_low": IndicatorStyle("pivot_low", "Pivote Sop.", "#CBD5E1", 1.2, "dot"),
+}
 
 
 def latency_color(status: LatencyStatus) -> str:

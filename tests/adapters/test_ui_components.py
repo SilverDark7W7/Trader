@@ -697,9 +697,12 @@ def test_phase2_ui_group_selector_didactic_cards_and_dynamic_overlays() -> None:
     assert "TRENDING" in dash._lbl_mtf_regime.text()
     assert "4h" in dash._lbl_mtf_regime.text()
     assert "A favor" in dash._lbl_mtf_regime.text()
-    assert dash._chart._fib_zone.isVisible()
-    assert dash._chart._overlay_curves["sma_50"].isVisible()
-    assert not dash._chart._overlay_curves["vwap"].isVisible()
+    # Primero activamos tendencia_institucional en el dashboard para que el contexto sea válido
+    dash.set_active_group("tendencia_institucional")
+    vm.on_event(ctx)
+    assert "fib_golden_zone" in dash._chart._strategy_overlay_items
+    assert "sma_50" in dash._chart._strategy_overlay_items
+    assert "vwap" not in dash._chart._strategy_overlay_items
     dash.close()
 
 
@@ -996,17 +999,14 @@ def test_strategy_dropdown_colors_recommendations_and_instant_overlay_refresh() 
 
     # Cambiar de grupo redibuja overlays INMEDIATAMENTE sin mezclar líneas del grupo anterior
     dash._cmb_group.setCurrentIndex(dash._cmb_group.findData("ruptura_volatilidad"))
-    assert dash._chart._overlay_curves["bb_upper"].isVisible()
-    assert dash._chart._overlay_curves["kc_upper"].isVisible()
-    assert not dash._chart._overlay_curves["ema_20"].isVisible()
+    active_keys = dash._chart.active_strategy_overlay_keys()
+    assert {"bb_upper", "bb_lower", "bb_fill", "kc_upper", "kc_lower", "sma_200"}.issubset(active_keys)
+    assert "ema_20" not in active_keys
 
     # Al volver a impulso_rapido, NO deben quedar líneas de Squeeze/Bollinger/Keltner ni SMA 200
     dash._cmb_group.setCurrentIndex(dash._cmb_group.findData("impulso_rapido"))
-    assert dash._chart._overlay_curves["ema_20"].isVisible()
-    assert dash._chart._overlay_curves["ema_50"].isVisible()
-    assert not dash._chart._overlay_curves["bb_upper"].isVisible()
-    assert not dash._chart._overlay_curves["kc_upper"].isVisible()
-    assert not dash._chart._overlay_curves["sma_200"].isVisible()
+    active_keys = dash._chart.active_strategy_overlay_keys()
+    assert active_keys == frozenset({"ema_20", "ema_50"})
     assert "Bollinger" not in dash._chart._lbl_legend.text()
     assert "Keltner" not in dash._chart._lbl_legend.text()
     dash.close()
@@ -1061,8 +1061,8 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         assert gym_svc.active
         assert "BTCUSDT" in g_widget._lbl_session_badge.text()
         assert "1m" in g_widget._lbl_session_badge.text()
-        assert "EMA 20 (rápida)" in g_widget._chart._lbl_legend.text()
-        assert "EMA 50 (lenta)" in g_widget._chart._lbl_legend.text()
+        assert "EMA 20" in g_widget._chart._lbl_legend.text()
+        assert "EMA 50" in g_widget._chart._lbl_legend.text()
         cur_c = gym_svc.current_candle()
         assert cur_c is not None
         g_widget._planned_sl_tp = (Side.BUY, cur_c.close - 50.0, cur_c.close + 100.0)
@@ -1117,3 +1117,210 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
             assert ms.width() <= 1150, f"Ancho mínimo demasiado grande ({ms.width()}) con {big_px}px"
             assert ms.height() <= 600, f"Alto mínimo demasiado grande ({ms.height()}) con {big_px}px"
         dash.close()
+
+
+def test_chart_deterministic_overlays_zero_leaks_zorder_palette_legend_and_stale_guard() -> None:
+    import re
+
+    import pyqtgraph as pg
+
+    from trader.adapters.ui.theme import (
+        INDICATOR_STYLES,
+        Z_CANDLES,
+        Z_FILL,
+        Z_INDICATORS,
+        Z_OVERLAYS_TOP,
+    )
+    from trader.domain.events import StrategyContextUpdated
+    from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
+
+    _ensure_app()
+
+    # 0) CERO códigos hexadecimales dispersos en chart_widget.py (todo vive en theme.py)
+    chart_src = (
+        Path(__file__).resolve().parents[2] / "src" / "trader" / "adapters" / "ui" / "chart_widget.py"
+    ).read_text(encoding="utf-8")
+    assert not re.findall(r"#[0-9a-fA-F]{6}\b", chart_src), (
+        "chart_widget.py no debe contener colores hexadecimales hardcodeados"
+    )
+
+    vm = MarketViewModel("BTCUSDT", "15m")
+    candles = [_candle(i, 45_000.0 + i * 8.0) for i in range(230)]
+    vm.load_history("BTCUSDT", "15m", candles)
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m", "15m", "1h", "4h"])
+    chart = dash._chart
+    plot_item = chart._plot.getPlotItem()
+
+    # Fijamos una operación abierta real en el ViewModel para verificar que las capas protegidas
+    # jamás se borran al cambiar de estrategia ni al llamar clear_strategy_overlays()
+    from datetime import UTC, datetime
+
+    from trader.domain.events import TradeRecorded
+    from trader.domain.models import TradeRecord
+
+    vm.on_event(
+        TradeRecorded(
+            trade=TradeRecord(
+                trade_id="overlay-guard-1",
+                market=MarketType.CRYPTO,
+                symbol="BTCUSDT",
+                timeframe="15m",
+                side=Side.BUY,
+                origin="manual",
+                opened_at=datetime.now(UTC),
+                entry_price=46_500.0,
+                stop_loss=46_200.0,
+                take_profit=47_100.0,
+            )
+        )
+    )
+    assert chart._entry_line.isVisible()
+    assert chart._sl_line.isVisible()
+    assert chart._tp_line.isVisible()
+    assert not chart._sl_line.movable
+    assert not chart._tp_line.movable
+
+    # 1) Cambio rápido repetido entre los 5 playbooks -> PlotItem.items NO crece (0 fugas / 0 duplicados)
+    all_groups = [
+        "impulso_rapido",
+        "tendencia_institucional",
+        "cazador_rangos",
+        "ruptura_volatilidad",
+        "flujo_intradia_vwap",
+    ]
+    baseline_counts: dict[str, int] = {}
+    for cycle in range(3):
+        for gid in all_groups:
+            dash._on_group_selected_id(gid)
+            if gid == "tendencia_institucional":
+                vm.on_event(
+                    StrategyContextUpdated(
+                        symbol="BTCUSDT",
+                        timeframe="15m",
+                        group_id=gid,
+                        regime="trending",
+                        regime_reason="Tendencia.",
+                        mtf_timeframe="4h",
+                        mtf_direction="alcista",
+                        mtf_aligned=True,
+                        recommendation_status="recomendado",
+                        recommendation_reason="Ok",
+                        recommended_group_id=gid,
+                        mentor_message="Fib listo",
+                        volume_mode_note="",
+                        overlays=(
+                            ChartOverlay("sma_50", OverlayKind.SERIES, "SMA 50", ""),
+                            ChartOverlay("sma_200", OverlayKind.SERIES, "SMA 200", ""),
+                            ChartOverlay("fib_golden_zone", OverlayKind.ZONE, "Fib", "", 46_000.0, 46_200.0),
+                            ChartOverlay("fib_382", OverlayKind.LEVEL, "Fib 0.382", "", 46_300.0),
+                            ChartOverlay("fib_618", OverlayKind.LEVEL, "Fib 0.618", "", 46_000.0),
+                        ),
+                        is_candle_closed=True,
+                    )
+                )
+            elif gid == "flujo_intradia_vwap":
+                vm.on_event(
+                    StrategyContextUpdated(
+                        symbol="BTCUSDT",
+                        timeframe="15m",
+                        group_id=gid,
+                        regime="trending",
+                        regime_reason="Tendencia.",
+                        mtf_timeframe="4h",
+                        mtf_direction="alcista",
+                        mtf_aligned=True,
+                        recommendation_status="recomendado",
+                        recommendation_reason="Ok",
+                        recommended_group_id=gid,
+                        mentor_message="VWAP listo",
+                        volume_mode_note="",
+                        overlays=(
+                            ChartOverlay("vwap", OverlayKind.SERIES, "VWAP", ""),
+                            ChartOverlay("ema_20", OverlayKind.SERIES, "EMA 20", ""),
+                            ChartOverlay("pivot_high", OverlayKind.LEVEL, "Resistencia", "", 46_900.0),
+                            ChartOverlay("pivot_low", OverlayKind.LEVEL, "Soporte", "", 46_100.0),
+                        ),
+                        is_candle_closed=True,
+                    )
+                )
+            count_now = len(plot_item.items)
+            if cycle == 0:
+                baseline_counts[gid] = count_now
+            else:
+                assert count_now == baseline_counts[gid], (
+                    f"Fuga o duplicación de ítems en {gid}: ciclo {cycle} tiene {count_now} vs {baseline_counts[gid]}"
+                )
+
+    # 2) Verificar Z-Value estricto y colores exactos de INDICATOR_STYLES en ruptura_volatilidad (Bollinger+Keltner+SMA200)
+    dash._on_group_selected_id("ruptura_volatilidad")
+    items = chart._strategy_overlay_items
+    assert {"bb_upper", "bb_mid", "bb_lower", "bb_fill", "kc_upper", "kc_lower", "sma_200"} == set(items.keys())
+    assert items["bb_fill"].zValue() == Z_FILL
+    assert chart._candles_item.zValue() == Z_CANDLES
+    assert items["bb_upper"].zValue() == Z_INDICATORS
+    assert items["kc_upper"].zValue() == Z_INDICATORS
+    assert items["sma_200"].zValue() == Z_INDICATORS
+    assert chart._sl_line.zValue() == Z_OVERLAYS_TOP
+    assert chart._tp_line.zValue() == Z_OVERLAYS_TOP
+    assert Z_FILL < Z_CANDLES < Z_INDICATORS < Z_OVERLAYS_TOP
+    for key in ("bb_upper", "bb_mid", "kc_upper", "sma_200"):
+        curve = items[key]
+        assert isinstance(curve, pg.PlotDataItem)
+        assert curve.opts["pen"].color().name().upper() == INDICATOR_STYLES[key].color.upper()
+
+    # 3) Leyenda flotante: transparente a ratón, muestra nombres + últimos valores numéricos solo del grupo activo
+    assert chart._lbl_legend.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    legend_html = chart._lbl_legend.text()
+    assert "Bollinger:" in legend_html
+    assert "Keltner:" in legend_html
+    assert "SMA 200:" in legend_html
+    assert "EMA 20" not in legend_html
+    assert "VWAP" not in legend_html
+
+    # 4) Stale Event Guard: al cambiar a impulso_rapido, un evento rezagado de ruptura_volatilidad o generación vieja se descarta
+    old_gen = vm.context_generation
+    dash._on_group_selected_id("impulso_rapido")
+    assert vm.context_generation > old_gen
+    stale_ctx = StrategyContextUpdated(
+        symbol="BTCUSDT",
+        timeframe="15m",
+        group_id="ruptura_volatilidad",
+        regime="squeeze",
+        regime_reason="Squeeze viejo",
+        mtf_timeframe="4h",
+        mtf_direction="alcista",
+        mtf_aligned=True,
+        recommendation_status="recomendado",
+        recommendation_reason="Viejo",
+        recommended_group_id="ruptura_volatilidad",
+        mentor_message="Stale",
+        volume_mode_note="",
+        overlays=(
+            ChartOverlay("kc_upper", OverlayKind.SERIES, "Keltner", ""),
+            ChartOverlay("sma_200", OverlayKind.SERIES, "SMA 200", ""),
+        ),
+        is_candle_closed=True,
+    )
+    vm.on_event(stale_ctx, generation=old_gen)
+    chart.update_dynamic_overlays({"kc_upper": [45_000.0]}, group_id="ruptura_volatilidad", generation=old_gen)
+    assert set(chart._strategy_overlay_items.keys()) == {"ema_20", "ema_50"}
+    assert "Keltner" not in chart._lbl_legend.text()
+    assert "EMA 20:" in chart._lbl_legend.text()
+    assert "EMA 50:" in chart._lbl_legend.text()
+
+    # 5) clear_strategy_overlays() limpia líneas de estrategia pero preserva MI ENTRADA / MI SL / MI TP
+    chart.clear_strategy_overlays()
+    assert len(chart._strategy_overlay_items) == 0
+    assert chart._entry_line.isVisible()
+    assert chart._sl_line.isVisible()
+    assert chart._tp_line.isVisible()
+
+    # 6) Auto-encuadre vertical inteligente: una SMA 200 muy lejana NO aplasta el rango Y de las velas
+    chart.update_dynamic_overlays(
+        {"sma_200": [10_000.0] * len(candles)},
+        group_id="tendencia_institucional",
+    )
+    chart.fit_to_candles()
+    _x_range, y_range = chart._plot.getViewBox().viewRange()
+    assert y_range[0] > 40_000.0, f"SMA 200 lejana aplastó el eje Y: {y_range}"
+    dash.close()

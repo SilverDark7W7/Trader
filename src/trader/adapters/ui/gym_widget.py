@@ -330,6 +330,8 @@ class GymWidget(QWidget):
         self._planned_sl_tp = None
         self._set_controls_enabled(False)
         self._btn_close.setEnabled(False)
+        self._chart.bump_context_generation()
+        self._chart.clear_strategy_overlays()
         self._chart.set_price_levels(None, None, None, is_position=False)
         self._chart.update_chart([], [], [], [], force_focus=True)
         self._lbl_remaining.setText("Sin sesión")
@@ -372,7 +374,8 @@ class GymWidget(QWidget):
                 return
         self._planned_sl_tp = None
         self._lbl_session_badge.setText(f"{sym} · Velas {tf}")
-        self._chart.reset_series_focus()
+        self._chart.bump_context_generation()
+        self._chart.reset_series_focus(clear_overlays=True)
         self._set_controls_enabled(True)
         self._lbl_remaining.setText(f"{rem} velas ocultas")
         self._refresh_view()
@@ -576,12 +579,15 @@ class GymWidget(QWidget):
         cfg = self._catalog.get(cur_gid)
         overlay_keys: set[str] = set(cfg.overlays) if cfg is not None else {"ema_20", "ema_50"}
         fib_zone: tuple[float, float] | None = None
+        horizontal_levels: list[tuple[str, str, float]] = []
         ctx = self._gym.last_context
         if ctx is not None and ctx.group_id == cur_gid:
             for ov in ctx.overlays:
                 if isinstance(ov, ChartOverlay):
                     if ov.kind is OverlayKind.ZONE and ov.value_low is not None and ov.value_high is not None:
                         fib_zone = (ov.value_low, ov.value_high)
+                    elif ov.kind is OverlayKind.LEVEL and ov.value_low is not None:
+                        horizontal_levels.append((ov.key, ov.label, ov.value_low))
                     else:
                         overlay_keys.add(ov.key)
         overlay_series = self._compute_overlay_series(visible, overlay_keys)
@@ -593,7 +599,9 @@ class GymWidget(QWidget):
             force_focus=False,
             overlay_series=overlay_series,
             fib_zone=fib_zone,
+            horizontal_levels=horizontal_levels,
             group_id=cur_gid,
+            generation=self._chart.context_generation,
         )
 
         open_t = self._gym.open_trade

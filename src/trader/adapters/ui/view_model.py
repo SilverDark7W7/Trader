@@ -112,6 +112,7 @@ class MarketViewModel(QObject):
         self.signal: SignalSnapshot | None = None
         self.strategy_context: StrategyContextUpdated | None = None
         self.active_group_id: str = "impulso_rapido"
+        self.context_generation: int = 0
         self.active_position: TradeRecord | None = None
         self._open_positions: dict[str, TradeRecord] = {}
         self._planned_levels: dict[tuple[str, Side], tuple[float, float]] = {}
@@ -138,8 +139,36 @@ class MarketViewModel(QObject):
             self.candles_changed.emit()
             self.state_changed.emit()
 
+    def active_context_key(self) -> tuple[str, str, str, int]:
+        """Clave inmutable del contexto visual activo (símbolo, temporalidad, grupo, generación)."""
+        return (
+            self.active_symbol,
+            self.active_timeframe,
+            self.active_group_id,
+            self.context_generation,
+        )
+
+    def bump_context_generation(self) -> int:
+        self.context_generation += 1
+        return self.context_generation
+
+    def set_active_group(self, group_id: str) -> int:
+        """Cambia la estrategia activa, invalida contexto rezagado e incrementa la generación."""
+        if group_id != self.active_group_id or (
+            self.strategy_context is not None and self.strategy_context.group_id != group_id
+        ):
+            self.active_group_id = group_id
+            self.strategy_context = None
+            self.context_generation += 1
+        return self.context_generation
+
     def set_active(self, symbol: str, timeframe: str) -> None:
-        self.active_symbol = symbol.upper()
+        new_sym = symbol.upper()
+        if new_sym != self.active_symbol or timeframe != self.active_timeframe:
+            self.strategy_context = None
+            self.signal = None
+            self.context_generation += 1
+        self.active_symbol = new_sym
         self.active_timeframe = timeframe
         self.active_position = self._open_positions.get(self.active_symbol)
         self.candles_changed.emit()
@@ -372,7 +401,7 @@ class MarketViewModel(QObject):
         self.alerts.appendleft(entry)
         self.alert_added.emit(entry)
 
-    def on_event(self, event: object) -> None:
+    def on_event(self, event: object, *, generation: int | None = None) -> None:
         if isinstance(event, FeedStatusChanged):
             self.feed_status = event.status
             self.feed_detail = event.detail
@@ -399,6 +428,8 @@ class MarketViewModel(QObject):
             return
 
         if isinstance(event, StrategyContextUpdated):
+            if generation is not None and generation < self.context_generation:
+                return
             if (
                 event.symbol.upper() == self.active_symbol
                 and event.timeframe == self.active_timeframe
