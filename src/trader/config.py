@@ -162,8 +162,8 @@ class UiPreferences:
     paper_initial_balance: float = 10_000.0
     paper_current_balance: float | None = None
     paper_risk_per_trade_pct: float = 1.0
-    paper_broker_profile: str = "crypto_futures"
-    paper_max_leverage: float = 5.0
+    paper_broker_profile: str = "crypto_futures_1x"
+    paper_max_leverage: float = 1.0
     paper_allow_short: bool = True
     paper_min_notional_usd: float = 5.0
     paper_min_sl_pct: float = 0.15
@@ -261,7 +261,7 @@ class UiPreferences:
             paper_risk_per_trade_pct=max(0.1, min(25.0, float(self.paper_risk_per_trade_pct))),
             paper_broker_profile=(
                 self.paper_broker_profile
-                if self.paper_broker_profile in ("crypto_futures", "crypto_spot", "forex_cfd", "custom")
+                if self.paper_broker_profile in ("crypto_futures_1x", "crypto_futures", "crypto_spot", "forex_cfd", "custom")
                 else "custom"
             ),
             paper_max_leverage=max(1.0, min(100.0, float(self.paper_max_leverage))),

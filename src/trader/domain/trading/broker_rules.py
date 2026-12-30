@@ -28,6 +28,16 @@ class BrokerProfileSpec:
 
 
 BROKER_PROFILES: dict[str, BrokerProfileSpec] = {
+    "crypto_futures_1x": BrokerProfileSpec(
+        id="crypto_futures_1x",
+        label="Crypto Futuros 1× (sin préstamo · BUY/SELL · 5+2 bps)",
+        fee_bps_per_side=5.0,
+        spread_bps=2.0,
+        max_leverage=1.0,
+        allow_short=True,
+        min_notional_usd=5.0,
+        min_sl_pct=0.15,
+    ),
     "crypto_futures": BrokerProfileSpec(
         id="crypto_futures",
         label="Crypto Futuros (5× · BUY/SELL · 5+2 bps)",

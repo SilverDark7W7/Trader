@@ -370,6 +370,7 @@ class SettingsWidget(QWidget):
         broker_row1.setSpacing(10)
         broker_row1.addWidget(QLabel("Perfil broker Paper:"))
         self._cmb_broker_profile = QComboBox()
+        self._cmb_broker_profile.addItem("Crypto Futuros 1× (sin préstamo · BUY/SELL · 5+2 bps)", "crypto_futures_1x")
         self._cmb_broker_profile.addItem("Crypto Futuros (5× · BUY/SELL · 5+2 bps)", "crypto_futures")
         self._cmb_broker_profile.addItem("Crypto Spot (1× · solo BUY · 10+2 bps)", "crypto_spot")
         self._cmb_broker_profile.addItem("Forex CFD (30× · BUY/SELL · 0+1.5 bps)", "forex_cfd")
