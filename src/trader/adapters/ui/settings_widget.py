@@ -341,12 +341,12 @@ class SettingsWidget(QWidget):
         auto_row3 = QHBoxLayout()
         auto_row3.setSpacing(12)
         self._chk_auto_asset_rotation = QCheckBox(
-            "Rotar automáticamente a otro par más activo si el actual no tiene oportunidad"
+            "Rotar automáticamente a otro par libre si el actual no es operable o ya tiene trade en espera"
         )
         self._chk_auto_asset_rotation.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
         self._chk_auto_asset_rotation.setToolTip(
-            "Si el par actual lleva varias velas cerradas sin confirmar señal (y sin operación abierta), "
-            "Auto escanea la lista del mismo mercado y cambia a un par con mayor volumen y claridad."
+            "Si el par actual está indeciso/volátil/sin volumen, o si ya abrió una operación (que queda "
+            "vigilada en 2º plano hasta SL/TP) y aún queda cupo global libre, Auto busca otro par más operable."
         )
         self._chk_auto_asset_rotation.toggled.connect(self._emit_live)
         auto_row3.addWidget(self._chk_auto_asset_rotation)

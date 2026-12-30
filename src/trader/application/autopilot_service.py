@@ -263,16 +263,15 @@ class AutoPilotService:
                 allow_sw = cfg.allow_playbook_switch
                 open_syms = frozenset(self._paper.open_positions.keys())
                 trigger_asset_scan = False
-                if (
-                    cfg.allow_asset_rotation
-                    and not has_open
-                    and len(open_syms) < max(1, cfg.max_open_positions)
-                ):
+                if cfg.allow_asset_rotation and len(open_syms) < max(1, cfg.max_open_positions):
+                    # Si el par actual ya tiene operación abierta (vigilada en 2º plano) o está VOLATILE,
+                    # avanzamos más rápido hacia otro par libre sin desperdiciar tiempo de espera.
+                    step = 2 if (has_open or (event.regime or "").lower() == "volatile") else 1
                     if self._state.idle_symbol != sym:
                         self._state.idle_symbol = sym
-                        self._state.idle_closed_candles = 1
+                        self._state.idle_closed_candles = step
                     else:
-                        self._state.idle_closed_candles += 1
+                        self._state.idle_closed_candles += step
                     if self._state.idle_closed_candles >= max(2, cfg.asset_idle_candles):
                         self._state.idle_closed_candles = 0
                         trigger_asset_scan = True
@@ -420,6 +419,15 @@ class AutoPilotService:
                     mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
                 )
                 self._on_note(f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}")
+                # La operación recién abierta queda vigilada en 2º plano (OpenPositionsPricePoller):
+                # si todavía queda cupo global libre, buscar de inmediato otro par libre operable.
+                open_after = frozenset(self._paper.open_positions.keys())
+                if (
+                    cfg.allow_asset_rotation
+                    and self._on_request_asset_scan is not None
+                    and len(open_after) < max(1, cfg.max_open_positions)
+                ):
+                    self._on_request_asset_scan(sym, sig.timeframe, self._paper.market, open_after)
                 return
 
             # Rechazada (por cupo global o probabilidad) -> registrar en Modo Sombra sin perder estadística

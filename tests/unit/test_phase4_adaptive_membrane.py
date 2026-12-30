@@ -1178,7 +1178,7 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
     assert dec.target_symbol == "SOLUSDT"
     assert dec.target_score > dec.current_score + 12.0
 
-    # Si ETHUSDT tiene posición abierta -> JAMÁS rota
+    # Si ETHUSDT tiene posición abierta y aún queda cupo (1/3) -> SÍ rota a SOLUSDT (ETHUSDT sigue vigilada en 2º plano)
     dec_open = scan_best_asset_opportunity(
         market=MarketType.CRYPTO,
         current_symbol="ETHUSDT",
@@ -1190,7 +1190,23 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
         max_candidates=3,
         candles_fetcher=_fake_fetcher,
     )
-    assert dec_open.should_switch is False
+    assert dec_open.should_switch is True
+    assert dec_open.target_symbol == "SOLUSDT"
+    assert "vigilada en 2º plano" in dec_open.reason
+
+    # Si el cupo global está lleno (3/3) -> NO rota
+    dec_full = scan_best_asset_opportunity(
+        market=MarketType.CRYPTO,
+        current_symbol="ETHUSDT",
+        timeframe="5m",
+        open_symbols=frozenset({"ETHUSDT", "BTCUSDT", "BNBUSDT"}),
+        max_open_positions=3,
+        binance_rest_base_url="https://api.binance.com",
+        watchlist=("BTCUSDT", "ETHUSDT", "SOLUSDT"),
+        max_candidates=3,
+        candles_fetcher=_fake_fetcher,
+    )
+    assert dec_full.should_switch is False
 
     # Si SOLUSDT ya tiene posición abierta -> no vuelve a rotar a SOLUSDT
     dec_dup = scan_best_asset_opportunity(
@@ -1206,7 +1222,7 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
     )
     assert dec_dup.should_switch is False
 
-    # 3) AutoPilotService dispara on_request_asset_scan exactamente tras asset_idle_candles velas cerradas
+    # 3) AutoPilotService dispara on_request_asset_scan tras idle_candles Y al instante tras abrir un trade si queda cupo
     with SqliteStorageRepository(tmp_path / "auto_scan.db") as repo:
         events: list[object] = []
         scan_calls: list[tuple[str, str, MarketType]] = []
@@ -1221,7 +1237,12 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
             shadow_tracker=shadow,
             journal=journal,
             repo=repo,
-            config=AutoPilotConfig(allow_playbook_switch=False, allow_asset_rotation=True, asset_idle_candles=3),
+            config=AutoPilotConfig(
+                allow_playbook_switch=False,
+                allow_asset_rotation=True,
+                asset_idle_candles=3,
+                max_open_positions=3,
+            ),
             publish=events.append,
             on_request_asset_scan=lambda s, tf, m, _o: scan_calls.append((s, tf, m)),
         )
@@ -1248,12 +1269,29 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
         auto.handle(ctx)
         assert scan_calls == [("ETHUSDT", "5m", MarketType.CRYPTO)]
 
+        # Al abrir una operación en ETHUSDT (cupo 1/3), dispara de inmediato escaneo para pasar a otro par libre
+        scan_calls.clear()
+        sig = SignalSnapshot(
+            symbol="ETHUSDT",
+            timeframe="5m",
+            stage=SignalStage.CONFIRMED,
+            side=Side.BUY,
+            confluences=4,
+            max_confluences=4,
+            price=1_550.0,
+            timestamp_ms=1_700_000_000_000,
+            indicators={"atr": 5.0, "stop_suggest": 1_542.5, "target_suggest": 1_565.0},
+        )
+        auto.handle(SignalConfirmed(signal=sig))
+        assert "ETHUSDT" in paper.open_positions
+        assert scan_calls == [("ETHUSDT", "5m", MarketType.CRYPTO)]
+
         auto.notify_asset_rotated(
             previous_symbol="ETHUSDT",
             new_symbol="SOLUSDT",
             timeframe="5m",
-            reason=dec.reason,
-            previous_score=dec.current_score,
-            new_score=dec.target_score,
+            reason=dec_open.reason,
+            previous_score=dec_open.current_score,
+            new_score=dec_open.target_score,
         )
         assert any(isinstance(e, AutoPilotAssetSwitched) and e.new_symbol == "SOLUSDT" for e in events)

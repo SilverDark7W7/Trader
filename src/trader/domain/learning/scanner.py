@@ -178,21 +178,13 @@ def evaluate_asset_rotation(
     min_score_margin: float = 12.0,
     min_target_score: float = 48.0,
 ) -> AssetRotationDecision:
-    """Decide si Auto debe rotar a otro activo más favorable (nunca con trade abierto o cupo lleno)."""
+    """Decide si Auto debe rotar a otro par libre más favorable (dejando abiertas vigiladas en 2º plano)."""
     cur_sym = current_symbol.upper()
     open_u = frozenset(s.upper() for s in open_symbols)
     by_sym = {op.symbol.upper(): op for op in opportunities}
     cur_op = by_sym.get(cur_sym)
     cur_score = cur_op.score if cur_op is not None else 0.0
-
-    if cur_sym in open_u:
-        return AssetRotationDecision(
-            should_switch=False,
-            target_symbol=cur_sym,
-            current_score=cur_score,
-            target_score=cur_score,
-            reason="Posición abierta en el par actual; se mantiene seguimiento sin rotar.",
-        )
+    cur_has_open = cur_sym in open_u
 
     if len(open_u) >= max(1, int(max_open_positions)):
         return AssetRotationDecision(
@@ -200,7 +192,7 @@ def evaluate_asset_rotation(
             target_symbol=cur_sym,
             current_score=cur_score,
             target_score=cur_score,
-            reason=f"Cupo global {len(open_u)}/{max_open_positions} lleno; sin rotación.",
+            reason=f"Cupo global {len(open_u)}/{max_open_positions} lleno; vigilando posiciones abiertas.",
         )
 
     candidates = [
@@ -214,7 +206,7 @@ def evaluate_asset_rotation(
             target_symbol=cur_sym,
             current_score=cur_score,
             target_score=cur_score,
-            reason="Sin otros candidatos disponibles para comparar.",
+            reason="Sin otros candidatos libres disponibles para comparar.",
         )
 
     best = max(candidates, key=lambda op: op.score)
@@ -225,8 +217,22 @@ def evaluate_asset_rotation(
             current_score=cur_score,
             target_score=best.score,
             reason=(
-                f"Mercado tranquilo en general: mejor candidato ({best.symbol} {best.score:.0f}/100) "
+                f"Mercado tranquilo en general: mejor candidato libre ({best.symbol} {best.score:.0f}/100) "
                 f"no supera el mínimo ({min_target_score:.0f}/100)."
+            ),
+        )
+
+    # Si el par actual ya tiene una operación abierta (vigilada en 2º plano por OpenPositionsPricePoller),
+    # no hace falta esperar aquí: pasamos al mejor par libre para aprovechar el resto del cupo global.
+    if cur_has_open:
+        return AssetRotationDecision(
+            should_switch=True,
+            target_symbol=best.symbol.upper(),
+            current_score=cur_score,
+            target_score=best.score,
+            reason=(
+                f"{cur_sym} con operación abierta (vigilada en 2º plano) → "
+                f"buscando nueva oportunidad en {best.symbol} ({best.score:.0f}/100: {best.reason})."
             ),
         )
 
