@@ -83,8 +83,36 @@ class ChartistAssistantService:
         self._last_ctx: dict[str, StrategyContextUpdated] = {}
         self._pattern_drift: dict[tuple[MarketType, str, str], str] = {}
         self._closed_candles_seen: dict[tuple[str, str], int] = {}
+        self._active_pair: tuple[str, str, MarketType] | None = None
         self._last_active_pair: tuple[str, str, MarketType] | None = None
         self._active_advisories: dict[tuple[str, str], ChartistAdvisory] = {}
+
+    def set_active_pair(self, symbol: str, timeframe: str, market: MarketType) -> None:
+        """Sincroniza de inmediato al Auxiliar con el par/temporalidad activo del sistema (manual o AUTO PAR).
+
+        Descarta cualquier vela o historial rezagado de criptos/pares anteriores que el sistema ya dejó.
+        """
+        sym = symbol.upper()
+        with self._lock:
+            self._active_pair = (sym, timeframe, market)
+            self._last_active_pair = (sym, timeframe, market)
+            # Limpiar avisos viejos de otros pares para evitar fugas tras cambio de activo
+            for k in [k for k in self._active_advisories if k != (sym, timeframe)]:
+                self._active_advisories.pop(k, None)
+        self.publish_thought(
+            sym,
+            timeframe,
+            market,
+            thought=f"Siguiendo a {sym} {timeframe} · sincronizando velas con el sistema...",
+            last_kind="idle",
+            refresh_lifecycle=True,
+        )
+
+    def _is_active_pair(self, symbol: str, timeframe: str) -> bool:
+        with self._lock:
+            if self._active_pair is None:
+                return True
+            return self._active_pair[0] == symbol.upper() and self._active_pair[1] == timeframe
 
     def update_settings(
         self,
@@ -297,6 +325,8 @@ class ChartistAssistantService:
         if not closed:
             return 0
         sym = symbol.upper()
+        if not self._is_active_pair(sym, timeframe):
+            return 0
         key = (sym, timeframe)
         det = ChartistDetectorEngine()
         last_sigs: list[ChartistSignal] = []
@@ -742,6 +772,9 @@ class ChartistAssistantService:
             c = event.candle
             # 0 µs en ticks intravela: solo evaluar estrictamente al cierre oficial de vela
             if not c.is_closed or not self.enabled:
+                return
+            # Blindaje de sincronía: descartar velas rezagadas de pares/TF que el sistema ya dejó
+            if not self._is_active_pair(c.symbol, c.timeframe):
                 return
             key = (c.symbol.upper(), c.timeframe)
             with self._lock:

@@ -638,11 +638,10 @@ def run_desktop_ui(
         target_symbol: str,
         target_tf: str | None = None,
     ) -> None:
-        chartist_assistant.publish_thought(
+        chartist_assistant.set_active_pair(
             target_symbol,
             target_tf or vm.active_timeframe,
             target_market,
-            refresh_lifecycle=True,
         )
         if worker_holder[0] is not None:
             worker_holder[0].stop()

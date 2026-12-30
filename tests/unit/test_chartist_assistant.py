@@ -920,4 +920,75 @@ def test_high_confidence_chartist_advisory_notifies_learning_and_autopilot(tmp_p
         )
 
 
+def test_chartist_strictly_follows_active_symbol_and_drops_stale_candles(tmp_path: Path) -> None:
+    """Al rotar de cripto (AUTO PAR o manual), el Auxiliar sigue al nuevo par y descarta velas rezagadas del viejo."""
+    from trader.domain.events import ChartistThoughtUpdated
+
+    with SqliteStorageRepository(tmp_path / "ch_sync.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(initial_balance=1_000.0, risk_per_trade_pct=1.0),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "ch_sync.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            config=AutoPilotConfig(allow_playbook_switch=False),
+            publish=events.append,
+        )
+        ch = ChartistAssistantService(
+            paper_trader=paper,
+            autopilot=auto,
+            learning=learning,
+            shadow_tracker=shadow,
+            repo=repo,
+            publish=events.append,
+            enabled=True,
+            allow_execution=False,
+        )
+
+        # 1) Sistema inicia en SOLUSDT 15m
+        ch.set_active_pair("SOLUSDT", "15m", MarketType.CRYPTO)
+        assert ch.warmup_history("SOLUSDT", "15m", _warmup_candles(25)) == 25
+
+        # 2) AUTO PAR rota de SOLUSDT -> ETHUSDT 15m
+        events.clear()
+        ch.set_active_pair("ETHUSDT", "15m", MarketType.CRYPTO)
+        thoughts_after_switch = [e for e in events if isinstance(e, ChartistThoughtUpdated)]
+        assert thoughts_after_switch and thoughts_after_switch[-1].symbol == "ETHUSDT"
+
+        # 3) Llegan velas/historial rezagados de SOLUSDT (martillo claro) -> DEBEN DESCARTARSE 100%
+        events.clear()
+        assert ch.warmup_history("SOLUSDT", "15m", _warmup_candles(25)) == 0
+        stale_hammer = _c(25, 100.0, 100.05, 98.0, 99.85, symbol="SOLUSDT", timeframe="15m")
+        ch.handle(CandleUpdated(stale_hammer, stale_hammer.close_time_ms))
+        assert events == []
+        assert shadow.open_count("SOLUSDT") == 0
+
+        # 4) Llega historial + vela cerrada de ETHUSDT -> SÍ se precalienta y detecta de inmediato en ETHUSDT
+        eth_hist = [
+            _c(i, 2000.0 + (i % 2) * 1.0, 2008.0, 1992.0, 2001.0, symbol="ETHUSDT", timeframe="15m")
+            for i in range(25)
+        ]
+        assert ch.warmup_history("ETHUSDT", "15m", eth_hist) == 25
+        eth_hammer = _c(25, 2000.0, 2001.0, 1978.0, 1998.5, symbol="ETHUSDT", timeframe="15m")
+        ch.handle(CandleUpdated(eth_hammer, eth_hammer.close_time_ms))
+        eth_notices = [
+            e for e in events
+            if isinstance(e, ChartistNotice) and e.symbol == "ETHUSDT" and e.pattern_id == "chartist_pinbar"
+        ]
+        assert len(eth_notices) == 1
+        assert shadow.open_count("ETHUSDT") == 1
+
+
+
 

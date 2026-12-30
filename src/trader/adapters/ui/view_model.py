@@ -702,8 +702,12 @@ class MarketViewModel(QObject):
             return
 
         if isinstance(event, ChartistThoughtUpdated):
-            self.chartist_thought = event
-            self.state_changed.emit()
+            if (
+                event.symbol.upper() == self.active_symbol
+                and event.timeframe == self.active_timeframe
+            ):
+                self.chartist_thought = event
+                self.state_changed.emit()
             return
 
         if isinstance(event, ChartistNotice):
