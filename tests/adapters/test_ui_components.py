@@ -1408,3 +1408,123 @@ def test_chart_deterministic_overlays_zero_leaks_zorder_palette_legend_and_stale
     _x_range, y_range = chart._plot.getViewBox().viewRange()
     assert y_range[0] > 40_000.0, f"SMA 200 lejana aplastó el eje Y: {y_range}"
     dash.close()
+
+
+def test_phase4_ui_autopilot_criterio_ia_learning_tab_settings_and_min_size(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    from trader.adapters.ml.scorer import BayesianLogisticScorer
+    from trader.adapters.storage.sqlite import SqliteStorageRepository
+    from trader.adapters.ui.backtest_widget import BacktestWidget
+    from trader.application.learning_service import LearningService
+    from trader.config import UiPreferences
+    from trader.domain.backtest.models import BacktestConfig
+    from trader.domain.engine.rules import EngineParams
+    from trader.domain.events import AutoPilotStateChanged, SignalScoredEvent
+    from trader.domain.learning.models import ScoreReason, SignalScore, TuningProposal
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+    candles = [_candle(i, 50_000.0 + i * 5.0) for i in range(80)]
+    vm.load_history("BTCUSDT", "15m", candles)
+
+    with SqliteStorageRepository(tmp_path / "p4_ui.db") as repo:
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "p4_ui.db")
+        repo.save_tuning_proposal(
+            TuningProposal(
+                proposal_id="prop:BTCUSDT:15m:impulso_rapido:sl_atr",
+                symbol="BTCUSDT",
+                timeframe="15m",
+                strategy_group_id="impulso_rapido",
+                title="Ampliar SL sugerido a 1.65× ATR en BTCUSDT 15m",
+                rationale="Evidencia de prueba (16 ops).",
+                evidence_count=16,
+                suggested_change={"default_sl_atr_mult": 1.65},
+                status="PENDING",
+                created_at=datetime.now(UTC),
+            )
+        )
+        repo.flush()
+
+        bt_widget = BacktestWidget(
+            vm=vm,
+            db_path=tmp_path / "p4_ui.db",
+            engine_params=EngineParams(),
+            backtest_config=BacktestConfig(),
+            learning_service=learning,
+        )
+        dash = DashboardWindow(
+            vm,
+            ["BTCUSDT", "EURUSD"],
+            ["1m", "5m", "15m", "1h", "4h"],
+            backtest_widget=bt_widget,
+        )
+
+        # 1) Botón Auto (Solo Paper) presente y refleja estados OFF -> ACTIVO -> FRENADO
+        assert dash._btn_autopilot.text() == "Auto: OFF"
+        vm.on_event(AutoPilotStateChanged(enabled=True, braked=False, reason="Activo"))
+        assert "ACTIVO" in dash._btn_autopilot.text()
+        vm.on_event(
+            AutoPilotStateChanged(
+                enabled=False,
+                braked=True,
+                reason="Freno automático: 3 pérdidas seguidas",
+                consecutive_losses=3,
+            )
+        )
+        assert "FRENADO" in dash._btn_autopilot.text()
+
+        # 2) Tarjeta Criterio IA muestra P(TP), badge y Top 3 razones (+/-)
+        score = SignalScore(
+            probability_tp=0.64,
+            expected_r=0.92,
+            confidence="Calibrado",
+            reasons=(
+                ScoreReason("A favor de MTF 1h", 11.0, "+"),
+                ScoreReason("Volumen real sólido", 7.5, "+"),
+                ScoreReason("Objetivo exigente", -3.0, "-"),
+            ),
+            suggested_action="OPERAR",
+            risk_multiplier=1.25,
+            source="hybrid_logistic",
+            sample_size=32,
+        )
+        vm.on_event(
+            SignalScoredEvent(
+                symbol="BTCUSDT",
+                timeframe="15m",
+                strategy_group_id="impulso_rapido",
+                side="buy",
+                score=score,
+            )
+        )
+        assert "64%" in dash._lbl_ai_prob.text()
+        assert "Calibrado" in dash._lbl_ai_conf.text()
+        assert "A favor de MTF 1h" in dash._lbl_ai_reasons.text()
+
+        # 3) BacktestWidget tiene 3 pestañas: Backtest | Auto-Estudio | Aprendizaje (Fase 4)
+        assert bt_widget._tabs.count() == 3
+        bt_widget.refresh_learning_panel()
+        assert bt_widget._proposals_container.count() >= 1
+
+        # 4) Configuración expone parámetros Auto y botón reiniciar pesos
+        prefs = UiPreferences(
+            auto_min_probability=0.60,
+            auto_max_consecutive_losses=4,
+            auto_allow_playbook_switch=False,
+        )
+        dash._settings_widget.load_preferences(prefs)
+        cur_p = dash._settings_widget.current_preferences()
+        assert cur_p.auto_min_probability == 0.60
+        assert cur_p.auto_max_consecutive_losses == 4
+        assert cur_p.auto_allow_playbook_switch is False
+        assert hasattr(dash._settings_widget, "_btn_reset_learning")
+
+        # 5) Invariante X11/Windows intacto: minimumSizeHint <= 1150x600 incluso a 22px
+        for big_px in (18, 22):
+            dash.apply_preferences(UiPreferences(font_size=big_px))
+            ms = dash.minimumSizeHint()
+            assert ms.width() <= 1150, f"Ancho mínimo excedido ({ms.width()}) con {big_px}px"
+            assert ms.height() <= 600, f"Alto mínimo excedido ({ms.height()}) con {big_px}px"
+        dash.close()

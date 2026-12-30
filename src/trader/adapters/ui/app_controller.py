@@ -14,6 +14,8 @@ from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.feeds.factory import create_market_feed
+from trader.adapters.ml.scorer import BayesianLogisticScorer
+from trader.adapters.ml.trainer import SpawnTrainerRunner
 from trader.runtime import run_async
 from trader.adapters.storage.signal_log import JsonlSignalLogger
 from trader.adapters.storage.sqlite import SqliteStorageRepository
@@ -30,16 +32,20 @@ from trader.adapters.ui.region_selector import RegionSelectorOverlay
 from trader.adapters.ui.sound import SoundPlayer
 from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
+from trader.application.autopilot_service import AutoPilotService
 from trader.application.gym_service import GymService
 from trader.application.journal_service import JournalService
+from trader.application.learning_service import LearningService
 from trader.application.paper_trader import PaperAccountConfig, PaperTrader
 from trader.application.position_watcher import ManualPositionWatcher
 from trader.application.self_study_service import SelfStudyService
+from trader.application.shadow_tracker import ShadowTracker
 from trader.config import Settings, UiPreferences, load_ui_preferences, save_ui_preferences
 from trader.domain.backtest.models import BacktestConfig
 from trader.domain.engine.rules import EngineParams
 from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr
 from trader.domain.journal.risk_advisor import RiskContext
+from trader.domain.learning.models import AutoPilotConfig, TuningProposal
 from trader.domain.regime.classifier import MarketRegime
 from trader.domain.strategies.recommender import StrategyRecommender
 from trader.domain.events import (
@@ -61,12 +67,16 @@ from trader.ports.capture import CaptureRegion
 class _HistoryBridge(QObject):
     history_loaded = Signal(str, str, list)
     catalog_loaded = Signal(list)
+    autopilot_group_switch = Signal(str)
 
     def push(self, symbol: str, timeframe: str, candles: list[Candle]) -> None:
         self.history_loaded.emit(symbol, timeframe, candles)
 
     def push_catalog(self, assets: list[object]) -> None:
         self.catalog_loaded.emit(assets)
+
+    def push_group_switch(self, group_id: str) -> None:
+        self.autopilot_group_switch.emit(group_id)
 
 
 def run_desktop_ui(
@@ -173,6 +183,41 @@ def run_desktop_ui(
     for open_t in today_open_trades:
         vm.on_event(TradeRecorded(trade=open_t))
     bus.subscribe(object, position_watcher.handle)
+
+    # Fase 4: Membrana Adaptativa (Scorer CPU + ShadowTracker + LearningService + AutoPilot Solo Paper)
+    scorer = BayesianLogisticScorer()
+    trainer_runner = SpawnTrainerRunner()
+    learning_service = LearningService(
+        repo=repo,
+        scorer=scorer,
+        db_path=settings.storage.db_path,
+        trainer=trainer_runner,
+        publish=bus.publish,
+        recalibrate_every_n_trades=ui_prefs.recalibrate_every_n_trades,
+        market=market,
+    )
+    learning_service.load_pair_state(active_symbol, active_tf)
+    shadow_tracker = ShadowTracker(repo=repo, publish=bus.publish)
+    autopilot = AutoPilotService(
+        paper_trader=paper_trader,
+        learning=learning_service,
+        shadow_tracker=shadow_tracker,
+        journal=journal_service,
+        repo=repo,
+        groups_metadata=_groups_metadata_from(settings),
+        config=AutoPilotConfig(
+            min_probability=ui_prefs.auto_min_probability,
+            max_consecutive_losses=ui_prefs.auto_max_consecutive_losses,
+            allow_playbook_switch=ui_prefs.auto_allow_playbook_switch,
+        ),
+        publish=bus.publish,
+        on_switch_group=history_bridge.push_group_switch,
+        on_note=vm.status_message.emit,
+    )
+    # Orden importante: LearningService puntúa 4/4 primero, luego AutoPilot decide Paper/Sombra, ShadowTracker vigila sombras
+    bus.subscribe(object, learning_service.handle)
+    bus.subscribe(object, shadow_tracker.handle)
+    bus.subscribe(object, autopilot.handle)
 
     overlay = OverlayWindow(vm)
     overlay.apply_preferences(ui_prefs)
@@ -285,6 +330,7 @@ def run_desktop_ui(
         ),
         group_names={g.id: g.name for g in settings.strategies.groups},
         study_service=study_service,
+        learning_service=learning_service,
     )
     watchlist = tuple(dict.fromkeys((*settings.markets.watchlist, *settings.feeds.forex.watchlist)))
     saved_favs = repo.load_favorites()
@@ -307,6 +353,10 @@ def run_desktop_ui(
         study_badge_provider=study_service.validated_badge_for,
     )
     backtest_widget.study_completed.connect(dashboard._strategy_widget.refresh_live)
+    backtest_widget.study_completed.connect(
+        lambda: learning_service.load_pair_state(vm.active_symbol, vm.active_timeframe)
+    )
+    backtest_widget.study_completed.connect(backtest_widget.refresh_learning_panel)
     dashboard.set_bias_notice(journal_widget.latest_bias_notice())
     dashboard.set_active_market_context(market)
     dashboard.set_active_group(initial_gid)
@@ -421,6 +471,7 @@ def run_desktop_ui(
         new_market = MarketType(market_str)
         current_market_holder[0] = new_market
         paper_trader.market = new_market
+        learning_service.market = new_market
         dashboard.set_active_market_context(new_market)
 
         # Cambio automático al último grupo válido del mercado (protegiendo VWAP en Forex)
@@ -428,6 +479,8 @@ def run_desktop_ui(
         valid_gid, reason_msg = resolve_valid_group(new_market, desired_gid, vm.active_timeframe)
         dashboard.set_active_group(valid_gid)
         vm.set_active(new_symbol, vm.active_timeframe)
+        learning_service.load_pair_state(new_symbol, vm.active_timeframe)
+        backtest_widget.refresh_learning_panel()
         if reason_msg:
             vm.status_message.emit(reason_msg)
         else:
@@ -453,13 +506,56 @@ def run_desktop_ui(
 
     def switch_timeframe(new_tf: str) -> None:
         vm.status_message.emit(f"Cargando velas de {new_tf} para {vm.active_symbol}...")
+        learning_service.load_pair_state(vm.active_symbol, new_tf)
+        backtest_widget.refresh_learning_panel()
         start_worker(current_market_holder[0], vm.active_symbol, new_tf)
 
     def toggle_paper(enabled: bool) -> None:
         paper_trader.enabled = enabled
+        if not enabled and autopilot.enabled:
+            autopilot.set_enabled(False, reason="Auto detenido porque desactivaste Paper Trading.")
         dashboard.set_paper_status(enabled, paper_trader.balance)
         vm.status_message.emit(
             f"Paper Trading {'ACTIVADO' if enabled else 'DESACTIVADO'} (Balance: ${paper_trader.balance:,.2f})"
+        )
+
+    def toggle_autopilot(enabled: bool) -> None:
+        autopilot.set_enabled(enabled)
+        dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
+        dashboard.set_autopilot_status(
+            enabled=autopilot.enabled,
+            braked=autopilot.braked,
+            reason=autopilot.brake_reason,
+        )
+
+    def apply_approved_proposal(prop: object) -> None:
+        """Aplica overrides aprobados explícitamente a UiPreferences (NUNCA modifica YAML)."""
+        if not isinstance(prop, TuningProposal):
+            return
+        from dataclasses import replace
+
+        cur = prefs_holder[0]
+        chg = prop.suggested_change
+        updated = replace(
+            cur,
+            default_sl_atr_mult=float(chg.get("default_sl_atr_mult", cur.default_sl_atr_mult)),
+            auto_min_probability=float(chg.get("auto_min_probability", cur.auto_min_probability)),
+            auto_allow_playbook_switch=bool(
+                chg.get("auto_allow_playbook_switch", cur.auto_allow_playbook_switch)
+            ),
+        ).normalized()
+        persist_preferences(updated)
+        dashboard._settings_widget.load_preferences(updated)
+        vm.status_message.emit(f"✓ Propuesta aprobada y aplicada en preferencias: {prop.title}")
+
+    def reset_learning() -> None:
+        sym = vm.active_symbol
+        tf = vm.active_timeframe
+        deleted = learning_service.reset_learning_for_pair(sym, tf)
+        dashboard._settings_widget.notify_learning_reset(sym, tf, deleted)
+        backtest_widget.refresh_learning_panel()
+        vm.status_message.emit(
+            f"Pesos de aprendizaje reiniciados para {sym} {tf} ({deleted} registros)."
         )
 
     def apply_live_preferences(new_prefs: UiPreferences) -> None:
@@ -467,6 +563,14 @@ def run_desktop_ui(
         position_monitor.apply_font_size(new_prefs.font_size)
         sound.enabled = new_prefs.sound_enabled
         position_watcher.auto_close_enabled = new_prefs.auto_close_manual_sl_tp
+        learning_service.set_recalibrate_interval(new_prefs.recalibrate_every_n_trades)
+        autopilot.update_config(
+            AutoPilotConfig(
+                min_probability=new_prefs.auto_min_probability,
+                max_consecutive_losses=new_prefs.auto_max_consecutive_losses,
+                allow_playbook_switch=new_prefs.auto_allow_playbook_switch,
+            )
+        )
 
     def persist_preferences(new_prefs: UiPreferences) -> None:
         prefs_holder[0] = new_prefs
@@ -677,6 +781,10 @@ def run_desktop_ui(
     dashboard.request_save_preferences.connect(persist_preferences)
     dashboard.request_test_sound.connect(test_sound)
     dashboard.request_reset_gym.connect(reset_gym)
+    dashboard.request_toggle_autopilot.connect(toggle_autopilot)
+    dashboard.request_reset_learning.connect(reset_learning)
+    backtest_widget.proposal_approved.connect(apply_approved_proposal)
+    history_bridge.autopilot_group_switch.connect(switch_group, Qt.ConnectionType.QueuedConnection)
 
     hotkeys: GlobalHotkeys | None = None
     if enable_hotkeys:

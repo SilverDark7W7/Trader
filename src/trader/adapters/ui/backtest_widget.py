@@ -1,4 +1,4 @@
-"""Pestaña Backtest interactiva en segundo plano (compara los 5 grupos sin bloquear Qt)."""
+"""Pestaña Backtest con sub-vistas: Backtest | Auto-Estudio | Aprendizaje (Fase 4)."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -24,6 +26,8 @@ from trader.adapters.storage.candle_cache import SqliteCandleCache
 from trader.adapters.ui.icons import app_icon, app_pixmap
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
+    BG_DARK,
+    BORDER_SUBTLE,
     COLOR_AMBER,
     COLOR_GREEN,
     COLOR_RED,
@@ -32,9 +36,11 @@ from trader.adapters.ui.theme import (
 )
 from trader.adapters.ui.view_model import MarketViewModel
 from trader.application.backtest_service import compare_groups
+from trader.application.learning_service import LearningService, TrainerHandleProtocol
 from trader.application.self_study_service import SelfStudyService, StudyHandleProtocol
 from trader.domain.backtest.models import BacktestConfig, BacktestResult
 from trader.domain.engine.rules import EngineParams
+from trader.domain.learning.models import TrainingOutcome, TuningProposal
 from trader.domain.strategies.playbooks import CORE_GROUP_IDS
 from trader.domain.study.walk_forward import StudyVerdict, WalkForwardReport
 
@@ -45,9 +51,11 @@ class _BacktestBridge(QObject):
 
 
 class BacktestWidget(QWidget):
-    """Ejecuta comparativa de grupos y Auto-Estudio Walk-Forward en subproceso spawn aislado."""
+    """Agrupa Backtest Comparativo, Auto-Estudio Walk-Forward y Aprendizaje (Fase 4)."""
 
     study_completed = Signal()
+    learning_updated = Signal()
+    proposal_approved = Signal(object)  # TuningProposal
 
     def __init__(
         self,
@@ -57,6 +65,7 @@ class BacktestWidget(QWidget):
         backtest_config: BacktestConfig,
         group_names: dict[str, str] | None = None,
         study_service: SelfStudyService | None = None,
+        learning_service: LearningService | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -66,7 +75,9 @@ class BacktestWidget(QWidget):
         self._bt_cfg = backtest_config
         self._group_names = group_names or {}
         self._study_service = study_service
+        self._learning_service = learning_service
         self._study_handle: StudyHandleProtocol | None = None
+        self._train_handle: TrainerHandleProtocol | None = None
         self._running = False
 
         self._bridge = _BacktestBridge()
@@ -77,8 +88,29 @@ class BacktestWidget(QWidget):
         self._study_poll_timer.setInterval(120)
         self._study_poll_timer.timeout.connect(self._poll_study_subprocess)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
+        self._train_poll_timer = QTimer(self)
+        self._train_poll_timer.setInterval(120)
+        self._train_poll_timer.timeout.connect(self._poll_train_subprocess)
+
+        root_lay = QVBoxLayout(self)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(6)
+
+        self._tabs = QTabWidget()
+        self._tabs.setMinimumSize(0, 0)
+        self._tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self._tabs.addTab(self._build_backtest_tab(), "Backtest")
+        self._tabs.addTab(self._build_study_tab(), "Auto-Estudio")
+        self._tabs.addTab(self._build_learning_tab(), "Aprendizaje (Fase 4)")
+        self._tabs.currentChanged.connect(self._on_tab_changed)
+        root_lay.addWidget(self._tabs, 1)
+
+        self.refresh_learning_panel()
+
+    def _build_backtest_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 6, 4, 4)
         lay.setSpacing(10)
 
         hdr_card = QFrame()
@@ -93,12 +125,11 @@ class BacktestWidget(QWidget):
         ico = QLabel()
         ico.setPixmap(app_pixmap("backtest", ACCENT_CYAN, 22))
         col = QVBoxLayout()
-        lbl_t = QLabel("Backtest Comparativo y Auto-Estudio Walk-Forward")
+        lbl_t = QLabel("Backtest Comparativo de los 5 Playbooks")
         lbl_t.setObjectName("Title")
         lbl_t.setMinimumWidth(0)
         self._lbl_sub = QLabel(
-            "Compara los 5 grupos o lanza Auto-Estudio en subproceso aislado (Estudio 70% + "
-            "Examen a Ciegas 30% sobre caché local, 0% congelamiento y 0 llamadas de red)."
+            "Evalúa los 5 grupos sobre el histórico local con comisiones, spread y MAE/MFE (sin bloquear Qt)."
         )
         self._lbl_sub.setObjectName("Muted")
         self._lbl_sub.setWordWrap(True)
@@ -119,15 +150,61 @@ class BacktestWidget(QWidget):
             f"border: 1px solid {COLOR_GREEN}; font-weight: 800;"
         )
         self._btn_run.clicked.connect(self.run_comparison)
+        h_btns.addWidget(self._btn_run)
+        h_btns.addStretch(1)
+        h_root.addLayout(h_btns)
+        lay.addWidget(hdr_card)
 
+        self._lbl_status = QLabel(
+            "Listo. Pulsa 'Comparar los 5 grupos' para evaluar el activo y temporalidad actuales."
+        )
+        self._lbl_status.setObjectName("Muted")
+        self._lbl_status.setMinimumWidth(0)
+        self._lbl_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self._lbl_status)
+
+        self._table = QTableWidget(0, 7)
+        self._table.setHorizontalHeaderLabels(
+            ["Grupo", "Trades", "Win Rate", "Profit Factor", "E[R]", "Max DD %", "Retorno %"]
+        )
+        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        lay.addWidget(self._table, 1)
+        return page
+
+    def _build_study_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(4, 6, 4, 4)
+        lay.setSpacing(10)
+
+        hdr = QFrame()
+        hdr.setObjectName("Panel")
+        hdr.setMinimumWidth(0)
+        h_lay = QVBoxLayout(hdr)
+        h_lay.setContentsMargins(14, 10, 14, 10)
+        h_lay.setSpacing(8)
+
+        lbl_t = QLabel("Auto-Estudio Walk-Forward Offline (Subproceso Aislado)")
+        lbl_t.setObjectName("Title")
+        lbl_s = QLabel(
+            "Estudia las velas históricas cacheadas (70% estudio + 30% examen a ciegas, 0 llamadas a red) "
+            "para validar qué Playbook y qué SL/TP (MAE/MFE) funcionan realmente."
+        )
+        lbl_s.setObjectName("Muted")
+        lbl_s.setWordWrap(True)
+        lbl_s.setMinimumWidth(0)
+        lbl_s.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        h_lay.addWidget(lbl_t)
+        h_lay.addWidget(lbl_s)
+
+        b_row = QHBoxLayout()
+        b_row.setSpacing(8)
         self._btn_study = QPushButton(" Auto-estudiar (Offline)")
         self._btn_study.setIcon(app_icon("shield", ACCENT_CYAN))
         self._btn_study.setStyleSheet(
             f"background-color: rgba(56, 189, 248, 0.18); color: {ACCENT_CYAN}; "
             f"border: 1px solid {ACCENT_CYAN}; font-weight: 800;"
-        )
-        self._btn_study.setToolTip(
-            "Ejecuta Walk-Forward en subproceso spawn leyendo solo la caché SQLite local."
         )
         self._btn_study.clicked.connect(self.start_self_study)
 
@@ -136,14 +213,12 @@ class BacktestWidget(QWidget):
         self._btn_cancel_study.clicked.connect(self.cancel_self_study)
         self._btn_cancel_study.hide()
 
-        h_btns.addWidget(self._btn_run)
-        h_btns.addWidget(self._btn_study)
-        h_btns.addWidget(self._btn_cancel_study)
-        h_btns.addStretch(1)
-        h_root.addLayout(h_btns)
-        lay.addWidget(hdr_card)
+        b_row.addWidget(self._btn_study)
+        b_row.addWidget(self._btn_cancel_study)
+        b_row.addStretch(1)
+        h_lay.addLayout(b_row)
+        lay.addWidget(hdr)
 
-        # Barra de progreso de Auto-Estudio (oculta cuando está inactiva)
         self._study_progress = QProgressBar()
         self._study_progress.setRange(0, 100)
         self._study_progress.setValue(0)
@@ -155,15 +230,12 @@ class BacktestWidget(QWidget):
         self._study_progress.hide()
         lay.addWidget(self._study_progress)
 
-        self._lbl_status = QLabel(
-            "Listo. Pulsa 'Comparar los 5 grupos' o 'Auto-estudiar (Offline)' para evaluar el activo actual."
-        )
-        self._lbl_status.setObjectName("Muted")
-        self._lbl_status.setMinimumWidth(0)
-        self._lbl_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lay.addWidget(self._lbl_status)
+        self._lbl_study_status = QLabel("Listo para ejecutar Auto-Estudio offline.")
+        self._lbl_study_status.setObjectName("Muted")
+        self._lbl_study_status.setMinimumWidth(0)
+        self._lbl_study_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        lay.addWidget(self._lbl_study_status)
 
-        # Ficha de Conocimiento Aprendido (visible tras Auto-Estudio)
         self._study_card = QFrame()
         self._study_card.setObjectName("Card")
         self._study_card.setMinimumWidth(0)
@@ -189,13 +261,146 @@ class BacktestWidget(QWidget):
         self._study_card.hide()
         lay.addWidget(self._study_card)
 
-        self._table = QTableWidget(0, 7)
-        self._table.setHorizontalHeaderLabels(
-            ["Grupo", "Trades", "Win Rate", "Profit Factor", "E[R]", "Max DD %", "Retorno %"]
+        self._study_table = QTableWidget(0, 7)
+        self._study_table.setHorizontalHeaderLabels(
+            ["Grupo", "Veredicto", "Estudio (E[R])", "OOS (E[R])", "Bayes R", "PF OOS", "MAE/MFE ATR"]
         )
-        self._table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        lay.addWidget(self._table, 1)
+        self._study_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self._study_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        lay.addWidget(self._study_table, 1)
+        return page
+
+    def _build_learning_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet(f"QScrollArea {{ background-color: {BG_DARK}; border: none; }}")
+
+        content = QWidget()
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(4, 6, 8, 12)
+        lay.setSpacing(10)
+
+        # 1) Estado del Cerebro y Drift
+        brain_card = QFrame()
+        brain_card.setObjectName("Panel")
+        brain_card.setMinimumWidth(0)
+        b_lay = QVBoxLayout(brain_card)
+        b_lay.setContentsMargins(14, 10, 14, 10)
+        b_lay.setSpacing(8)
+
+        top_row = QHBoxLayout()
+        lbl_bt = QLabel("Estado de la Membrana Adaptativa y Drift")
+        lbl_bt.setObjectName("Title")
+        self._lbl_drift_badge = QLabel("WARMUP")
+        self._lbl_drift_badge.setStyleSheet(
+            f"color: {ACCENT_CYAN}; border: 1px solid {ACCENT_CYAN}; "
+            "border-radius: 6px; padding: 3px 10px; font-weight: 800;"
+        )
+        top_row.addWidget(lbl_bt, 1)
+        top_row.addWidget(self._lbl_drift_badge)
+        b_lay.addLayout(top_row)
+
+        self._lbl_brain_metrics = QLabel("Sin datos calibrados aún.")
+        self._lbl_brain_metrics.setWordWrap(True)
+        self._lbl_brain_metrics.setMinimumWidth(0)
+        self._lbl_brain_metrics.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_brain_metrics.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 600;")
+        b_lay.addWidget(self._lbl_brain_metrics)
+
+        self._lbl_shadow_compare = QLabel("Adaptativo vs. Modo Sombra (Base): recopilando muestra...")
+        self._lbl_shadow_compare.setObjectName("Muted")
+        self._lbl_shadow_compare.setWordWrap(True)
+        self._lbl_shadow_compare.setMinimumWidth(0)
+        self._lbl_shadow_compare.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        b_lay.addWidget(self._lbl_shadow_compare)
+
+        btn_row = QHBoxLayout()
+        self._btn_recalibrate = QPushButton(" Recalibrar ahora (Offline)")
+        self._btn_recalibrate.setIcon(app_icon("reset", ACCENT_CYAN))
+        self._btn_recalibrate.setStyleSheet(
+            f"background-color: rgba(56, 189, 248, 0.18); color: {ACCENT_CYAN}; "
+            f"border: 1px solid {ACCENT_CYAN}; font-weight: 800;"
+        )
+        self._btn_recalibrate.setToolTip(
+            "Entrena regresión logística L2 Walk-Forward (70/30 OOS) en subproceso spawn sin tocar red ni UI."
+        )
+        self._btn_recalibrate.clicked.connect(self.start_recalibration)
+
+        self._btn_refresh_learning = QPushButton(" Actualizar panel")
+        self._btn_refresh_learning.clicked.connect(self.refresh_learning_panel)
+        btn_row.addWidget(self._btn_recalibrate)
+        btn_row.addWidget(self._btn_refresh_learning)
+        btn_row.addStretch(1)
+        b_lay.addLayout(btn_row)
+
+        self._train_progress = QProgressBar()
+        self._train_progress.setRange(0, 100)
+        self._train_progress.setValue(0)
+        self._train_progress.setFixedHeight(8)
+        self._train_progress.setTextVisible(False)
+        self._train_progress.setStyleSheet(
+            f"QProgressBar::chunk {{ background-color: {COLOR_GREEN}; border-radius: 4px; }}"
+        )
+        self._train_progress.hide()
+        b_lay.addWidget(self._train_progress)
+
+        self._lbl_train_status = QLabel("")
+        self._lbl_train_status.setObjectName("Muted")
+        self._lbl_train_status.setWordWrap(True)
+        self._lbl_train_status.hide()
+        b_lay.addWidget(self._lbl_train_status)
+        lay.addWidget(brain_card)
+
+        # 2) Autopsia de Fallos Recientes
+        aut_card = QFrame()
+        aut_card.setObjectName("Panel")
+        aut_card.setMinimumWidth(0)
+        a_lay = QVBoxLayout(aut_card)
+        a_lay.setContentsMargins(14, 10, 14, 10)
+        a_lay.setSpacing(6)
+        lbl_at = QLabel("Autopsia de Operaciones Recientes (Causas Estructurales)")
+        lbl_at.setObjectName("Title")
+        a_lay.addWidget(lbl_at)
+
+        self._lbl_autopsy_summary = QLabel("Sin autopsias registradas para este par.")
+        self._lbl_autopsy_summary.setWordWrap(True)
+        self._lbl_autopsy_summary.setMinimumWidth(0)
+        self._lbl_autopsy_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_autopsy_summary.setStyleSheet(f"color: {TEXT_PRIMARY};")
+        a_lay.addWidget(self._lbl_autopsy_summary)
+        lay.addWidget(aut_card)
+
+        # 3) Propuestas Supervisadas (Auto-Tuner sin mutar YAML)
+        prop_card = QFrame()
+        prop_card.setObjectName("Panel")
+        prop_card.setMinimumWidth(0)
+        p_lay = QVBoxLayout(prop_card)
+        p_lay.setContentsMargins(14, 10, 14, 10)
+        p_lay.setSpacing(8)
+        lbl_pt = QLabel("Propuestas Supervisadas (Auto-Tuner — nunca modifica YAML)")
+        lbl_pt.setObjectName("Title")
+        lbl_ps = QLabel(
+            "Cuando se repite un fallo con evidencia suficiente (>= 15 ops), el sistema propone un ajuste. "
+            "Solo se aplica a tus preferencias si pulsas 'Aprobar'."
+        )
+        lbl_ps.setObjectName("Muted")
+        lbl_ps.setWordWrap(True)
+        p_lay.addWidget(lbl_pt)
+        p_lay.addWidget(lbl_ps)
+
+        self._proposals_container = QVBoxLayout()
+        self._proposals_container.setSpacing(8)
+        p_lay.addLayout(self._proposals_container)
+        lay.addWidget(prop_card)
+        lay.addStretch(1)
+
+        scroll.setWidget(content)
+        return scroll
+
+    def _on_tab_changed(self, idx: int) -> None:
+        if idx == 2:
+            self.refresh_learning_panel()
 
     def run_comparison(self) -> None:
         if self._running:
@@ -282,7 +487,7 @@ class BacktestWidget(QWidget):
 
     def start_self_study(self) -> None:
         if self._study_service is None:
-            self._lbl_status.setText("SelfStudyService no conectado en esta vista.")
+            self._lbl_study_status.setText("SelfStudyService no conectado en esta vista.")
             return
         if self._study_handle is not None and self._study_handle.is_running:
             return
@@ -292,8 +497,8 @@ class BacktestWidget(QWidget):
         self._btn_cancel_study.show()
         self._study_progress.setValue(0)
         self._study_progress.show()
-        self._lbl_status.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 700;")
-        self._lbl_status.setText(
+        self._lbl_study_status.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 700;")
+        self._lbl_study_status.setText(
             f"Lanzando Auto-Estudio Walk-Forward en subproceso spawn para {sym} {tf}..."
         )
         self._study_handle = self._study_service.start_background(
@@ -312,8 +517,8 @@ class BacktestWidget(QWidget):
         self._btn_study.setEnabled(True)
         self._btn_cancel_study.hide()
         self._study_progress.hide()
-        self._lbl_status.setStyleSheet(f"color: {COLOR_AMBER}; font-weight: 700;")
-        self._lbl_status.setText("Auto-Estudio cancelado limpiamente.")
+        self._lbl_study_status.setStyleSheet(f"color: {COLOR_AMBER}; font-weight: 700;")
+        self._lbl_study_status.setText("Auto-Estudio cancelado limpiamente.")
 
     def _poll_study_subprocess(self) -> None:
         if self._study_handle is None:
@@ -323,7 +528,7 @@ class BacktestWidget(QWidget):
             kind = msg[0]
             if kind == "progress":
                 self._study_progress.setValue(int(msg[1]))
-                self._lbl_status.setText(f"[{int(msg[1])}%] {msg[2]}")
+                self._lbl_study_status.setText(f"[{int(msg[1])}%] {msg[2]}")
             elif kind == "done":
                 report: WalkForwardReport = msg[1]
                 self._finish_study(report)
@@ -344,13 +549,12 @@ class BacktestWidget(QWidget):
         self._study_progress.setValue(100)
 
         saved = self._study_service.persist_report(report) if self._study_service is not None else 0
-        self._lbl_status.setStyleSheet(f"color: {COLOR_GREEN}; font-weight: 700;")
-        self._lbl_status.setText(
+        self._lbl_study_status.setStyleSheet(f"color: {COLOR_GREEN}; font-weight: 700;")
+        self._lbl_study_status.setText(
             f"✓ Auto-Estudio completado para {report.symbol} {report.timeframe} "
             f"({report.study_candles} estudio / {report.oos_candles} OOS · {saved} fichas guardadas)."
         )
 
-        # Renderizar Ficha de Conocimiento Aprendido
         lines: list[str] = []
         if report.best_validated is not None:
             b = report.best_validated
@@ -385,12 +589,7 @@ class BacktestWidget(QWidget):
         self._lbl_study_body.setText("\n".join(lines))
         self._study_card.show()
 
-        # Tabla detallada Walk-Forward
-        self._table.setColumnCount(7)
-        self._table.setHorizontalHeaderLabels(
-            ["Grupo", "Veredicto", "Estudio (E[R])", "OOS (E[R])", "Bayes R", "PF OOS", "MAE/MFE ATR"]
-        )
-        self._table.setRowCount(len(report.results))
+        self._study_table.setRowCount(len(report.results))
         for row_idx, r in enumerate(report.results):
             vals = [
                 self._group_names.get(r.strategy_group_id, r.strategy_group_id),
@@ -413,7 +612,7 @@ class BacktestWidget(QWidget):
                         item.setForeground(Qt.GlobalColor.green)
                     elif r.verdict is StudyVerdict.SOBREAJUSTADO:
                         item.setForeground(Qt.GlobalColor.red)
-                self._table.setItem(row_idx, col_idx, item)
+                self._study_table.setItem(row_idx, col_idx, item)
         self.study_completed.emit()
 
     def _fail_study(self, error_msg: str) -> None:
@@ -422,9 +621,195 @@ class BacktestWidget(QWidget):
         self._btn_study.setEnabled(True)
         self._btn_cancel_study.hide()
         self._study_progress.hide()
-        self._lbl_status.setStyleSheet(f"color: {COLOR_RED}; font-weight: 700;")
-        self._lbl_status.setText(f"Auto-Estudio: {error_msg}")
+        self._lbl_study_status.setStyleSheet(f"color: {COLOR_RED}; font-weight: 700;")
+        self._lbl_study_status.setText(f"Auto-Estudio: {error_msg}")
+
+    # --- Aprendizaje Fase 4: Drift, Recalibración Offline, Autopsia y Propuestas ---
+
+    def refresh_learning_panel(self) -> None:
+        if self._learning_service is None:
+            self._lbl_brain_metrics.setText("LearningService no conectado en esta vista.")
+            return
+        sym = self._vm.active_symbol
+        tf = self._vm.active_timeframe
+        drift = self._learning_service.drift_status_for(sym, tf)
+        weights = self._learning_service._repo.load_scorer_weights(sym, tf)
+
+        badge_colors = {
+            "HEALTHY": COLOR_GREEN,
+            "WARMUP": ACCENT_CYAN,
+            "WARNING": COLOR_AMBER,
+            "DRIFT_DETECTED": COLOR_RED,
+        }
+        b_col = badge_colors.get(drift.state, ACCENT_CYAN)
+        self._lbl_drift_badge.setText(drift.state)
+        self._lbl_drift_badge.setStyleSheet(
+            f"color: {b_col}; border: 1px solid {b_col}; "
+            "border-radius: 6px; padding: 3px 10px; font-weight: 800;"
+        )
+
+        if weights is not None:
+            self._lbl_brain_metrics.setText(
+                f"Par activo: {sym} {tf} · Modelo calibrado v{weights.version} "
+                f"(train={weights.train_samples}, OOS={weights.oos_samples}) · "
+                f"Brier OOS: {weights.brier_oos:.4f} · Expectativa OOS: {weights.expectancy_r_oos:+.2f}R"
+            )
+        else:
+            self._lbl_brain_metrics.setText(
+                f"Par activo: {sym} {tf} · Sin pesos logísticos calibrados aún (usando capa Bayesiana / Warmup)."
+            )
+
+        self._lbl_shadow_compare.setText(
+            f"Adaptativo: {drift.adaptive_expectancy_r:+.2f}R ({drift.adaptive_trades} ops)  vs.  "
+            f"Base + Sombra: {drift.baseline_expectancy_r:+.2f}R ({drift.shadow_trades} filtradas en Sombra)\n"
+            f"{drift.reason}"
+        )
+
+        # Autopsia agrupada
+        breakdown = self._learning_service.autopsy_breakdown(sym, tf)
+        if breakdown:
+            aut_lines = [f"• {code}: {cnt} ops ({pct:.1f}%)" for code, cnt, pct in breakdown]
+            self._lbl_autopsy_summary.setText("\n".join(aut_lines))
+        else:
+            self._lbl_autopsy_summary.setText(
+                f"Sin autopsias registradas aún para {sym} {tf}. "
+                "Al cerrarse operaciones (Paper o Manual), aquí verás la causa exacta."
+            )
+
+        # Propuestas supervisadas pendientes
+        self._render_proposals(
+            self._learning_service.list_proposals(symbol=sym, timeframe=tf, status="PENDING")
+        )
+
+    def _render_proposals(self, proposals: list[TuningProposal]) -> None:
+        while self._proposals_container.count():
+            item = self._proposals_container.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        if not proposals:
+            lbl = QLabel(
+                "Sin propuestas pendientes para este par (se generan automáticamente con >= 15 autopsias)."
+            )
+            lbl.setObjectName("Muted")
+            lbl.setWordWrap(True)
+            self._proposals_container.addWidget(lbl)
+            return
+
+        for prop in proposals:
+            card = QFrame()
+            card.setObjectName("Card")
+            card.setStyleSheet(
+                f"QFrame#Card {{ background-color: #0f172a; border: 1px solid {BORDER_SUBTLE}; border-radius: 8px; }}"
+            )
+            c_lay = QVBoxLayout(card)
+            c_lay.setContentsMargins(10, 8, 10, 8)
+            c_lay.setSpacing(6)
+
+            lbl_t = QLabel(prop.title)
+            lbl_t.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 800; background: transparent;")
+            lbl_t.setWordWrap(True)
+            lbl_r = QLabel(f"{prop.rationale}\nCambio sugerido: {prop.suggested_change}")
+            lbl_r.setWordWrap(True)
+            lbl_r.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
+
+            row = QHBoxLayout()
+            btn_ok = QPushButton(" Aprobar")
+            btn_ok.setIcon(app_icon("confirm", COLOR_GREEN))
+            btn_ok.setStyleSheet(
+                f"background-color: rgba(16, 185, 129, 0.20); color: {COLOR_GREEN}; "
+                f"border: 1px solid {COLOR_GREEN}; font-weight: 800;"
+            )
+            btn_ok.clicked.connect(lambda _c, p=prop: self._on_approve_proposal(p))
+
+            btn_no = QPushButton(" Descartar")
+            btn_no.setIcon(app_icon("close", COLOR_RED))
+            btn_no.clicked.connect(lambda _c, pid=prop.proposal_id: self._on_dismiss_proposal(pid))
+
+            row.addWidget(btn_ok)
+            row.addWidget(btn_no)
+            row.addStretch(1)
+
+            c_lay.addWidget(lbl_t)
+            c_lay.addWidget(lbl_r)
+            c_lay.addLayout(row)
+            self._proposals_container.addWidget(card)
+
+    def _on_approve_proposal(self, prop: TuningProposal) -> None:
+        if self._learning_service is None:
+            return
+        approved = self._learning_service.approve_proposal(prop.proposal_id)
+        if approved is not None:
+            self.proposal_approved.emit(approved)
+        self.refresh_learning_panel()
+
+    def _on_dismiss_proposal(self, proposal_id: str) -> None:
+        if self._learning_service is None:
+            return
+        self._learning_service.dismiss_proposal(proposal_id)
+        self.refresh_learning_panel()
+
+    def start_recalibration(self) -> None:
+        if self._learning_service is None:
+            return
+        if self._train_handle is not None and self._train_handle.is_running:
+            return
+        sym = self._vm.active_symbol
+        tf = self._vm.active_timeframe
+        handle = self._learning_service.start_recalibration_background(sym, tf)
+        if handle is None:
+            self._lbl_train_status.setText("Recalibrador spawn no disponible.")
+            self._lbl_train_status.show()
+            return
+        self._train_handle = handle
+        self._btn_recalibrate.setEnabled(False)
+        self._train_progress.setValue(5)
+        self._train_progress.show()
+        self._lbl_train_status.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 700;")
+        self._lbl_train_status.setText(f"Recalibrando {sym} {tf} en subproceso aislado...")
+        self._lbl_train_status.show()
+        self._train_poll_timer.start()
+
+    def _poll_train_subprocess(self) -> None:
+        if self._train_handle is None:
+            self._train_poll_timer.stop()
+            return
+        for msg in self._train_handle.poll():
+            kind = msg[0]
+            if kind == "progress":
+                self._train_progress.setValue(int(msg[1]))
+                self._lbl_train_status.setText(f"[{int(msg[1])}%] {msg[2]}")
+            elif kind == "done":
+                outcome: TrainingOutcome = msg[1]
+                self._train_poll_timer.stop()
+                self._train_handle = None
+                self._btn_recalibrate.setEnabled(True)
+                self._train_progress.setValue(100)
+                if self._learning_service is not None:
+                    self._learning_service.apply_training_outcome(outcome)
+                col = COLOR_GREEN if outcome.accepted else COLOR_AMBER
+                self._lbl_train_status.setStyleSheet(f"color: {col}; font-weight: 700;")
+                self._lbl_train_status.setText(outcome.reason)
+                self.refresh_learning_panel()
+                self.learning_updated.emit()
+                return
+            elif kind == "error":
+                self._train_poll_timer.stop()
+                self._train_handle = None
+                self._btn_recalibrate.setEnabled(True)
+                self._train_progress.hide()
+                self._lbl_train_status.setStyleSheet(f"color: {COLOR_RED}; font-weight: 700;")
+                self._lbl_train_status.setText(f"Error en recalibración: {msg[1]}")
+                return
+        if not self._train_handle.is_running:
+            self._train_poll_timer.stop()
+            self._btn_recalibrate.setEnabled(True)
 
     def closeEvent(self, event: object) -> None:
         self.cancel_self_study()
+        self._train_poll_timer.stop()
+        if self._train_handle is not None:
+            self._train_handle.cancel()
+            self._train_handle = None
         super().closeEvent(event)  # type: ignore[arg-type]

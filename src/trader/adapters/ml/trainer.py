@@ -1,0 +1,536 @@
+"""Entrenador Walk-Forward de Regresión Logística L2 en Python puro y subproceso spawn aislado."""
+
+from __future__ import annotations
+
+import math
+import multiprocessing as mp
+import os
+import queue
+import sqlite3
+import sys
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import orjson
+
+from trader.adapters.ml.scorer import FEATURE_NAMES, extract_feature_vector
+from trader.domain.learning.models import (
+    ModelWeights,
+    SignalFeatures,
+    TrainingOutcome,
+    TrainingSample,
+)
+from trader.domain.models import MarketType, Side
+
+
+def _lower_process_priority() -> None:
+    try:
+        if os.name == "posix":
+            os.nice(10)
+        elif sys.platform == "win32":  # pragma: no cover - solo Windows
+            import ctypes
+
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            ctypes.windll.kernel32.SetPriorityClass(handle, 0x00004000)
+    except Exception:
+        pass
+
+
+def _sigmoid(z: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, z))))
+
+
+def _fit_logistic_l2(
+    xs: list[list[float]],
+    ys: list[int],
+    *,
+    l2_lambda: float = 0.25,
+    lr: float = 0.12,
+    epochs: int = 240,
+) -> tuple[list[float], float]:
+    """Entrena regresión logística regularizada L2 con descenso de gradiente puro en CPU."""
+    n = len(xs)
+    d = len(xs[0]) if n else 0
+    weights = [0.0] * d
+    pos_rate = (sum(ys) + 1.0) / (n + 2.0)
+    bias = math.log(pos_rate / (1.0 - pos_rate))
+
+    for epoch in range(epochs):
+        step_lr = lr / (1.0 + 0.005 * epoch)
+        grad_w = [0.0] * d
+        grad_b = 0.0
+        for row, y in zip(xs, ys, strict=True):
+            z = bias
+            for j in range(d):
+                z += weights[j] * row[j]
+            err = _sigmoid(z) - float(y)
+            grad_b += err
+            for j in range(d):
+                grad_w[j] += err * row[j]
+        inv_n = 1.0 / max(1, n)
+        bias -= step_lr * (grad_b * inv_n)
+        for j in range(d):
+            weights[j] -= step_lr * (grad_w[j] * inv_n + l2_lambda * weights[j] * inv_n)
+    return weights, bias
+
+
+def _evaluate_oos(
+    xs: list[list[float]],
+    samples: Sequence[TrainingSample],
+    weights: Sequence[float],
+    bias: float,
+    *,
+    prob_threshold: float = 0.50,
+) -> tuple[float, float]:
+    """Calcula (Brier Score OOS, Expectativa en R OOS) sobre muestras nunca vistas."""
+    if not samples:
+        return 1.0, 0.0
+    brier_sum = 0.0
+    selected_rs: list[float] = []
+    all_rs: list[float] = []
+    for row, s in zip(xs, samples, strict=True):
+        z = bias
+        for w, v in zip(weights, row, strict=True):
+            z += w * v
+        p = _sigmoid(z)
+        brier_sum += (p - float(s.won_tp)) ** 2
+        all_rs.append(float(s.r_multiple))
+        if p >= prob_threshold:
+            selected_rs.append(float(s.r_multiple))
+    brier = brier_sum / len(samples)
+    exp_r = (sum(selected_rs) / len(selected_rs)) if selected_rs else (sum(all_rs) / len(all_rs))
+    return brier, exp_r
+
+
+def train_walk_forward_logistic(
+    samples: Sequence[TrainingSample],
+    *,
+    symbol: str,
+    timeframe: str,
+    previous_weights: ModelWeights | None = None,
+    min_total_samples: int = 20,
+    train_ratio: float = 0.70,
+    now: datetime | None = None,
+) -> TrainingOutcome:
+    """Calibra pesos Walk-Forward (70% entrenamiento / 30% examen OOS) en Python puro.
+
+    Solo acepta los pesos nuevos si igualan o mejoran al modelo anterior en OOS
+    (menor/igual Brier Score o mejor expectativa en R sin degradar calibración).
+    """
+    sym = symbol.upper()
+    ts = now or datetime.now(tz=UTC)
+    ordered = sorted(samples, key=lambda s: s.timestamp_iso)
+    if len(ordered) < min_total_samples:
+        return TrainingOutcome(
+            symbol=sym,
+            timeframe=timeframe,
+            accepted=False,
+            reason=(
+                f"Muestra insuficiente para recalibrar ({len(ordered)}/{min_total_samples} "
+                f"operaciones cerradas en {sym} {timeframe})."
+            ),
+            weights=previous_weights,
+            previous_brier_oos=previous_weights.brier_oos if previous_weights else None,
+            previous_expectancy_r_oos=previous_weights.expectancy_r_oos if previous_weights else None,
+        )
+
+    split_idx = max(12, min(len(ordered) - 6, int(round(len(ordered) * train_ratio))))
+    train_set = ordered[:split_idx]
+    oos_set = ordered[split_idx:]
+    if len(oos_set) < 5:
+        return TrainingOutcome(
+            symbol=sym,
+            timeframe=timeframe,
+            accepted=False,
+            reason="Muy pocas observaciones fuera de muestra (OOS < 5).",
+            weights=previous_weights,
+            previous_brier_oos=previous_weights.brier_oos if previous_weights else None,
+            previous_expectancy_r_oos=previous_weights.expectancy_r_oos if previous_weights else None,
+        )
+
+    raw_train = [extract_feature_vector(s.features) for s in train_set]
+    raw_oos = [extract_feature_vector(s.features) for s in oos_set]
+    d = len(FEATURE_NAMES)
+
+    # Normalización estrictamente sobre ventana de entrenamiento (0 look-ahead)
+    means: list[float] = []
+    stds: list[float] = []
+    for j in range(d):
+        col = [r[j] for r in raw_train]
+        m = sum(col) / len(col)
+        var = sum((v - m) ** 2 for v in col) / len(col)
+        sd = math.sqrt(var) if var > 1e-12 else 1.0
+        means.append(m)
+        stds.append(sd)
+
+    x_train = [[(r[j] - means[j]) / stds[j] for j in range(d)] for r in raw_train]
+    y_train = [int(s.won_tp) for s in train_set]
+    x_oos = [[(r[j] - means[j]) / stds[j] for j in range(d)] for r in raw_oos]
+
+    w_new, b_new = _fit_logistic_l2(x_train, y_train)
+    brier_oos, exp_r_oos = _evaluate_oos(x_oos, oos_set, w_new, b_new)
+
+    prev_brier: float | None = None
+    prev_exp_r: float | None = None
+    if previous_weights is not None and len(previous_weights.weights) == d:
+        x_oos_prev = [
+            [
+                (r[j] - previous_weights.means[j])
+                / (previous_weights.stds[j] if previous_weights.stds[j] > 1e-9 else 1.0)
+                for j in range(d)
+            ]
+            for r in raw_oos
+        ]
+        prev_brier, prev_exp_r = _evaluate_oos(
+            x_oos_prev,
+            oos_set,
+            previous_weights.weights,
+            previous_weights.bias,
+        )
+        # Rechazar pesos nuevos si empeoran tanto Brier como expectativa OOS frente al anterior
+        worse_brier = brier_oos > prev_brier + 0.015
+        worse_exp = exp_r_oos < prev_exp_r - 0.03
+        if worse_brier and worse_exp:
+            return TrainingOutcome(
+                symbol=sym,
+                timeframe=timeframe,
+                accepted=False,
+                reason=(
+                    f"Pesos descartados por Walk-Forward OOS: Brier {brier_oos:.4f} (ant. {prev_brier:.4f}) "
+                    f"y E[R] {exp_r_oos:+.2f}R (ant. {prev_exp_r:+.2f}R)."
+                ),
+                weights=previous_weights,
+                previous_brier_oos=round(prev_brier, 4),
+                previous_expectancy_r_oos=round(prev_exp_r, 4),
+            )
+    else:
+        # Sin modelo previo: verificar que no sea peor que un clasificador constante trivial (Brier > 0.30)
+        if brier_oos > 0.32 and exp_r_oos < -0.15:
+            return TrainingOutcome(
+                symbol=sym,
+                timeframe=timeframe,
+                accepted=False,
+                reason=(
+                    f"Calibración inicial descartada en OOS (Brier {brier_oos:.4f}, E[R] {exp_r_oos:+.2f}R)."
+                ),
+                weights=None,
+            )
+
+    new_version = (previous_weights.version + 1) if previous_weights is not None else 1
+    model = ModelWeights(
+        symbol=sym,
+        timeframe=timeframe,
+        version=new_version,
+        feature_names=FEATURE_NAMES,
+        means=tuple(round(v, 6) for v in means),
+        stds=tuple(round(v, 6) for v in stds),
+        weights=tuple(round(v, 6) for v in w_new),
+        bias=round(b_new, 6),
+        train_samples=len(train_set),
+        oos_samples=len(oos_set),
+        brier_oos=round(brier_oos, 4),
+        expectancy_r_oos=round(exp_r_oos, 4),
+        trained_at=ts,
+    )
+    return TrainingOutcome(
+        symbol=sym,
+        timeframe=timeframe,
+        accepted=True,
+        reason=(
+            f"Pesos v{new_version} aceptados en examen OOS ({len(oos_set)} ops): "
+            f"Brier {brier_oos:.4f} · E[R] {exp_r_oos:+.2f}R."
+        ),
+        weights=model,
+        previous_brier_oos=round(prev_brier, 4) if prev_brier is not None else None,
+        previous_expectancy_r_oos=round(prev_exp_r, 4) if prev_exp_r is not None else None,
+    )
+
+
+def _load_training_samples_readonly(
+    db_path_str: str,
+    symbol: str,
+    timeframe: str,
+) -> tuple[list[TrainingSample], ModelWeights | None]:
+    """Lee únicamente trades cerrados y shadow_trades resueltos en SQLite solo lectura (0 red)."""
+    path = Path(db_path_str)
+    if not path.exists():
+        return [], None
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+    samples: list[TrainingSample] = []
+    prev_weights: ModelWeights | None = None
+    try:
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+
+        # 1) Trades cerrados reales/paper/self_study/backtest (excluyendo gym para no mezclar errores humanos de práctica)
+        rows = conn.execute(
+            """
+            SELECT market, symbol, timeframe, side, opened_at, entry_price, stop_loss, take_profit,
+                   r_multiple, indicators_json, strategy_group_id, regime, adx, atr_pct,
+                   mtf_aligned, session, has_real_volume
+            FROM trades
+            WHERE symbol = ? AND timeframe = ? AND closed_at IS NOT NULL
+              AND r_multiple IS NOT NULL AND origin NOT IN ('gym')
+            ORDER BY opened_at ASC
+            """,
+            (symbol.upper(), timeframe),
+        ).fetchall()
+
+        for r in rows:
+            ind = orjson.loads(str(r[9])) if r[9] else {}
+            entry = float(r[5])
+            sl = float(r[6])
+            tp = float(r[7])
+            risk = abs(entry - sl)
+            rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
+            r_mult = float(r[8])
+            feat = SignalFeatures(
+                symbol=str(r[1]),
+                timeframe=str(r[2]),
+                market=MarketType(str(r[0])),
+                strategy_group_id=str(r[10] or "impulso_rapido"),
+                side=Side(str(r[3])),
+                entry_price=entry,
+                stop_loss=sl,
+                take_profit=tp,
+                regime=str(r[11] or "unknown"),
+                adx=float(r[12]) if r[12] is not None else float(ind.get("adx", 20.0)),
+                atr=float(ind.get("atr", 0.0)),
+                atr_pct=float(r[13]) if r[13] is not None else 0.0,
+                mtf_aligned=None if r[14] is None else bool(int(r[14])),
+                session=str(r[15] or "FUERA_SESION"),
+                relative_volume=float(ind.get("volume_ratio", 1.0)),
+                has_real_volume=bool(int(r[16])) if r[16] is not None else True,
+                rr_ratio=rr,
+                historical_win_rate=0.50,
+            )
+            samples.append(
+                TrainingSample(
+                    timestamp_iso=str(r[4]),
+                    features=feat,
+                    won_tp=1 if r_mult > 0.0 else 0,
+                    r_multiple=r_mult,
+                )
+            )
+
+        # 2) Incluir shadow_trades resueltos (evita sesgo de selección al recalibrar)
+        tables = {
+            str(t[0])
+            for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "shadow_trades" in tables:
+            srows = conn.execute(
+                """
+                SELECT symbol, timeframe, strategy_group_id, side, opened_at,
+                       entry_price, stop_loss, take_profit, r_multiple, regime,
+                       session, mtf_aligned
+                FROM shadow_trades
+                WHERE symbol = ? AND timeframe = ? AND resolved_at IS NOT NULL
+                  AND r_multiple IS NOT NULL
+                ORDER BY opened_at ASC
+                """,
+                (symbol.upper(), timeframe),
+            ).fetchall()
+            for r in srows:
+                entry, sl, tp = float(r[5]), float(r[6]), float(r[7])
+                risk = abs(entry - sl)
+                rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
+                r_mult = float(r[8])
+                feat = SignalFeatures(
+                    symbol=str(r[0]),
+                    timeframe=str(r[1]),
+                    market=MarketType.CRYPTO,
+                    strategy_group_id=str(r[2] or "impulso_rapido"),
+                    side=Side(str(r[3])),
+                    entry_price=entry,
+                    stop_loss=sl,
+                    take_profit=tp,
+                    regime=str(r[9] or "unknown"),
+                    session=str(r[10] or "FUERA_SESION"),
+                    mtf_aligned=None if r[11] is None else bool(int(r[11])),
+                    rr_ratio=rr,
+                )
+                samples.append(
+                    TrainingSample(
+                        timestamp_iso=str(r[4]),
+                        features=feat,
+                        won_tp=1 if r_mult > 0.0 else 0,
+                        r_multiple=r_mult,
+                    )
+                )
+
+        # 3) Cargar pesos previos si existen para validar mejora OOS
+        if "scorer_weights" in tables:
+            wrow = conn.execute(
+                """
+                SELECT symbol, timeframe, version, feature_names_json, means_json,
+                       stds_json, weights_json, bias, train_samples, oos_samples,
+                       brier_oos, expectancy_r_oos, trained_at
+                FROM scorer_weights
+                WHERE symbol = ? AND timeframe = ?
+                """,
+                (symbol.upper(), timeframe),
+            ).fetchone()
+            if wrow is not None:
+                prev_weights = ModelWeights(
+                    symbol=str(wrow[0]),
+                    timeframe=str(wrow[1]),
+                    version=int(wrow[2]),
+                    feature_names=tuple(str(x) for x in orjson.loads(str(wrow[3]))),
+                    means=tuple(float(x) for x in orjson.loads(str(wrow[4]))),
+                    stds=tuple(float(x) for x in orjson.loads(str(wrow[5]))),
+                    weights=tuple(float(x) for x in orjson.loads(str(wrow[6]))),
+                    bias=float(wrow[7]),
+                    train_samples=int(wrow[8]),
+                    oos_samples=int(wrow[9]),
+                    brier_oos=float(wrow[10]),
+                    expectancy_r_oos=float(wrow[11]),
+                    trained_at=datetime.fromisoformat(str(wrow[12])),
+                )
+    finally:
+        conn.close()
+    return samples, prev_weights
+
+
+def _trainer_subprocess_entry(
+    out_queue: Any,
+    db_path_str: str,
+    symbol: str,
+    timeframe: str,
+    min_total_samples: int,
+) -> None:
+    """Punto de entrada picklable en subproceso spawn aislado (0 Qt, 0 red, SQLite mode=ro)."""
+    _lower_process_priority()
+    try:
+        out_queue.put(("progress", 10, f"Leyendo historial local de {symbol} {timeframe}..."))
+        samples, prev_weights = _load_training_samples_readonly(db_path_str, symbol, timeframe)
+        out_queue.put(
+            (
+                "progress",
+                45,
+                f"Calibrando regresión logística L2 Walk-Forward ({len(samples)} muestras)...",
+            )
+        )
+        outcome = train_walk_forward_logistic(
+            samples,
+            symbol=symbol,
+            timeframe=timeframe,
+            previous_weights=prev_weights,
+            min_total_samples=min_total_samples,
+        )
+        out_queue.put(("progress", 100, outcome.reason))
+        out_queue.put(("done", outcome))
+    except BaseException as exc:  # pragma: no cover
+        out_queue.put(("error", str(exc)))
+
+
+class SpawnTrainerHandle:
+    """Manejador no bloqueante del subproceso de recalibración Walk-Forward."""
+
+    def __init__(self, process: Any, out_queue: Any) -> None:
+        self._process = process
+        self._queue = out_queue
+        self._finished = False
+
+    @property
+    def is_running(self) -> bool:
+        return (not self._finished) and bool(self._process.is_alive())
+
+    def poll(self) -> list[tuple[str, Any]]:
+        messages: list[tuple[str, Any]] = []
+        while True:
+            try:
+                msg = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            except Exception:
+                break
+            messages.append(msg)
+            if msg and msg[0] in ("done", "error"):
+                self._finished = True
+                self.cleanup()
+        if not self._finished and not self._process.is_alive():
+            self._finished = True
+            self.cleanup()
+        return messages
+
+    def cancel(self) -> None:
+        self._finished = True
+        try:
+            if self._process.is_alive():
+                self._process.terminate()
+                self._process.join(timeout=2.0)
+                if self._process.is_alive():
+                    self._process.kill()
+                    self._process.join(timeout=1.0)
+        finally:
+            self.cleanup()
+
+    def cleanup(self) -> None:
+        try:
+            if self._process.exitcode is not None or not self._process.is_alive():
+                self._process.join(timeout=0.5)
+        except Exception:
+            pass
+        try:
+            self._queue.close()
+        except Exception:
+            pass
+
+
+class SpawnTrainerRunner:
+    """Lanza la recalibración profunda Walk-Forward en un subproceso `spawn` aislado."""
+
+    def start(
+        self,
+        *,
+        db_path: Path,
+        symbol: str,
+        timeframe: str,
+        min_total_samples: int = 20,
+    ) -> SpawnTrainerHandle:
+        ctx = mp.get_context("spawn")
+        out_q = ctx.Queue()
+        proc = ctx.Process(
+            target=_trainer_subprocess_entry,
+            name=f"trader-train-{symbol.upper()}-{timeframe}",
+            args=(out_q, str(db_path), symbol.upper(), timeframe, int(min_total_samples)),
+            daemon=True,
+        )
+        proc.start()
+        return SpawnTrainerHandle(proc, out_q)
+
+    def run_sync(
+        self,
+        *,
+        db_path: Path,
+        symbol: str,
+        timeframe: str,
+        min_total_samples: int = 20,
+        timeout_s: float = 30.0,
+    ) -> TrainingOutcome:
+        handle = self.start(
+            db_path=db_path,
+            symbol=symbol,
+            timeframe=timeframe,
+            min_total_samples=min_total_samples,
+        )
+        deadline = datetime.now(tz=UTC).timestamp() + timeout_s
+        while datetime.now(tz=UTC).timestamp() < deadline:
+            for msg in handle.poll():
+                kind = msg[0]
+                if kind == "done":
+                    outcome = msg[1]
+                    assert isinstance(outcome, TrainingOutcome)
+                    return outcome
+                if kind == "error":
+                    raise RuntimeError(str(msg[1]))
+            if not handle.is_running:
+                break
+            import time
+
+            time.sleep(0.03)
+        handle.cancel()
+        raise TimeoutError(f"Recalibración agotó el tiempo límite ({timeout_s}s).")

@@ -11,6 +11,13 @@ import orjson
 
 from trader.adapters.storage.candle_cache import SqliteCandleCache
 from trader.domain.journal.context import LearnedInsight
+from trader.domain.learning.models import (
+    BayesianBucket,
+    ModelWeights,
+    ShadowTrade,
+    TradeAutopsy,
+    TuningProposal,
+)
 from trader.domain.models import DailyReview, DayVerdict, MarketType, Side, TradeRecord
 
 _JOURNAL_SCHEMA_SQL = """
@@ -94,6 +101,93 @@ CREATE TABLE IF NOT EXISTS learned_insights (
 
 CREATE INDEX IF NOT EXISTS idx_learned_insights_lookup
     ON learned_insights (symbol, timeframe, verdict);
+
+CREATE TABLE IF NOT EXISTS trade_autopsies (
+    trade_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    strategy_group_id TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT '',
+    cause_code TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'info',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_autopsies_lookup
+    ON trade_autopsies (symbol, timeframe, created_at);
+
+CREATE TABLE IF NOT EXISTS shadow_trades (
+    shadow_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    strategy_group_id TEXT NOT NULL DEFAULT '',
+    side TEXT NOT NULL,
+    entry_price REAL NOT NULL,
+    stop_loss REAL NOT NULL,
+    take_profit REAL NOT NULL,
+    probability_tp REAL NOT NULL,
+    rejection_reason TEXT NOT NULL DEFAULT '',
+    opened_at TEXT NOT NULL,
+    resolved_at TEXT,
+    hit_level TEXT,
+    r_multiple REAL,
+    regime TEXT NOT NULL DEFAULT '',
+    session TEXT NOT NULL DEFAULT '',
+    mtf_aligned INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_shadow_lookup
+    ON shadow_trades (symbol, timeframe, opened_at);
+
+CREATE TABLE IF NOT EXISTS scorer_weights (
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    feature_names_json TEXT NOT NULL,
+    means_json TEXT NOT NULL,
+    stds_json TEXT NOT NULL,
+    weights_json TEXT NOT NULL,
+    bias REAL NOT NULL,
+    train_samples INTEGER NOT NULL,
+    oos_samples INTEGER NOT NULL,
+    brier_oos REAL NOT NULL,
+    expectancy_r_oos REAL NOT NULL,
+    trained_at TEXT NOT NULL,
+    PRIMARY KEY (symbol, timeframe)
+);
+
+CREATE TABLE IF NOT EXISTS bayesian_stats (
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    strategy_group_id TEXT NOT NULL,
+    regime TEXT NOT NULL,
+    mtf_aligned TEXT NOT NULL,
+    session TEXT NOT NULL,
+    wins REAL NOT NULL,
+    losses REAL NOT NULL,
+    total_r REAL NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (symbol, timeframe, strategy_group_id, regime, mtf_aligned, session)
+);
+
+CREATE TABLE IF NOT EXISTS tuning_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    timeframe TEXT NOT NULL,
+    strategy_group_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    evidence_count INTEGER NOT NULL DEFAULT 0,
+    suggested_change_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    created_at TEXT NOT NULL,
+    decided_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_proposals_lookup
+    ON tuning_proposals (symbol, timeframe, status);
 """
 
 _TRADE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -539,3 +633,432 @@ class SqliteStorageRepository(SqliteCandleCache):
 
         self._writer.execute_sync(_write)
         return deleted_holder[0]
+
+    # --- Fase 4: Persistencia de Membrana Adaptativa (vía SqliteWriter WAL) ---
+
+    def save_trade_autopsy(self, autopsy: TradeAutopsy) -> None:
+        metrics_json = orjson.dumps(autopsy.metrics).decode("utf-8")
+        params = (
+            autopsy.trade_id,
+            autopsy.symbol.upper(),
+            autopsy.timeframe,
+            autopsy.strategy_group_id,
+            autopsy.origin,
+            autopsy.cause_code,
+            autopsy.summary,
+            autopsy.severity,
+            metrics_json,
+            autopsy.created_at.isoformat(),
+        )
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO trade_autopsies (
+                    trade_id, symbol, timeframe, strategy_group_id, origin,
+                    cause_code, summary, severity, metrics_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+
+        self._writer.submit(_write)
+
+    def list_trade_autopsies(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        limit: int = 200,
+    ) -> list[TradeAutopsy]:
+        self._sync_for_read()
+        clauses: list[str] = []
+        params: list[object] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if timeframe:
+            clauses.append("timeframe = ?")
+            params.append(timeframe)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                f"""
+                SELECT trade_id, symbol, timeframe, strategy_group_id, origin,
+                       cause_code, summary, severity, metrics_json, created_at
+                FROM trade_autopsies
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        out: list[TradeAutopsy] = []
+        for r in rows:
+            raw_m = orjson.loads(str(r[8])) if r[8] else {}
+            metrics = {str(k): float(v) for k, v in raw_m.items()} if isinstance(raw_m, dict) else {}
+            sev = str(r[7])
+            out.append(
+                TradeAutopsy(
+                    trade_id=str(r[0]),
+                    symbol=str(r[1]),
+                    timeframe=str(r[2]),
+                    strategy_group_id=str(r[3]),
+                    origin=str(r[4]),
+                    cause_code=str(r[5]),
+                    summary=str(r[6]),
+                    severity=sev if sev in ("info", "warn", "high") else "info",  # type: ignore[arg-type]
+                    metrics=metrics,
+                    created_at=datetime.fromisoformat(str(r[9])),
+                )
+            )
+        return out
+
+    def save_shadow_trade(self, shadow: ShadowTrade) -> None:
+        params = (
+            shadow.shadow_id,
+            shadow.symbol.upper(),
+            shadow.timeframe,
+            shadow.strategy_group_id,
+            shadow.side.value,
+            shadow.entry_price,
+            shadow.stop_loss,
+            shadow.take_profit,
+            shadow.probability_tp,
+            shadow.rejection_reason,
+            shadow.opened_at.isoformat(),
+            shadow.resolved_at.isoformat() if shadow.resolved_at is not None else None,
+            shadow.hit_level,
+            shadow.r_multiple,
+            shadow.regime,
+            shadow.session,
+            None if shadow.mtf_aligned is None else (1 if shadow.mtf_aligned else 0),
+        )
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO shadow_trades (
+                    shadow_id, symbol, timeframe, strategy_group_id, side,
+                    entry_price, stop_loss, take_profit, probability_tp,
+                    rejection_reason, opened_at, resolved_at, hit_level,
+                    r_multiple, regime, session, mtf_aligned
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+
+        self._writer.submit(_write)
+
+    def list_shadow_trades(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        resolved_only: bool = False,
+        limit: int = 200,
+    ) -> list[ShadowTrade]:
+        self._sync_for_read()
+        clauses: list[str] = []
+        params: list[object] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if timeframe:
+            clauses.append("timeframe = ?")
+            params.append(timeframe)
+        if resolved_only:
+            clauses.append("resolved_at IS NOT NULL AND r_multiple IS NOT NULL")
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                f"""
+                SELECT shadow_id, symbol, timeframe, strategy_group_id, side,
+                       entry_price, stop_loss, take_profit, probability_tp,
+                       rejection_reason, opened_at, resolved_at, hit_level,
+                       r_multiple, regime, session, mtf_aligned
+                FROM shadow_trades
+                {where_sql}
+                ORDER BY opened_at ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [
+            ShadowTrade(
+                shadow_id=str(r[0]),
+                symbol=str(r[1]),
+                timeframe=str(r[2]),
+                strategy_group_id=str(r[3]),
+                side=Side(str(r[4])),
+                entry_price=float(r[5]),
+                stop_loss=float(r[6]),
+                take_profit=float(r[7]),
+                probability_tp=float(r[8]),
+                rejection_reason=str(r[9] or ""),
+                opened_at=datetime.fromisoformat(str(r[10])),
+                resolved_at=datetime.fromisoformat(str(r[11])) if r[11] else None,
+                hit_level=str(r[12]) if r[12] else None,
+                r_multiple=float(r[13]) if r[13] is not None else None,
+                regime=str(r[14] or ""),
+                session=str(r[15] or ""),
+                mtf_aligned=None if r[16] is None else bool(int(r[16])),
+            )
+            for r in rows
+        ]
+
+    def save_scorer_weights(self, weights: ModelWeights) -> None:
+        params = (
+            weights.symbol.upper(),
+            weights.timeframe,
+            int(weights.version),
+            orjson.dumps(list(weights.feature_names)).decode("utf-8"),
+            orjson.dumps(list(weights.means)).decode("utf-8"),
+            orjson.dumps(list(weights.stds)).decode("utf-8"),
+            orjson.dumps(list(weights.weights)).decode("utf-8"),
+            float(weights.bias),
+            int(weights.train_samples),
+            int(weights.oos_samples),
+            float(weights.brier_oos),
+            float(weights.expectancy_r_oos),
+            weights.trained_at.isoformat(),
+        )
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO scorer_weights (
+                    symbol, timeframe, version, feature_names_json, means_json,
+                    stds_json, weights_json, bias, train_samples, oos_samples,
+                    brier_oos, expectancy_r_oos, trained_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+
+        self._writer.submit(_write)
+
+    def load_scorer_weights(self, symbol: str, timeframe: str) -> ModelWeights | None:
+        self._sync_for_read()
+        with self._read_lock:
+            row = self._read_conn.execute(
+                """
+                SELECT symbol, timeframe, version, feature_names_json, means_json,
+                       stds_json, weights_json, bias, train_samples, oos_samples,
+                       brier_oos, expectancy_r_oos, trained_at
+                FROM scorer_weights
+                WHERE symbol = ? AND timeframe = ?
+                """,
+                (symbol.upper(), timeframe),
+            ).fetchone()
+        if row is None:
+            return None
+        return ModelWeights(
+            symbol=str(row[0]),
+            timeframe=str(row[1]),
+            version=int(row[2]),
+            feature_names=tuple(str(x) for x in orjson.loads(str(row[3]))),
+            means=tuple(float(x) for x in orjson.loads(str(row[4]))),
+            stds=tuple(float(x) for x in orjson.loads(str(row[5]))),
+            weights=tuple(float(x) for x in orjson.loads(str(row[6]))),
+            bias=float(row[7]),
+            train_samples=int(row[8]),
+            oos_samples=int(row[9]),
+            brier_oos=float(row[10]),
+            expectancy_r_oos=float(row[11]),
+            trained_at=datetime.fromisoformat(str(row[12])),
+        )
+
+    def save_bayesian_bucket(self, bucket: BayesianBucket) -> None:
+        params = (
+            bucket.symbol.upper(),
+            bucket.timeframe,
+            bucket.strategy_group_id,
+            bucket.regime.lower(),
+            bucket.mtf_aligned.lower(),
+            bucket.session.upper(),
+            float(bucket.wins),
+            float(bucket.losses),
+            float(bucket.total_r),
+            bucket.updated_at.isoformat(),
+        )
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO bayesian_stats (
+                    symbol, timeframe, strategy_group_id, regime, mtf_aligned,
+                    session, wins, losses, total_r, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+
+        self._writer.submit(_write)
+
+    def list_bayesian_buckets(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+    ) -> list[BayesianBucket]:
+        self._sync_for_read()
+        clauses: list[str] = []
+        params: list[object] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if timeframe:
+            clauses.append("timeframe = ?")
+            params.append(timeframe)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                f"""
+                SELECT symbol, timeframe, strategy_group_id, regime, mtf_aligned,
+                       session, wins, losses, total_r, updated_at
+                FROM bayesian_stats
+                {where_sql}
+                """,
+                params,
+            ).fetchall()
+        return [
+            BayesianBucket(
+                symbol=str(r[0]),
+                timeframe=str(r[1]),
+                strategy_group_id=str(r[2]),
+                regime=str(r[3]),
+                mtf_aligned=str(r[4]),
+                session=str(r[5]),
+                wins=float(r[6]),
+                losses=float(r[7]),
+                total_r=float(r[8]),
+                updated_at=datetime.fromisoformat(str(r[9])),
+            )
+            for r in rows
+        ]
+
+    def save_tuning_proposal(self, proposal: TuningProposal) -> None:
+        change_json = orjson.dumps(proposal.suggested_change).decode("utf-8")
+        params = (
+            proposal.proposal_id,
+            proposal.symbol.upper(),
+            proposal.timeframe,
+            proposal.strategy_group_id,
+            proposal.title,
+            proposal.rationale,
+            int(proposal.evidence_count),
+            change_json,
+            proposal.status,
+            proposal.created_at.isoformat(),
+            proposal.decided_at.isoformat() if proposal.decided_at is not None else None,
+        )
+
+        def _write(conn: sqlite3.Connection) -> None:
+            # Preservar estado si el usuario ya aprobó o descartó esta propuesta previamente
+            existing = conn.execute(
+                "SELECT status FROM tuning_proposals WHERE proposal_id = ?",
+                (proposal.proposal_id,),
+            ).fetchone()
+            if existing is not None and str(existing[0]) in ("APPROVED", "DISMISSED") and proposal.status == "PENDING":
+                return
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO tuning_proposals (
+                    proposal_id, symbol, timeframe, strategy_group_id, title,
+                    rationale, evidence_count, suggested_change_json, status,
+                    created_at, decided_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                params,
+            )
+
+        self._writer.submit(_write)
+
+    def list_tuning_proposals(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        status: str | None = None,
+    ) -> list[TuningProposal]:
+        self._sync_for_read()
+        clauses: list[str] = []
+        params: list[object] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if timeframe:
+            clauses.append("timeframe = ?")
+            params.append(timeframe)
+        if status:
+            clauses.append("status = ?")
+            params.append(status.upper())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._read_lock:
+            rows = self._read_conn.execute(
+                f"""
+                SELECT proposal_id, symbol, timeframe, strategy_group_id, title,
+                       rationale, evidence_count, suggested_change_json, status,
+                       created_at, decided_at
+                FROM tuning_proposals
+                {where_sql}
+                ORDER BY created_at DESC
+                """,
+                params,
+            ).fetchall()
+        out: list[TuningProposal] = []
+        for r in rows:
+            raw_c = orjson.loads(str(r[7])) if r[7] else {}
+            change = dict(raw_c) if isinstance(raw_c, dict) else {}
+            st = str(r[8])
+            out.append(
+                TuningProposal(
+                    proposal_id=str(r[0]),
+                    symbol=str(r[1]),
+                    timeframe=str(r[2]),
+                    strategy_group_id=str(r[3]),
+                    title=str(r[4]),
+                    rationale=str(r[5]),
+                    evidence_count=int(r[6]),
+                    suggested_change=change,
+                    status=st if st in ("PENDING", "APPROVED", "DISMISSED") else "PENDING",  # type: ignore[arg-type]
+                    created_at=datetime.fromisoformat(str(r[9])),
+                    decided_at=datetime.fromisoformat(str(r[10])) if r[10] else None,
+                )
+            )
+        return out
+
+    def update_tuning_proposal_status(self, proposal_id: str, status: str) -> None:
+        from datetime import UTC
+
+        now_iso = datetime.now(tz=UTC).isoformat()
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE tuning_proposals SET status = ?, decided_at = ? WHERE proposal_id = ?",
+                (status.upper(), now_iso, proposal_id),
+            )
+
+        self._writer.submit(_write)
+
+    def reset_learning_for_pair(self, symbol: str, timeframe: str) -> int:
+        """Reinicia pesos, stats Bayesianos y propuestas pendientes del par sin borrar el Diario."""
+        sym = symbol.upper()
+        count_holder: list[int] = [0]
+
+        def _write(conn: sqlite3.Connection) -> None:
+            total = 0
+            for sql, args in (
+                ("DELETE FROM scorer_weights WHERE symbol = ? AND timeframe = ?", (sym, timeframe)),
+                ("DELETE FROM bayesian_stats WHERE symbol = ? AND timeframe = ?", (sym, timeframe)),
+                ("DELETE FROM tuning_proposals WHERE symbol = ? AND timeframe = ? AND status = 'PENDING'", (sym, timeframe)),
+            ):
+                cur = conn.execute(sql, args)
+                total += max(0, int(cur.rowcount or 0))
+            count_holder[0] = total
+
+        self._writer.execute_sync(_write)
+        return count_holder[0]

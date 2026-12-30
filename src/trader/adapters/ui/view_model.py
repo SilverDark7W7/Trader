@@ -17,18 +17,24 @@ from trader.domain.engine.indicators import (
     RollingMean,
 )
 from trader.domain.events import (
+    AutoPilotGroupSwitched,
+    AutoPilotStateChanged,
     CandleUpdated,
+    DriftStatusUpdated,
     FeedStatusChanged,
     LatencyUpdated,
+    ShadowTradeResolved,
     SignalCleared,
     SignalConfirmed,
     SignalEvaluated,
     SignalPreparing,
+    SignalScoredEvent,
     StrategyContextUpdated,
     TradeClosed,
     TradeLevelsUpdated,
     TradeRecorded,
 )
+from trader.domain.learning.models import DriftStatus, SignalScore
 from trader.domain.journal.context import normalize_origin
 from trader.domain.latency import candle_countdown_ms
 from trader.domain.models import (
@@ -112,6 +118,12 @@ class MarketViewModel(QObject):
         )
         self.signal: SignalSnapshot | None = None
         self.strategy_context: StrategyContextUpdated | None = None
+        self.last_signal_score: SignalScore | None = None
+        self.drift_status: DriftStatus | None = None
+        self.autopilot_enabled: bool = False
+        self.autopilot_braked: bool = False
+        self.autopilot_reason: str = ""
+        self.autopilot_consecutive_losses: int = 0
         self.active_group_id: str = "impulso_rapido"
         self.context_generation: int = 0
         self.active_position: TradeRecord | None = None
@@ -168,6 +180,7 @@ class MarketViewModel(QObject):
         if new_sym != self.active_symbol or timeframe != self.active_timeframe:
             self.strategy_context = None
             self.signal = None
+            self.last_signal_score = None
             self.context_generation += 1
         self.active_symbol = new_sym
         self.active_timeframe = timeframe
@@ -542,3 +555,78 @@ class MarketViewModel(QObject):
                 self.active_position = self._open_positions.get(sym)
                 self.candles_changed.emit()
                 self.state_changed.emit()
+            return
+
+        if isinstance(event, SignalScoredEvent):
+            if (
+                event.symbol.upper() == self.active_symbol
+                and event.timeframe == self.active_timeframe
+                and isinstance(event.score, SignalScore)
+            ):
+                self.last_signal_score = event.score
+                self.state_changed.emit()
+            return
+
+        if isinstance(event, DriftStatusUpdated):
+            if (
+                event.symbol.upper() == self.active_symbol
+                and event.timeframe == self.active_timeframe
+                and isinstance(event.drift, DriftStatus)
+            ):
+                self.drift_status = event.drift
+                if event.drift.state == "DRIFT_DETECTED":
+                    self._add_alert(
+                        event.symbol,
+                        event.timeframe,
+                        "DRIFT DETECTADO",
+                        event.drift.reason,
+                        SignalStage.NEUTRAL,
+                        None,
+                    )
+                self.state_changed.emit()
+            return
+
+        if isinstance(event, AutoPilotStateChanged):
+            self.autopilot_enabled = event.enabled
+            self.autopilot_braked = event.braked
+            self.autopilot_reason = event.reason
+            self.autopilot_consecutive_losses = event.consecutive_losses
+            if event.braked:
+                self._add_alert(
+                    self.active_symbol,
+                    self.active_timeframe,
+                    "AUTO FRENADO",
+                    event.reason,
+                    SignalStage.NEUTRAL,
+                    None,
+                )
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, AutoPilotGroupSwitched):
+            self._add_alert(
+                event.symbol,
+                event.timeframe,
+                f"AUTO PLAYBOOK → {event.new_group_id}",
+                event.reason,
+                SignalStage.PREPARING,
+                None,
+            )
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, ShadowTradeResolved):
+            sh = event.shadow_trade
+            sym_s = getattr(sh, "symbol", self.active_symbol)
+            tf_s = getattr(sh, "timeframe", self.active_timeframe)
+            hit_s = getattr(sh, "hit_level", "")
+            r_s = getattr(sh, "r_multiple", 0.0) or 0.0
+            self._add_alert(
+                str(sym_s),
+                str(tf_s),
+                f"SOMBRA RESUELTA ({hit_s})",
+                f"Señal filtrada habría terminado en {r_s:+.2f}R.",
+                SignalStage.NEUTRAL,
+                None,
+            )
+            self.state_changed.emit()

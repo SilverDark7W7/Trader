@@ -60,6 +60,7 @@ class PaperTrader:
         self._publish = publish or (lambda _evt: None)
         self.market = market
         self.enabled: bool = True
+        self.delegated_to_autopilot: bool = False
         self.balance: float = self._cfg.initial_balance
         self._open_positions: dict[str, _PaperPosition] = {}
         self._last_ctx_by_symbol: dict[str, StrategyContextUpdated] = {}
@@ -92,6 +93,56 @@ class PaperTrader:
             take_profit=take_profit,
             origin="paper_manual",
             indicators_snapshot=indicators_snapshot,
+        )
+        self._open_positions[sym] = _PaperPosition(
+            trade=trade,
+            risk_amount=risk_amount,
+            worst_price=entry_price,
+            best_price=entry_price,
+        )
+        self._publish(
+            PaperPositionUpdated(
+                trade=trade,
+                balance=self.balance,
+                open_count=len(self._open_positions),
+            )
+        )
+        return trade
+
+    def open_autopilot_trade(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        side: Side,
+        entry_price: float,
+        stop_loss: float,
+        take_profit: float,
+        risk_multiplier: float = 1.0,
+        indicators_snapshot: dict[str, float] | None = None,
+        strategy_group_id: str = "",
+        regime: str = "",
+        mtf_trend: str = "",
+        mtf_aligned: bool | None = None,
+    ) -> TradeRecord:
+        """Abre una operación 100% simulada decidida por AutoPilotService (Solo Paper)."""
+        sym = symbol.upper()
+        mult = max(0.25, min(1.5, float(risk_multiplier)))
+        risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0) * mult
+        trade = self._journal.open_trade(
+            market=self.market,
+            symbol=sym,
+            timeframe=timeframe,
+            side=side,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            origin="paper_signal",
+            indicators_snapshot=indicators_snapshot,
+            strategy_group_id=strategy_group_id,
+            regime=regime,
+            mtf_trend=mtf_trend,
+            mtf_aligned=mtf_aligned,
         )
         self._open_positions[sym] = _PaperPosition(
             trade=trade,
@@ -174,7 +225,11 @@ class PaperTrader:
                 self.close_position(sym, t.take_profit)
             return
 
-        if isinstance(event, SignalConfirmed) and self._cfg.auto_execute_signals:
+        if (
+            isinstance(event, SignalConfirmed)
+            and self._cfg.auto_execute_signals
+            and not self.delegated_to_autopilot
+        ):
             sig = event.signal
             sym = sig.symbol.upper()
             if sig.side is None or sym in self._open_positions:

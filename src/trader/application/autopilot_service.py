@@ -1,0 +1,329 @@
+"""Caso de uso: AutoPilotService para el botón 'Auto (Solo Paper)' (NUNCA dinero real)."""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+
+from trader.application.journal_service import JournalService
+from trader.application.learning_service import LearningService
+from trader.application.paper_trader import PaperTrader
+from trader.application.shadow_tracker import ShadowTracker
+from trader.domain.events import (
+    AutoPilotGroupSwitched,
+    AutoPilotStateChanged,
+    DriftStatusUpdated,
+    PaperTradeClosed,
+    SignalConfirmed,
+    StrategyContextUpdated,
+)
+from trader.domain.journal.context import classify_market_session
+from trader.domain.journal.risk_advisor import recommend_trade_levels
+from trader.domain.learning.autopilot import (
+    AutoPilotState,
+    evaluate_autopilot_entry,
+    evaluate_playbook_switch,
+    evaluate_safety_brake,
+)
+from trader.domain.learning.models import AutoPilotConfig, DriftStatus, SignalScore
+from trader.domain.models import MarketType
+from trader.domain.strategies.recommender import GroupMetadata
+from trader.ports.storage import StorageRepository
+
+
+class AutoPilotService:
+    """Controla la simulación adaptativa en PaperTrader con freno automático e histéresis de 3 velas.
+
+    Invariantes de seguridad:
+    - Apagado por defecto al arrancar.
+    - Opera EXCLUSIVAMENTE en PaperTrader (jamás órdenes reales).
+    - NUNCA cambia la temporalidad de velas elegida por el usuario.
+    - Jamás cambia de Playbook si existe una posición abierta.
+    """
+
+    def __init__(
+        self,
+        *,
+        paper_trader: PaperTrader,
+        learning: LearningService,
+        shadow_tracker: ShadowTracker,
+        journal: JournalService,
+        repo: StorageRepository,
+        groups_metadata: Sequence[GroupMetadata] = (),
+        config: AutoPilotConfig | None = None,
+        publish: Callable[[object], None] | None = None,
+        on_switch_group: Callable[[str], None] | None = None,
+        on_note: Callable[[str], None] | None = None,
+    ) -> None:
+        self._paper = paper_trader
+        self._learning = learning
+        self._shadow = shadow_tracker
+        self._journal = journal
+        self._repo = repo
+        self._groups_metadata = tuple(groups_metadata)
+        self._cfg = config or AutoPilotConfig()
+        self._publish = publish or (lambda _evt: None)
+        self._on_switch_group = on_switch_group
+        self._on_note = on_note or (lambda _msg: None)
+
+        self._lock = threading.RLock()
+        self._state = AutoPilotState(enabled=False)
+        self._last_ctx: dict[str, StrategyContextUpdated] = {}
+        self._last_drift: dict[tuple[str, str], DriftStatus] = {}
+
+    @property
+    def enabled(self) -> bool:
+        with self._lock:
+            return self._state.enabled
+
+    @property
+    def braked(self) -> bool:
+        with self._lock:
+            return self._state.braked
+
+    @property
+    def brake_reason(self) -> str:
+        with self._lock:
+            return self._state.brake_reason
+
+    @property
+    def consecutive_losses(self) -> int:
+        with self._lock:
+            return self._state.consecutive_losses
+
+    def update_config(self, config: AutoPilotConfig) -> None:
+        with self._lock:
+            self._cfg = config
+
+    def set_enabled(self, enabled: bool, *, reason: str = "") -> None:
+        """Enciende o apaga Auto (Solo Paper); al encender garantiza PaperTrader activo."""
+        with self._lock:
+            if enabled:
+                self._paper.enabled = True
+                self._paper.delegated_to_autopilot = True
+                self._state.enabled = True
+                self._state.braked = False
+                self._state.brake_reason = ""
+                self._state.consecutive_losses = 0
+                self._state.pending_regime = ""
+                self._state.pending_regime_streak = 0
+                msg = reason or "Auto (Solo Paper) ACTIVADO — simulación 100% virtual con temporalidad fija."
+            else:
+                self._paper.delegated_to_autopilot = False
+                self._state.enabled = False
+                msg = reason or "Auto (Solo Paper) DESACTIVADO."
+            consec = self._state.consecutive_losses
+            braked = self._state.braked
+        self._publish(
+            AutoPilotStateChanged(
+                enabled=enabled,
+                braked=braked,
+                reason=msg,
+                consecutive_losses=consec,
+            )
+        )
+        self._on_note(msg)
+
+    def _trigger_brake(self, reason: str) -> None:
+        with self._lock:
+            self._state.enabled = False
+            self._state.braked = True
+            self._state.brake_reason = reason
+            self._paper.delegated_to_autopilot = False
+            consec = self._state.consecutive_losses
+        self._publish(
+            AutoPilotStateChanged(
+                enabled=False,
+                braked=True,
+                reason=reason,
+                consecutive_losses=consec,
+            )
+        )
+        self._on_note(f"⚠ {reason}")
+
+    def _validated_groups_for(self, symbol: str, timeframe: str) -> frozenset[str]:
+        insights = self._repo.list_learned_insights(
+            symbol=symbol.upper(),
+            timeframe=timeframe,
+            verdict="VALIDADO",
+        )
+        return frozenset(i.strategy_group_id for i in insights)
+
+    def handle(self, event: object) -> None:
+        """Procesa eventos del bus en el hilo de datos (solo 4/4 cerrados, cierres Paper y Drift)."""
+        if isinstance(event, DriftStatusUpdated):
+            key = (event.symbol.upper(), event.timeframe)
+            drift = event.drift
+            if isinstance(drift, DriftStatus):
+                with self._lock:
+                    self._last_drift[key] = drift
+                    is_on = self._state.enabled
+                    consec = self._state.consecutive_losses
+                    cfg = self._cfg
+                if is_on:
+                    should_brake, reason = evaluate_safety_brake(
+                        consecutive_losses=consec,
+                        drift=drift,
+                        config=cfg,
+                    )
+                    if should_brake:
+                        self._trigger_brake(reason)
+            return
+
+        if isinstance(event, PaperTradeClosed):
+            with self._lock:
+                if not self._state.enabled:
+                    return
+                r_val = event.trade.r_multiple if event.trade.r_multiple is not None else 0.0
+                if r_val > 0.0:
+                    self._state.consecutive_losses = 0
+                else:
+                    self._state.consecutive_losses += 1
+                consec = self._state.consecutive_losses
+                cfg = self._cfg
+                drift = self._last_drift.get(
+                    (event.trade.symbol.upper(), event.trade.timeframe)
+                )
+            should_brake, reason = evaluate_safety_brake(
+                consecutive_losses=consec,
+                drift=drift,
+                config=cfg,
+            )
+            if should_brake:
+                autopsies = self._repo.list_trade_autopsies(
+                    symbol=event.trade.symbol,
+                    timeframe=event.trade.timeframe,
+                    limit=3,
+                )
+                causes = ", ".join(a.cause_code for a in autopsies) if autopsies else "sin autopsia"
+                self._trigger_brake(f"{reason} Últimas causas: {causes}.")
+            return
+
+        if isinstance(event, StrategyContextUpdated):
+            sym = event.symbol.upper()
+            self._last_ctx[sym] = event
+            if not event.is_candle_closed:
+                return
+            with self._lock:
+                if not self._state.enabled:
+                    return
+                cfg = self._cfg
+                has_open = sym in self._paper.open_positions
+                market = self._paper.market
+                new_gid, switch_reason = evaluate_playbook_switch(
+                    state=self._state,
+                    current_group_id=event.group_id,
+                    new_regime=event.regime,
+                    market=market,
+                    timeframe=event.timeframe,
+                    has_open_position=has_open,
+                    config=cfg,
+                    groups_metadata=self._groups_metadata,
+                    validated_group_ids=self._validated_groups_for(sym, event.timeframe),
+                )
+            if new_gid is not None:
+                if self._on_switch_group is not None:
+                    self._on_switch_group(new_gid)
+                self._publish(
+                    AutoPilotGroupSwitched(
+                        symbol=sym,
+                        timeframe=event.timeframe,
+                        previous_group_id=event.group_id,
+                        new_group_id=new_gid,
+                        reason=switch_reason,
+                    )
+                )
+                self._on_note(switch_reason)
+            return
+
+        if isinstance(event, SignalConfirmed):
+            with self._lock:
+                if not self._state.enabled:
+                    return
+                cfg = self._cfg
+                consec = self._state.consecutive_losses
+            sig = event.signal
+            sym = sig.symbol.upper()
+            if sig.side is None or sym in self._paper.open_positions:
+                return
+
+            ctx = self._last_ctx.get(sym)
+            gid = ctx.group_id if ctx is not None else "impulso_rapido"
+            score: SignalScore | None = self._learning.last_score_for(sym, sig.timeframe)
+            if score is None:
+                score = self._learning.score_confirmed_signal(sig, ctx)
+            drift = self._last_drift.get((sym, sig.timeframe)) or self._learning.drift_status_for(
+                sym, sig.timeframe
+            )
+
+            # Calcular SL/TP usando recommend_trade_levels + HistoricalRiskHint (MAE/MFE de Fase 3)
+            ind = sig.indicators
+            atr = float(ind.get("atr", 0.0))
+            atr_pct = (atr / sig.price) * 100.0 if (sig.price > 0.0 and atr > 0.0) else 0.0
+            hist_hint = self._journal.historical_risk_hint_for(
+                symbol=sym,
+                timeframe=sig.timeframe,
+                strategy_group_id=gid,
+            )
+            rec = recommend_trade_levels(
+                side=sig.side,
+                entry_price=sig.price,
+                atr=atr,
+                atr_pct=atr_pct,
+                regime=ctx.regime if ctx is not None else "unknown",
+                mtf_trend=ctx.mtf_direction if ctx is not None else "neutral",
+                relative_volume=float(ind.get("volume_ratio", 1.0)),
+                has_real_volume=(self._paper.market is MarketType.CRYPTO),
+                strategy_group_id=gid,
+                timeframe=sig.timeframe,
+                historical_hint=hist_hint,
+            )
+            decision = evaluate_autopilot_entry(
+                score=score,
+                stop_loss=rec.sl_price,
+                take_profit=rec.tp_price,
+                config=cfg,
+                drift=drift,
+                consecutive_losses=consec,
+            )
+            if decision.action == "BRAKED":
+                self._trigger_brake(decision.reason)
+                return
+
+            if decision.allow_entry and decision.action == "EXECUTE_PAPER":
+                self._paper.open_autopilot_trade(
+                    symbol=sym,
+                    timeframe=sig.timeframe,
+                    side=sig.side,
+                    entry_price=sig.price,
+                    stop_loss=decision.stop_loss,
+                    take_profit=decision.take_profit,
+                    risk_multiplier=decision.risk_multiplier,
+                    indicators_snapshot=dict(sig.indicators),
+                    strategy_group_id=gid,
+                    regime=ctx.regime if ctx is not None else "",
+                    mtf_trend=ctx.mtf_direction if ctx is not None else "",
+                    mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
+                )
+                self._on_note(f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}")
+                return
+
+            # Rechazada -> registrar en Modo Sombra para medir desempeño virtual sin sesgo de selección
+            ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
+            self._shadow.record_rejected(
+                symbol=sym,
+                timeframe=sig.timeframe,
+                strategy_group_id=gid,
+                side=sig.side,
+                entry_price=sig.price,
+                stop_loss=decision.stop_loss,
+                take_profit=decision.take_profit,
+                probability_tp=score.probability_tp,
+                rejection_reason=decision.reason,
+                regime=ctx.regime if ctx is not None else "",
+                session=classify_market_session(ts_dt),
+                mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
+                opened_at=ts_dt,
+            )
+            self._on_note(f"Modo Sombra ({sym} {sig.timeframe}): {decision.reason}")

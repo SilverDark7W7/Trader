@@ -148,6 +148,10 @@ class UiPreferences:
     default_sl_atr_mult: float = 1.5
     auto_close_manual_sl_tp: bool = True
     lock_sl_widening: bool = False
+    auto_min_probability: float = 0.52
+    auto_max_consecutive_losses: int = 3
+    auto_allow_playbook_switch: bool = True
+    recalibrate_every_n_trades: int = 25
 
     def active_group_for(self, market_value: str) -> str:
         return (
@@ -207,6 +211,10 @@ class UiPreferences:
             default_sl_atr_mult=max(0.2, min(10.0, float(self.default_sl_atr_mult))),
             auto_close_manual_sl_tp=bool(self.auto_close_manual_sl_tp),
             lock_sl_widening=bool(self.lock_sl_widening),
+            auto_min_probability=max(0.35, min(0.85, float(self.auto_min_probability))),
+            auto_max_consecutive_losses=max(1, min(10, int(self.auto_max_consecutive_losses))),
+            auto_allow_playbook_switch=bool(self.auto_allow_playbook_switch),
+            recalibrate_every_n_trades=max(5, min(200, int(self.recalibrate_every_n_trades))),
         )
 
 
@@ -265,6 +273,27 @@ def load_ui_preferences(path: Path) -> UiPreferences:
             ),
             lock_sl_widening=bool(
                 raw.get("lock_sl_widening", defaults.lock_sl_widening)
+            ),
+            auto_min_probability=float(
+                raw.get("auto_min_probability", defaults.auto_min_probability)
+            ),
+            auto_max_consecutive_losses=int(
+                raw.get(
+                    "auto_max_consecutive_losses",
+                    defaults.auto_max_consecutive_losses,
+                )
+            ),
+            auto_allow_playbook_switch=bool(
+                raw.get(
+                    "auto_allow_playbook_switch",
+                    defaults.auto_allow_playbook_switch,
+                )
+            ),
+            recalibrate_every_n_trades=int(
+                raw.get(
+                    "recalibrate_every_n_trades",
+                    defaults.recalibrate_every_n_trades,
+                )
             ),
         ).normalized()
     except (OSError, ValueError, TypeError):

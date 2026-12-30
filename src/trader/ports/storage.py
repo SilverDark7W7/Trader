@@ -7,6 +7,13 @@ from datetime import date
 from typing import Protocol
 
 from trader.domain.journal.context import LearnedInsight
+from trader.domain.learning.models import (
+    BayesianBucket,
+    ModelWeights,
+    ShadowTrade,
+    TradeAutopsy,
+    TuningProposal,
+)
 from trader.domain.models import Candle, DailyReview, TradeRecord
 
 
@@ -100,4 +107,56 @@ class StorageRepository(CandleCache, Protocol):
 
     def delete_trades_by_origin(self, origin: str) -> int:
         """Elimina únicamente operaciones de un carril específico (ej. 'gym') sin tocar otros."""
+        ...
+
+    # --- Fase 4: Persistencia de Membrana Adaptativa (Autopsia, Sombra, Pesos, Bayesiano, Propuestas) ---
+
+    def save_trade_autopsy(self, autopsy: TradeAutopsy) -> None: ...
+
+    def list_trade_autopsies(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        limit: int = 200,
+    ) -> list[TradeAutopsy]: ...
+
+    def save_shadow_trade(self, shadow: ShadowTrade) -> None: ...
+
+    def list_shadow_trades(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        resolved_only: bool = False,
+        limit: int = 200,
+    ) -> list[ShadowTrade]: ...
+
+    def save_scorer_weights(self, weights: ModelWeights) -> None: ...
+
+    def load_scorer_weights(self, symbol: str, timeframe: str) -> ModelWeights | None: ...
+
+    def save_bayesian_bucket(self, bucket: BayesianBucket) -> None: ...
+
+    def list_bayesian_buckets(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+    ) -> list[BayesianBucket]: ...
+
+    def save_tuning_proposal(self, proposal: TuningProposal) -> None: ...
+
+    def list_tuning_proposals(
+        self,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+        status: str | None = None,
+    ) -> list[TuningProposal]: ...
+
+    def update_tuning_proposal_status(self, proposal_id: str, status: str) -> None: ...
+
+    def reset_learning_for_pair(self, symbol: str, timeframe: str) -> int:
+        """Reinicia pesos, stats Bayesianos y propuestas pendientes del par sin borrar el Diario."""
         ...

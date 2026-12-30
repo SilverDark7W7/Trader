@@ -164,6 +164,8 @@ class DashboardWindow(QMainWindow):
     request_save_preferences = Signal(object)
     request_test_sound = Signal()
     request_reset_gym = Signal()
+    request_toggle_autopilot = Signal(bool)
+    request_reset_learning = Signal()
 
     def __init__(
         self,
@@ -283,6 +285,7 @@ class DashboardWindow(QMainWindow):
         self._settings_widget.save_requested.connect(self.request_save_preferences.emit)
         self._settings_widget.test_sound_requested.connect(self.request_test_sound.emit)
         self._settings_widget.reset_gym_requested.connect(self.request_reset_gym.emit)
+        self._settings_widget.reset_learning_requested.connect(self.request_reset_learning.emit)
 
         self._pages = QStackedWidget()
         self._pages.setMinimumSize(0, 0)
@@ -351,9 +354,11 @@ class DashboardWindow(QMainWindow):
     def _build_top_bar(self) -> QFrame:
         bar = QFrame()
         bar.setObjectName("Panel")
+        bar.setMinimumWidth(0)
+        bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(12, 8, 14, 8)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 8, 12, 8)
+        layout.setSpacing(8)
 
         self._btn_toggle_sidebar = QPushButton()
         self._btn_toggle_sidebar.setIcon(app_icon("menu", TEXT_PRIMARY))
@@ -399,6 +404,16 @@ class DashboardWindow(QMainWindow):
         self._btn_paper.setToolTip("Practica señales en vivo con capital virtual sin arriesgar dinero real.")
         self._btn_paper.toggled.connect(self._on_paper_toggled)
         layout.addWidget(self._btn_paper)
+
+        self._btn_autopilot = QPushButton("Auto: OFF")
+        self._btn_autopilot.setIcon(app_icon("strategy", TEXT_MUTED))
+        self._btn_autopilot.setCheckable(True)
+        self._btn_autopilot.setToolTip(
+            "Auto (Solo Paper): filtra señales 4/4 con la Membrana Adaptativa (Fase 4), "
+            "opera exclusivamente en Paper Trading y mantiene tu temporalidad fija."
+        )
+        self._btn_autopilot.clicked.connect(self._on_autopilot_clicked)
+        layout.addWidget(self._btn_autopilot)
 
         self._btn_overlay = QPushButton("Overlay")
         self._btn_overlay.setIcon(app_icon("overlay", ACCENT_CYAN))
@@ -933,6 +948,49 @@ class DashboardWindow(QMainWindow):
         pills_grid.addWidget(self._pill_vol, 1, 1)
         i_lay.addLayout(pills_grid)
 
+        # Tarjeta compacta Criterio IA (Fase 4 — evaluada solo en señales 4/4 cerradas)
+        self._ai_card = QFrame()
+        self._ai_card.setObjectName("Card")
+        self._ai_card.setMinimumWidth(0)
+        self._ai_card.setStyleSheet(
+            f"QFrame#Card {{ background-color: rgba(15, 23, 42, 0.90); "
+            f"border: 1px solid {BORDER_SUBTLE}; border-radius: 8px; }}"
+        )
+        ai_lay = QVBoxLayout(self._ai_card)
+        ai_lay.setContentsMargins(9, 7, 9, 7)
+        ai_lay.setSpacing(4)
+
+        ai_hdr = QHBoxLayout()
+        ai_hdr.setSpacing(6)
+        lbl_ai_t = QLabel("CRITERIO IA")
+        lbl_ai_t.setStyleSheet(
+            f"color: {ACCENT_CYAN}; font-size: 10px; font-weight: 800; letter-spacing: 0.6px; background: transparent;"
+        )
+        self._lbl_ai_conf = QLabel("Warmup")
+        self._lbl_ai_conf.setStyleSheet(
+            f"color: {TEXT_MUTED}; border: 1px solid {BORDER_SUBTLE}; border-radius: 5px; "
+            "padding: 1px 6px; font-size: 10px; font-weight: 800; background: transparent;"
+        )
+        ai_hdr.addWidget(lbl_ai_t)
+        ai_hdr.addStretch(1)
+        ai_hdr.addWidget(self._lbl_ai_conf)
+        ai_lay.addLayout(ai_hdr)
+
+        self._lbl_ai_prob = QLabel("Esperando señal 4/4 cerrada para puntuar...")
+        self._lbl_ai_prob.setWordWrap(True)
+        self._lbl_ai_prob.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: 12px; font-weight: 800; background: transparent;"
+        )
+        self._lbl_ai_reasons = QLabel("")
+        self._lbl_ai_reasons.setWordWrap(True)
+        self._lbl_ai_reasons.setStyleSheet(
+            f"color: {TEXT_MUTED}; font-size: 11px; background: transparent;"
+        )
+        self._lbl_ai_reasons.hide()
+        ai_lay.addWidget(self._lbl_ai_prob)
+        ai_lay.addWidget(self._lbl_ai_reasons)
+        i_lay.addWidget(self._ai_card)
+
         # Bloque 3: Cierre de vela + Niveles + Botones directos
         lbl_step3 = QLabel("3 · TIEMPO Y ACCIÓN RÁPIDA")
         lbl_step3.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 800; letter-spacing: 0.8px;")
@@ -1066,6 +1124,7 @@ class DashboardWindow(QMainWindow):
             self._btn_toggle_sidebar,
             self._btn_open_search,
             self._btn_paper,
+            self._btn_autopilot,
             self._btn_overlay,
             self._btn_tools,
             self._btn_quick_buy,
@@ -1386,6 +1445,100 @@ class DashboardWindow(QMainWindow):
         self._btn_paper.setText(f"Paper: ${balance:,.0f}" if enabled else "Paper: OFF")
         self._btn_paper.blockSignals(False)
 
+    def _on_autopilot_clicked(self, checked: bool) -> None:
+        if checked:
+            from PySide6.QtWidgets import QMessageBox
+
+            msg = QMessageBox(self)
+            msg.setWindowTitle("Activar Auto (Solo Paper)")
+            msg.setIcon(QMessageBox.Icon.Information)
+            msg.setText("¿Activar modo Auto (Solo Paper — 100% Simulación)?")
+            msg.setInformativeText(
+                "• Opera EXCLUSIVAMENTE en Paper Trading con capital virtual (nunca dinero real).\n"
+                "• Si Paper Trading estaba apagado, se activará automáticamente.\n"
+                "• Tu temporalidad de velas se mantiene fija.\n"
+                "• Se detiene automáticamente tras pérdidas seguidas o si se detecta Drift."
+            )
+            btn_ok = msg.addButton("Sí, activar Auto (Paper)", QMessageBox.ButtonRole.AcceptRole)
+            msg.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+            msg.exec()
+            if msg.clickedButton() is not btn_ok:
+                self._btn_autopilot.blockSignals(True)
+                self._btn_autopilot.setChecked(False)
+                self._btn_autopilot.blockSignals(False)
+                return
+        self.request_toggle_autopilot.emit(checked)
+
+    def set_autopilot_status(self, *, enabled: bool, braked: bool = False, reason: str = "") -> None:
+        self._btn_autopilot.blockSignals(True)
+        self._btn_autopilot.setChecked(enabled)
+        if braked and not enabled:
+            self._btn_autopilot.setText("Auto: FRENADO")
+            self._btn_autopilot.setIcon(app_icon("alerts", COLOR_AMBER))
+            self._btn_autopilot.setStyleSheet(
+                f"background-color: rgba(245, 158, 11, 0.20); color: {COLOR_AMBER}; "
+                f"border: 1px solid {COLOR_AMBER}; font-weight: 800;"
+            )
+            self._btn_autopilot.setToolTip(reason or "Auto frenado automáticamente por seguridad.")
+        elif enabled:
+            self._btn_autopilot.setText("Auto: ACTIVO (Paper)")
+            self._btn_autopilot.setIcon(app_icon("strategy", COLOR_GREEN))
+            self._btn_autopilot.setStyleSheet(
+                f"background-color: rgba(16, 185, 129, 0.22); color: {COLOR_GREEN}; "
+                f"border: 1px solid {COLOR_GREEN}; font-weight: 800;"
+            )
+            self._btn_autopilot.setToolTip(
+                reason or "Auto activo (100% Paper Trading · temporalidad fija)."
+            )
+        else:
+            self._btn_autopilot.setText("Auto: OFF")
+            self._btn_autopilot.setIcon(app_icon("strategy", TEXT_MUTED))
+            self._btn_autopilot.setStyleSheet("")
+            self._btn_autopilot.setToolTip(
+                "Auto (Solo Paper): filtra señales 4/4 con la Membrana Adaptativa (Fase 4)."
+            )
+        self._btn_autopilot.blockSignals(False)
+
+    def _refresh_ai_card(self) -> None:
+        score = self._vm.last_signal_score
+        drift = self._vm.drift_status
+        if score is None:
+            conf_txt = drift.state if drift is not None else "Warmup"
+            self._lbl_ai_conf.setText(conf_txt)
+            self._lbl_ai_prob.setText("Esperando señal 4/4 cerrada para puntuar...")
+            self._lbl_ai_reasons.hide()
+            return
+
+        conf_col = (
+            COLOR_RED
+            if score.confidence == "Drift"
+            else (COLOR_GREEN if score.confidence == "Calibrado" else ACCENT_CYAN)
+        )
+        self._lbl_ai_conf.setText(f"{score.confidence} ({score.sample_size})")
+        self._lbl_ai_conf.setStyleSheet(
+            f"color: {conf_col}; border: 1px solid {conf_col}; border-radius: 5px; "
+            "padding: 1px 6px; font-size: 10px; font-weight: 800; background: transparent;"
+        )
+        risk_lbl = (
+            "Riesgo alto (1.25×)"
+            if score.risk_multiplier >= 1.2
+            else ("Riesgo conservador (0.5×)" if score.risk_multiplier <= 0.6 else "Riesgo normal (1.0×)")
+        )
+        self._lbl_ai_prob.setText(
+            f"P(TP): {score.probability_tp * 100:.0f}% · E[R]: {score.expected_r:+.2f}R · {score.suggested_action}\n"
+            f"Sugerencia: {risk_lbl}"
+        )
+        if score.reasons:
+            lines = []
+            for r in score.reasons[:3]:
+                sign = "+" if r.impact_pct > 0 else ""
+                pct_str = f"{sign}{r.impact_pct:.0f}%: " if abs(r.impact_pct) >= 0.2 else ""
+                lines.append(f"• {pct_str}{r.label}")
+            self._lbl_ai_reasons.setText("\n".join(lines))
+            self._lbl_ai_reasons.show()
+        else:
+            self._lbl_ai_reasons.hide()
+
     def _sync_timeframe_controls(self, tf: str) -> None:
         self._cmb_timeframe.blockSignals(True)
         idx = self._cmb_timeframe.findData(tf)
@@ -1501,6 +1654,12 @@ class DashboardWindow(QMainWindow):
         self._update_fav_button()
         self._refresh_countdown()
         self._strategy_widget.refresh_live()
+        self._refresh_ai_card()
+        self.set_autopilot_status(
+            enabled=self._vm.autopilot_enabled,
+            braked=self._vm.autopilot_braked,
+            reason=self._vm.autopilot_reason,
+        )
 
         status_txt = self._vm.feed_status.value.upper()
         lat = self._vm.latency

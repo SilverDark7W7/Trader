@@ -42,6 +42,7 @@ class SettingsWidget(QWidget):
     save_requested = Signal(object)
     test_sound_requested = Signal()
     reset_gym_requested = Signal()
+    reset_learning_requested = Signal()
 
     def __init__(
         self,
@@ -232,6 +233,65 @@ class SettingsWidget(QWidget):
         sec_risk_lay.addLayout(gym_reset_row)
         lay.addWidget(sec_risk)
 
+        # Sección 2b: Membrana Adaptativa y Auto (Solo Paper) — Fase 4
+        sec_auto, sec_auto_lay = self._make_section(
+            "Membrana Adaptativa y Auto (Solo Paper — Fase 4)", "strategy", ACCENT_CYAN
+        )
+        auto_row1 = QHBoxLayout()
+        auto_row1.setSpacing(12)
+        auto_row1.addWidget(QLabel("Umbral mínimo de probabilidad Auto:"))
+        self._spin_auto_prob = QSpinBox()
+        self._spin_auto_prob.setRange(35, 85)
+        self._spin_auto_prob.setSingleStep(1)
+        self._spin_auto_prob.setSuffix(" %")
+        self._spin_auto_prob.setToolTip(
+            "Probabilidad mínima P(TP) que exige el modo Auto (Solo Paper) para abrir en simulado."
+        )
+        self._spin_auto_prob.valueChanged.connect(self._emit_live)
+        auto_row1.addWidget(self._spin_auto_prob)
+
+        auto_row1.addSpacing(12)
+        auto_row1.addWidget(QLabel("Freno tras pérdidas seguidas en Auto:"))
+        self._spin_auto_losses = QSpinBox()
+        self._spin_auto_losses.setRange(1, 10)
+        self._spin_auto_losses.setSuffix(" pérdidas")
+        self._spin_auto_losses.setToolTip(
+            "Desactiva automáticamente Auto (Solo Paper) si encadena este número de pérdidas seguidas."
+        )
+        self._spin_auto_losses.valueChanged.connect(self._emit_live)
+        auto_row1.addWidget(self._spin_auto_losses)
+        auto_row1.addStretch(1)
+        sec_auto_lay.addLayout(auto_row1)
+
+        self._chk_auto_playbook_switch = QCheckBox(
+            "Permitir cambio automático de Playbook por régimen en Auto (histéresis de 3 velas, temporalidad fija)"
+        )
+        self._chk_auto_playbook_switch.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_auto_playbook_switch.toggled.connect(self._emit_live)
+        sec_auto_lay.addWidget(self._chk_auto_playbook_switch)
+
+        learn_reset_row = QHBoxLayout()
+        learn_reset_row.setSpacing(10)
+        self._btn_reset_learning = QPushButton(" Reiniciar pesos de aprendizaje del par actual")
+        self._btn_reset_learning.setIcon(app_icon("reset", COLOR_AMBER))
+        self._btn_reset_learning.setStyleSheet(
+            f"background-color: rgba(245, 158, 11, 0.16); color: {COLOR_AMBER}; "
+            f"border: 1px solid {COLOR_AMBER}; font-weight: 800; padding: 6px 12px;"
+        )
+        self._btn_reset_learning.setToolTip(
+            "Reinicia pesos calibrados, stats Bayesianos y propuestas pendientes del par/temporalidad actual sin borrar tu Diario."
+        )
+        self._btn_reset_learning.clicked.connect(self._on_reset_learning_clicked)
+        lbl_lr_hint = QLabel(
+            "Limpia únicamente pesos y estadísticas adaptativas del par/temporalidad activo (tu Diario queda intacto)."
+        )
+        lbl_lr_hint.setObjectName("Muted")
+        lbl_lr_hint.setWordWrap(True)
+        learn_reset_row.addWidget(self._btn_reset_learning)
+        learn_reset_row.addWidget(lbl_lr_hint, 1)
+        sec_auto_lay.addLayout(learn_reset_row)
+        lay.addWidget(sec_auto)
+
         # Sección 3: Gráfico y Velas
         sec_chart, sec_chart_lay = self._make_section("Gráfico y Velas", "live", COLOR_GREEN)
 
@@ -383,6 +443,9 @@ class SettingsWidget(QWidget):
             self._chk_sound.setChecked(clean.sound_enabled)
             self._chk_auto_close.setChecked(clean.auto_close_manual_sl_tp)
             self._chk_lock_sl_widening.setChecked(clean.lock_sl_widening)
+            self._spin_auto_prob.setValue(int(round(clean.auto_min_probability * 100)))
+            self._spin_auto_losses.setValue(clean.auto_max_consecutive_losses)
+            self._chk_auto_playbook_switch.setChecked(clean.auto_allow_playbook_switch)
             self._update_preset_checks(clean.font_size)
         finally:
             self._building = prev_building
@@ -404,6 +467,9 @@ class SettingsWidget(QWidget):
             sound_enabled=self._chk_sound.isChecked(),
             auto_close_manual_sl_tp=self._chk_auto_close.isChecked(),
             lock_sl_widening=self._chk_lock_sl_widening.isChecked(),
+            auto_min_probability=self._spin_auto_prob.value() / 100.0,
+            auto_max_consecutive_losses=self._spin_auto_losses.value(),
+            auto_allow_playbook_switch=self._chk_auto_playbook_switch.isChecked(),
         ).normalized()
 
     def _update_preset_checks(self, px: int) -> None:
@@ -487,5 +553,33 @@ class SettingsWidget(QWidget):
         self._show_feedback(
             f"✓ Modo Gimnasio reiniciado ({deleted_count} práctica(s) borradas). "
             "Tu Diario Manual y Paper Trading quedaron intactos.",
+            color=COLOR_GREEN,
+        )
+
+    def _on_reset_learning_clicked(self) -> None:
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Reiniciar aprendizaje del par actual")
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setText("¿Reiniciar los pesos de aprendizaje del par y temporalidad actuales?")
+        msg.setInformativeText(
+            "• Se eliminarán los pesos calibrados, contadores Bayesianos y propuestas pendientes de este par.\n"
+            "• La membrana volverá a estado Warmup para este par.\n"
+            "• Tus operaciones del Diario Manual, Paper y Gimnasio NO se borran."
+        )
+        btn_yes = msg.addButton("Sí, reiniciar pesos", QMessageBox.ButtonRole.AcceptRole)
+        msg.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+        msg.exec()
+        if msg.clickedButton() is btn_yes:
+            self.reset_learning_requested.emit()
+
+    def notify_learning_reset(self, symbol: str, timeframe: str, deleted_rows: int) -> None:
+        self._flash_button(
+            self._btn_reset_learning,
+            " ✓ ¡Pesos reiniciados!",
+            " Reiniciar pesos de aprendizaje del par actual",
+        )
+        self._show_feedback(
+            f"✓ Pesos de aprendizaje reiniciados para {symbol} {timeframe} "
+            f"({deleted_rows} registros limpiados; Diario intacto).",
             color=COLOR_GREEN,
         )

@@ -123,3 +123,65 @@ class StrategyContextUpdated:
     overlays: tuple[object, ...] = ()
     votes: tuple[object, ...] = ()
     is_candle_closed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SignalScoredEvent:
+    """Publicado solo al cierre real de una señal 4/4 con la puntuación explicable de Fase 4."""
+
+    symbol: str
+    timeframe: str
+    strategy_group_id: str
+    side: str
+    score: object  # SignalScore (evita ciclos de import manteniendo dominio puro)
+
+
+@dataclass(frozen=True, slots=True)
+class TradeAutopsyRecorded:
+    """Diagnóstico guardado al cerrar una operación."""
+
+    autopsy: object  # TradeAutopsy
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowTradeResolved:
+    """Señal rechazada en Modo Sombra que alcanzó SL o TP virtual."""
+
+    shadow_trade: object  # ShadowTrade
+
+
+@dataclass(frozen=True, slots=True)
+class DriftStatusUpdated:
+    """Actualización del estado de Drift (WARMUP / HEALTHY / WARNING / DRIFT_DETECTED)."""
+
+    symbol: str
+    timeframe: str
+    drift: object  # DriftStatus
+
+
+@dataclass(frozen=True, slots=True)
+class AutoPilotStateChanged:
+    """Cambio de estado del botón Auto (Solo Paper): activo, apagado o frenado."""
+
+    enabled: bool
+    braked: bool
+    reason: str = ""
+    consecutive_losses: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class AutoPilotGroupSwitched:
+    """Cambio automático de Playbook en Auto (Solo Paper) tras histéresis de 3 velas."""
+
+    symbol: str
+    timeframe: str
+    previous_group_id: str
+    new_group_id: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class TuningProposalCreated:
+    """Nueva propuesta supervisada lista para aprobación humana (nunca muta YAML)."""
+
+    proposal: object  # TuningProposal

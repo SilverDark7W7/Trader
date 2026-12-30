@@ -703,6 +703,47 @@ def _cmd_profile(settings: Settings, args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _cmd_train(settings: Settings, args: argparse.Namespace) -> int:
+    from trader.adapters.ml.scorer import BayesianLogisticScorer
+    from trader.adapters.ml.trainer import SpawnTrainerRunner
+    from trader.application.learning_service import LearningService
+
+    symbol = (args.symbol or settings.markets.default_symbol).upper()
+    timeframe = str(args.timeframe or "15m")
+    min_samples = max(10, int(args.min_samples))
+
+    with SqliteStorageRepository(settings.storage.db_path) as repo:
+        scorer = BayesianLogisticScorer()
+        runner = SpawnTrainerRunner()
+        svc = LearningService(
+            repo=repo,
+            scorer=scorer,
+            db_path=settings.storage.db_path,
+            trainer=runner,
+        )
+        print(
+            f"Recalibrando Membrana Adaptativa (spawn offline, SQLite mode=ro): "
+            f"{symbol} {timeframe} (mínimo {min_samples} ops)...",
+            flush=True,
+        )
+        outcome = svc.run_recalibration_sync(
+            symbol=symbol,
+            timeframe=timeframe,
+            min_total_samples=min_samples,
+        )
+        repo.flush()
+
+    status = "ACEPTADOS" if outcome.accepted else "NO REEMPLAZADOS"
+    print(f"\nResultado recalibración [{status}]: {outcome.reason}")
+    if outcome.weights is not None:
+        w = outcome.weights
+        print(
+            f"Pesos activos v{w.version} · train={w.train_samples} · OOS={w.oos_samples} · "
+            f"Brier OOS={w.brier_oos:.4f} · E[R] OOS={w.expectancy_r_oos:+.3f}R"
+        )
+    return 0
+
+
 def _cmd_ui(settings: Settings, args: argparse.Namespace) -> int:
     from trader.adapters.ui.app_controller import run_desktop_ui
 
@@ -799,6 +840,14 @@ def build_parser() -> argparse.ArgumentParser:
     study.add_argument("--sync", action="store_true", help="Descarga histórico a SQLite antes de estudiar.")
     study.add_argument("--min-study", type=int, default=25, help="Mínimo de trades en bloque Estudio.")
     study.add_argument("--min-oos", type=int, default=8, help="Mínimo de trades en Examen a Ciegas OOS.")
+
+    train = sub.add_parser(
+        "train",
+        help="Recalibra pesos Walk-Forward de la Membrana Adaptativa en subproceso spawn offline.",
+    )
+    train.add_argument("--symbol", default=None, help="Par (ej. BTCUSDT o EURUSD).")
+    train.add_argument("--timeframe", default="15m", help="Temporalidad (ej. 5m, 15m, 1h).")
+    train.add_argument("--min-samples", type=int, default=20, help="Mínimo de operaciones cerradas.")
     return parser
 
 
@@ -815,6 +864,8 @@ def main(argv: Sequence[str] | None = None, config_path: Path | None = None) -> 
         return _cmd_backtest(settings, args)
     if args.command == "study":
         return _cmd_study(settings, args)
+    if args.command == "train":
+        return _cmd_train(settings, args)
     if args.command == "profile":
         return _cmd_profile(settings, args)
     if args.command == "ui":
