@@ -365,6 +365,71 @@ class SettingsWidget(QWidget):
         auto_row3.addStretch(1)
         sec_auto_lay.addLayout(auto_row3)
 
+        # Fila 3b: Reglas reales de broker en Paper (perfil, apalancamiento, cortos, mínimo orden, SL mínimo)
+        broker_row1 = QHBoxLayout()
+        broker_row1.setSpacing(10)
+        broker_row1.addWidget(QLabel("Perfil broker Paper:"))
+        self._cmb_broker_profile = QComboBox()
+        self._cmb_broker_profile.addItem("Crypto Futuros (5× · BUY/SELL · 5+2 bps)", "crypto_futures")
+        self._cmb_broker_profile.addItem("Crypto Spot (1× · solo BUY · 10+2 bps)", "crypto_spot")
+        self._cmb_broker_profile.addItem("Forex CFD (30× · BUY/SELL · 0+1.5 bps)", "forex_cfd")
+        self._cmb_broker_profile.addItem("Personalizado", "custom")
+        self._cmb_broker_profile.setToolTip(
+            "Aplica límites reales de broker en Paper Trading (apalancamiento, cortos permitidos, comisiones y mínimos)."
+        )
+        self._cmb_broker_profile.currentIndexChanged.connect(self._on_broker_profile_changed)
+        broker_row1.addWidget(self._cmb_broker_profile)
+
+        self._chk_paper_allow_short = QCheckBox("Permitir cortos (SELL)")
+        self._chk_paper_allow_short.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_paper_allow_short.setToolTip(
+            "Desactivado en Spot (solo compras). Activado en Futuros y Forex CFD."
+        )
+        self._chk_paper_allow_short.toggled.connect(self._on_broker_values_edited)
+        broker_row1.addWidget(self._chk_paper_allow_short)
+        broker_row1.addStretch(1)
+        sec_auto_lay.addLayout(broker_row1)
+
+        broker_row2 = QHBoxLayout()
+        broker_row2.setSpacing(10)
+        broker_row2.addWidget(QLabel("Apalanc. máx.:"))
+        self._spin_paper_leverage = QDoubleSpinBox()
+        self._spin_paper_leverage.setRange(1.0, 100.0)
+        self._spin_paper_leverage.setDecimals(1)
+        self._spin_paper_leverage.setSingleStep(1.0)
+        self._spin_paper_leverage.setSuffix("×")
+        self._spin_paper_leverage.setToolTip(
+            "Apalancamiento máximo para calcular el poder de compra y el margen reservado (1× Spot, 5× Futuros, 30× Forex)."
+        )
+        self._spin_paper_leverage.valueChanged.connect(self._on_broker_values_edited)
+        broker_row2.addWidget(self._spin_paper_leverage)
+
+        broker_row2.addWidget(QLabel("Mín. orden:"))
+        self._spin_paper_min_notional = QDoubleSpinBox()
+        self._spin_paper_min_notional.setRange(1.0, 1_000.0)
+        self._spin_paper_min_notional.setDecimals(2)
+        self._spin_paper_min_notional.setSingleStep(1.0)
+        self._spin_paper_min_notional.setPrefix("$")
+        self._spin_paper_min_notional.setToolTip(
+            "Tamaño nocional mínimo exigido por el broker (ej. $5 Binance Futuros, $10 Spot)."
+        )
+        self._spin_paper_min_notional.valueChanged.connect(self._on_broker_values_edited)
+        broker_row2.addWidget(self._spin_paper_min_notional)
+
+        broker_row2.addWidget(QLabel("SL mín.:"))
+        self._spin_paper_min_sl_pct = QDoubleSpinBox()
+        self._spin_paper_min_sl_pct.setRange(0.02, 5.0)
+        self._spin_paper_min_sl_pct.setDecimals(2)
+        self._spin_paper_min_sl_pct.setSingleStep(0.05)
+        self._spin_paper_min_sl_pct.setSuffix(" %")
+        self._spin_paper_min_sl_pct.setToolTip(
+            "Distancia mínima realista de Stop Loss respecto al precio de entrada (evita stops imposibles)."
+        )
+        self._spin_paper_min_sl_pct.valueChanged.connect(self._on_broker_values_edited)
+        broker_row2.addWidget(self._spin_paper_min_sl_pct)
+        broker_row2.addStretch(1)
+        sec_auto_lay.addLayout(broker_row2)
+
         # Fila 4: Comisiones/Spread reales en Paper + Filtro Anti-Fricción en Auto
         friction_row = QHBoxLayout()
         friction_row.setSpacing(10)
@@ -674,6 +739,12 @@ class SettingsWidget(QWidget):
             self._spin_paper_trail_atr.setValue(clean.paper_auto_trailing_atr_mult)
             self._spin_paper_balance.setValue(clean.paper_initial_balance)
             self._spin_paper_risk.setValue(clean.paper_risk_per_trade_pct)
+            self._spin_paper_leverage.setValue(clean.paper_max_leverage)
+            self._chk_paper_allow_short.setChecked(clean.paper_allow_short)
+            self._spin_paper_min_notional.setValue(clean.paper_min_notional_usd)
+            self._spin_paper_min_sl_pct.setValue(clean.paper_min_sl_pct)
+            idx_bp = self._cmb_broker_profile.findData(clean.paper_broker_profile)
+            self._cmb_broker_profile.setCurrentIndex(idx_bp if idx_bp >= 0 else 3)
             self._update_preset_checks(clean.font_size)
         finally:
             self._building = prev_building
@@ -715,6 +786,11 @@ class SettingsWidget(QWidget):
             paper_initial_balance=self._spin_paper_balance.value(),
             paper_current_balance=self._base_prefs.paper_current_balance,
             paper_risk_per_trade_pct=self._spin_paper_risk.value(),
+            paper_broker_profile=str(self._cmb_broker_profile.currentData() or "custom"),
+            paper_max_leverage=self._spin_paper_leverage.value(),
+            paper_allow_short=self._chk_paper_allow_short.isChecked(),
+            paper_min_notional_usd=self._spin_paper_min_notional.value(),
+            paper_min_sl_pct=self._spin_paper_min_sl_pct.value(),
         ).normalized()
 
     def _update_preset_checks(self, px: int) -> None:
@@ -755,6 +831,53 @@ class SettingsWidget(QWidget):
             self._building = False
             self._emit_live()
 
+    def _on_broker_profile_changed(self) -> None:
+        if self._building:
+            return
+        from trader.domain.trading.broker_rules import profile_spec_for
+
+        pid = str(self._cmb_broker_profile.currentData() or "custom")
+        spec = profile_spec_for(pid)
+        if spec is None:
+            self._emit_live()
+            return
+        self._building = True
+        try:
+            self._spin_paper_fee_bps.setValue(spec.fee_bps_per_side)
+            self._spin_paper_spread_bps.setValue(spec.spread_bps)
+            self._spin_paper_leverage.setValue(spec.max_leverage)
+            self._chk_paper_allow_short.setChecked(spec.allow_short)
+            self._spin_paper_min_notional.setValue(spec.min_notional_usd)
+            self._spin_paper_min_sl_pct.setValue(spec.min_sl_pct)
+            self._sync_fee_profile_combo(spec.fee_bps_per_side, spec.spread_bps)
+        finally:
+            self._building = False
+        self._emit_live()
+
+    def _on_broker_values_edited(self) -> None:
+        if self._building:
+            return
+        from trader.domain.trading.broker_rules import BROKER_PROFILES
+
+        matched = "custom"
+        for pid, spec in BROKER_PROFILES.items():
+            if (
+                abs(self._spin_paper_fee_bps.value() - spec.fee_bps_per_side) < 1e-6
+                and abs(self._spin_paper_spread_bps.value() - spec.spread_bps) < 1e-6
+                and abs(self._spin_paper_leverage.value() - spec.max_leverage) < 1e-6
+                and self._chk_paper_allow_short.isChecked() == spec.allow_short
+                and abs(self._spin_paper_min_notional.value() - spec.min_notional_usd) < 1e-6
+                and abs(self._spin_paper_min_sl_pct.value() - spec.min_sl_pct) < 1e-6
+            ):
+                matched = pid
+                break
+        self._cmb_broker_profile.blockSignals(True)
+        idx = self._cmb_broker_profile.findData(matched)
+        if idx >= 0:
+            self._cmb_broker_profile.setCurrentIndex(idx)
+        self._cmb_broker_profile.blockSignals(False)
+        self._emit_live()
+
     def _on_fee_values_edited(self) -> None:
         if self._building:
             return
@@ -762,7 +885,7 @@ class SettingsWidget(QWidget):
             self._spin_paper_fee_bps.value(),
             self._spin_paper_spread_bps.value(),
         )
-        self._emit_live()
+        self._on_broker_values_edited()
 
     def _on_opacity_changed(self) -> None:
         self._lbl_ov_pct.setText(f"{self._slider_ov_opacity.value()}%")

@@ -162,6 +162,11 @@ class UiPreferences:
     paper_initial_balance: float = 10_000.0
     paper_current_balance: float | None = None
     paper_risk_per_trade_pct: float = 1.0
+    paper_broker_profile: str = "crypto_futures"
+    paper_max_leverage: float = 5.0
+    paper_allow_short: bool = True
+    paper_min_notional_usd: float = 5.0
+    paper_min_sl_pct: float = 0.15
     paper_fee_bps_per_side: float = 10.0
     paper_spread_bps: float = 2.0
     paper_auto_breakeven_enabled: bool = True
@@ -252,6 +257,15 @@ class UiPreferences:
                 else round(max(0.0, min(10_000_000.0, float(self.paper_current_balance))), 4)
             ),
             paper_risk_per_trade_pct=max(0.1, min(25.0, float(self.paper_risk_per_trade_pct))),
+            paper_broker_profile=(
+                self.paper_broker_profile
+                if self.paper_broker_profile in ("crypto_futures", "crypto_spot", "forex_cfd", "custom")
+                else "custom"
+            ),
+            paper_max_leverage=max(1.0, min(100.0, float(self.paper_max_leverage))),
+            paper_allow_short=bool(self.paper_allow_short),
+            paper_min_notional_usd=max(1.0, min(1_000.0, float(self.paper_min_notional_usd))),
+            paper_min_sl_pct=max(0.02, min(5.0, float(self.paper_min_sl_pct))),
             paper_fee_bps_per_side=max(0.0, min(50.0, float(self.paper_fee_bps_per_side))),
             paper_spread_bps=max(0.0, min(30.0, float(self.paper_spread_bps))),
             paper_auto_breakeven_enabled=bool(self.paper_auto_breakeven_enabled),
@@ -391,6 +405,21 @@ def load_ui_preferences(path: Path) -> UiPreferences:
             ),
             paper_risk_per_trade_pct=float(
                 raw.get("paper_risk_per_trade_pct", defaults.paper_risk_per_trade_pct)
+            ),
+            paper_broker_profile=str(
+                raw.get("paper_broker_profile", defaults.paper_broker_profile)
+            ),
+            paper_max_leverage=float(
+                raw.get("paper_max_leverage", defaults.paper_max_leverage)
+            ),
+            paper_allow_short=bool(
+                raw.get("paper_allow_short", defaults.paper_allow_short)
+            ),
+            paper_min_notional_usd=float(
+                raw.get("paper_min_notional_usd", defaults.paper_min_notional_usd)
+            ),
+            paper_min_sl_pct=float(
+                raw.get("paper_min_sl_pct", defaults.paper_min_sl_pct)
             ),
             paper_fee_bps_per_side=float(
                 raw.get("paper_fee_bps_per_side", defaults.paper_fee_bps_per_side)

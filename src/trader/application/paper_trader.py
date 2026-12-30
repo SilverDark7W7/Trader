@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from trader.application.journal_service import JournalService
 from trader.domain.events import (
+    AutoPilotSignalSkipped,
     CandleUpdated,
     PaperPositionUpdated,
     PaperTradeClosed,
@@ -25,6 +26,14 @@ from trader.domain.journal.levels import (
 )
 from trader.domain.journal.metrics import compute_friction_r
 from trader.domain.models import Candle, MarketType, Side, TradeRecord
+from trader.domain.trading.broker_rules import (
+    BROKER_PROFILES,
+    BrokerAccountRules,
+    InstrumentSpec,
+    OrderValidationResult,
+    default_instrument_spec,
+    validate_and_size_order,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +44,11 @@ class PaperAccountConfig:
     auto_execute_signals: bool = True
     fee_bps_per_side: float = 0.0
     spread_bps: float = 0.0
+    broker_profile: str = "crypto_futures"
+    max_leverage: float = 5.0
+    allow_short: bool = True
+    min_notional_usd: float = 5.0
+    min_sl_pct: float = 0.15
     auto_breakeven_enabled: bool = False
     auto_breakeven_trigger_r: float = 1.2
     auto_trailing_enabled: bool = False
@@ -50,6 +64,9 @@ class _PaperPosition:
     worst_price: float = 0.0
     best_price: float = 0.0
     breakeven_applied: bool = False
+    quantity: float = 0.0
+    notional_usd: float = 0.0
+    margin_used: float = 0.0
 
     def update_excursions(self, high: float, low: float) -> None:
         if self.trade.side is Side.BUY:
@@ -87,10 +104,70 @@ class PaperTrader:
         )
         self._open_positions: dict[str, _PaperPosition] = {}
         self._last_ctx_by_symbol: dict[str, StrategyContextUpdated] = {}
+        self.last_rejection_reason: str = ""
 
     @property
     def open_positions(self) -> dict[str, TradeRecord]:
         return {sym: pos.trade for sym, pos in self._open_positions.items()}
+
+    @property
+    def used_margin(self) -> float:
+        """Margen total actualmente reservado por todas las posiciones abiertas."""
+        return round(sum(max(0.0, pos.margin_used) for pos in self._open_positions.values()), 6)
+
+    @property
+    def free_margin(self) -> float:
+        """Margen libre disponible para nuevas órdenes."""
+        return max(0.0, round(self.balance - self.used_margin, 6))
+
+    def _effective_broker_rules(self, market: MarketType) -> BrokerAccountRules:
+        if market is MarketType.FOREX and self._cfg.broker_profile != "forex_cfd":
+            fx_prof = BROKER_PROFILES["forex_cfd"]
+            return BrokerAccountRules(
+                max_leverage=fx_prof.max_leverage,
+                allow_short=fx_prof.allow_short,
+                min_notional_usd=fx_prof.min_notional_usd,
+                min_sl_pct=fx_prof.min_sl_pct,
+            )
+        return BrokerAccountRules(
+            max_leverage=self._cfg.max_leverage,
+            allow_short=self._cfg.allow_short,
+            min_notional_usd=self._cfg.min_notional_usd,
+            min_sl_pct=self._cfg.min_sl_pct,
+        )
+
+    def validate_order(
+        self,
+        *,
+        market: MarketType,
+        symbol: str,
+        side: Side,
+        entry_price: float,
+        stop_loss: float,
+        take_profit: float,
+        risk_multiplier: float = 1.0,
+        spec: InstrumentSpec | None = None,
+    ) -> OrderValidationResult:
+        """Valida y normaliza una orden Paper bajo reglas reales de broker (O(1), < 1 µs)."""
+        rules = self._effective_broker_rules(market)
+        inst = spec or default_instrument_spec(
+            symbol,
+            market,
+            reference_price=entry_price,
+            min_notional_override=rules.min_notional_usd,
+        )
+        return validate_and_size_order(
+            equity=self.balance,
+            free_margin=self.free_margin,
+            risk_pct=self._cfg.risk_per_trade_pct,
+            side=side,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            rules=rules,
+            spec=inst,
+            risk_multiplier=risk_multiplier,
+        )
 
     def _effective_friction_bps(self, market: MarketType) -> tuple[float, float]:
         """En Cripto aplica fee_bps_per_side + spread_bps; en Forex solo spread_bps (0 fee Spot)."""
@@ -173,6 +250,15 @@ class PaperTrader:
                         continue
 
                 orig_sl = float(t.indicators_snapshot.get("original_sl", t.stop_loss))
+                saved_qty = float(t.indicators_snapshot.get("broker_qty", 0.0))
+                saved_notional = float(t.indicators_snapshot.get("broker_notional_usd", 0.0))
+                saved_margin = float(t.indicators_snapshot.get("broker_margin_usd", 0.0))
+                if saved_margin <= 0.0 and t.entry_price > 0.0 and abs(t.entry_price - orig_sl) > 1e-12:
+                    sl_pct = abs(t.entry_price - orig_sl) / t.entry_price
+                    max_lev = max(1.0, self._effective_broker_rules(t.market).max_leverage)
+                    est_notional = min(risk_amount / sl_pct, max(0.0, self.free_margin) * max_lev)
+                    saved_notional = est_notional
+                    saved_margin = est_notional / max_lev
                 self._open_positions[sym] = _PaperPosition(
                     trade=t,
                     risk_amount=risk_amount,
@@ -183,6 +269,9 @@ class PaperTrader:
                         (t.side is Side.BUY and t.stop_loss >= t.entry_price)
                         or (t.side is Side.SELL and t.stop_loss <= t.entry_price)
                     ),
+                    quantity=saved_qty,
+                    notional_usd=saved_notional,
+                    margin_used=saved_margin,
                 )
         return closed_offline
 
@@ -250,13 +339,18 @@ class PaperTrader:
         reset_balance: bool = False,
         fee_bps_per_side: float | None = None,
         spread_bps: float | None = None,
+        broker_profile: str | None = None,
+        max_leverage: float | None = None,
+        allow_short: bool | None = None,
+        min_notional_usd: float | None = None,
+        min_sl_pct: float | None = None,
         auto_breakeven_enabled: bool | None = None,
         auto_breakeven_trigger_r: float | None = None,
         auto_trailing_enabled: bool | None = None,
         auto_trailing_trigger_r: float | None = None,
         auto_trailing_atr_mult: float | None = None,
     ) -> None:
-        """Actualiza capital virtual, fricción y gestión autónoma (Auto-BE/Trailing) en Paper."""
+        """Actualiza capital virtual, reglas de broker, fricción y gestión autónoma en Paper."""
         bal = max(10.0, min(10_000_000.0, float(initial_balance)))
         risk = max(0.1, min(25.0, float(risk_per_trade_pct)))
         self._cfg = PaperAccountConfig(
@@ -272,6 +366,31 @@ class PaperTrader:
                 self._cfg.spread_bps
                 if spread_bps is None
                 else max(0.0, min(30.0, float(spread_bps)))
+            ),
+            broker_profile=(
+                self._cfg.broker_profile
+                if broker_profile is None
+                else str(broker_profile)
+            ),
+            max_leverage=(
+                self._cfg.max_leverage
+                if max_leverage is None
+                else max(1.0, min(100.0, float(max_leverage)))
+            ),
+            allow_short=(
+                self._cfg.allow_short
+                if allow_short is None
+                else bool(allow_short)
+            ),
+            min_notional_usd=(
+                self._cfg.min_notional_usd
+                if min_notional_usd is None
+                else max(1.0, min(1_000.0, float(min_notional_usd)))
+            ),
+            min_sl_pct=(
+                self._cfg.min_sl_pct
+                if min_sl_pct is None
+                else max(0.02, min(5.0, float(min_sl_pct)))
             ),
             auto_breakeven_enabled=(
                 self._cfg.auto_breakeven_enabled
@@ -313,28 +432,57 @@ class PaperTrader:
         stop_loss: float,
         take_profit: float,
         indicators_snapshot: dict[str, float] | None = None,
-    ) -> TradeRecord:
+        spec: InstrumentSpec | None = None,
+    ) -> TradeRecord | None:
         sym = symbol.upper()
-        risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0)
+        val = self.validate_order(
+            market=market,
+            symbol=sym,
+            side=side,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            spec=spec,
+        )
+        if not val.accepted:
+            self.last_rejection_reason = val.reason
+            self._publish(
+                AutoPilotSignalSkipped(
+                    symbol=sym,
+                    timeframe=timeframe,
+                    reason=val.reason,
+                    open_count=len(self._open_positions),
+                    max_open=max(1, len(self._open_positions)),
+                    category="broker",
+                )
+            )
+            return None
+        self.last_rejection_reason = ""
         ind = dict(indicators_snapshot or {})
-        ind.setdefault("original_sl", stop_loss)
+        ind["original_sl"] = val.stop_loss
+        ind["broker_qty"] = val.quantity
+        ind["broker_notional_usd"] = val.notional_usd
+        ind["broker_margin_usd"] = val.margin_required_usd
         trade = self._journal.open_trade(
             market=market,
             symbol=sym,
             timeframe=timeframe,
             side=side,
-            entry_price=entry_price,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
+            entry_price=val.entry_price,
+            stop_loss=val.stop_loss,
+            take_profit=val.take_profit,
             origin="paper_manual",
             indicators_snapshot=ind,
         )
         self._open_positions[sym] = _PaperPosition(
             trade=trade,
-            risk_amount=risk_amount,
-            original_sl=stop_loss,
-            worst_price=entry_price,
-            best_price=entry_price,
+            risk_amount=val.effective_risk_usd,
+            original_sl=val.stop_loss,
+            worst_price=val.entry_price,
+            best_price=val.entry_price,
+            quantity=val.quantity,
+            notional_usd=val.notional_usd,
+            margin_used=val.margin_required_usd,
         )
         self._publish(
             PaperPositionUpdated(
@@ -360,21 +508,37 @@ class PaperTrader:
         regime: str = "",
         mtf_trend: str = "",
         mtf_aligned: bool | None = None,
-    ) -> TradeRecord:
-        """Abre una operación 100% simulada decidida por AutoPilotService (Solo Paper)."""
+        spec: InstrumentSpec | None = None,
+    ) -> TradeRecord | None:
+        """Abre una operación 100% simulada decidida por AutoPilotService (validada por reglas de broker)."""
         sym = symbol.upper()
-        mult = max(0.25, min(1.5, float(risk_multiplier)))
-        risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0) * mult
+        val = self.validate_order(
+            market=self.market,
+            symbol=sym,
+            side=side,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            risk_multiplier=risk_multiplier,
+            spec=spec,
+        )
+        if not val.accepted:
+            self.last_rejection_reason = val.reason
+            return None
+        self.last_rejection_reason = ""
         ind = dict(indicators_snapshot or {})
-        ind.setdefault("original_sl", stop_loss)
+        ind["original_sl"] = val.stop_loss
+        ind["broker_qty"] = val.quantity
+        ind["broker_notional_usd"] = val.notional_usd
+        ind["broker_margin_usd"] = val.margin_required_usd
         trade = self._journal.open_trade(
             market=self.market,
             symbol=sym,
             timeframe=timeframe,
             side=side,
-            entry_price=entry_price,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
+            entry_price=val.entry_price,
+            stop_loss=val.stop_loss,
+            take_profit=val.take_profit,
             origin="paper_signal",
             indicators_snapshot=ind,
             strategy_group_id=strategy_group_id,
@@ -384,10 +548,13 @@ class PaperTrader:
         )
         self._open_positions[sym] = _PaperPosition(
             trade=trade,
-            risk_amount=risk_amount,
-            original_sl=stop_loss,
-            worst_price=entry_price,
-            best_price=entry_price,
+            risk_amount=val.effective_risk_usd,
+            original_sl=val.stop_loss,
+            worst_price=val.entry_price,
+            best_price=val.entry_price,
+            quantity=val.quantity,
+            notional_usd=val.notional_usd,
+            margin_used=val.margin_required_usd,
         )
         self._publish(
             PaperPositionUpdated(
@@ -538,6 +705,9 @@ class PaperTrader:
                     worst_price=pos.worst_price,
                     best_price=pos.best_price,
                     breakeven_applied=pos.breakeven_applied,
+                    quantity=pos.quantity,
+                    notional_usd=pos.notional_usd,
+                    margin_used=pos.margin_used,
                 )
             return
 
@@ -554,18 +724,42 @@ class PaperTrader:
             tp = sig.indicators.get("target_suggest")
             if sl is None or tp is None:
                 return
-            risk_amount = self.balance * (self._cfg.risk_per_trade_pct / 100.0)
+            val = self.validate_order(
+                market=self.market,
+                symbol=sym,
+                side=sig.side,
+                entry_price=sig.price,
+                stop_loss=sl,
+                take_profit=tp,
+            )
+            if not val.accepted:
+                self.last_rejection_reason = val.reason
+                self._publish(
+                    AutoPilotSignalSkipped(
+                        symbol=sym,
+                        timeframe=sig.timeframe,
+                        reason=val.reason,
+                        open_count=len(self._open_positions),
+                        max_open=max(1, len(self._open_positions)),
+                        category="broker",
+                    )
+                )
+                return
+            self.last_rejection_reason = ""
             ctx = self._last_ctx_by_symbol.get(sym)
             ind = dict(sig.indicators)
-            ind.setdefault("original_sl", sl)
+            ind["original_sl"] = val.stop_loss
+            ind["broker_qty"] = val.quantity
+            ind["broker_notional_usd"] = val.notional_usd
+            ind["broker_margin_usd"] = val.margin_required_usd
             trade = self._journal.open_trade(
                 market=self.market,
                 symbol=sym,
                 timeframe=sig.timeframe,
                 side=sig.side,
-                entry_price=sig.price,
-                stop_loss=sl,
-                take_profit=tp,
+                entry_price=val.entry_price,
+                stop_loss=val.stop_loss,
+                take_profit=val.take_profit,
                 origin="paper_signal",
                 indicators_snapshot=ind,
                 strategy_group_id=ctx.group_id if ctx is not None else "",
@@ -575,10 +769,13 @@ class PaperTrader:
             )
             self._open_positions[sym] = _PaperPosition(
                 trade=trade,
-                risk_amount=risk_amount,
-                original_sl=sl,
-                worst_price=sig.price,
-                best_price=sig.price,
+                risk_amount=val.effective_risk_usd,
+                original_sl=val.stop_loss,
+                worst_price=val.entry_price,
+                best_price=val.entry_price,
+                quantity=val.quantity,
+                notional_usd=val.notional_usd,
+                margin_used=val.margin_required_usd,
             )
             self._publish(
                 PaperPositionUpdated(

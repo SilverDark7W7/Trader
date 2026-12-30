@@ -1933,3 +1933,52 @@ def test_journal_widget_cognitive_tabs_and_explicit_button_feedback(tmp_path: Pa
         ms = dash.minimumSizeHint()
         assert ms.width() <= 1150 and ms.height() <= 600
         dash.close()
+
+
+def test_mejora0b_broker_profile_settings_alerts_and_min_size() -> None:
+    """Mejora 0B UI: perfiles reales de broker en SettingsWidget, alerta AUTO BROKER y minSize a 22px."""
+    from trader.config import UiPreferences
+    from trader.domain.events import AutoPilotSignalSkipped
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m", "15m"])
+    sw = dash._settings_widget
+
+    # Seleccionar Crypto Spot -> aplica 1x, allow_short=False, min $10, 10+2 bps
+    idx_spot = sw._cmb_broker_profile.findData("crypto_spot")
+    assert idx_spot >= 0
+    sw._cmb_broker_profile.setCurrentIndex(idx_spot)
+    p_spot = sw.current_preferences()
+    assert p_spot.paper_broker_profile == "crypto_spot"
+    assert p_spot.paper_max_leverage == 1.0
+    assert p_spot.paper_allow_short is False
+    assert p_spot.paper_min_notional_usd == 10.0
+    assert p_spot.paper_fee_bps_per_side == 10.0
+
+    # Seleccionar Crypto Futuros -> aplica 5x, allow_short=True, min $5, 5+2 bps
+    idx_fut = sw._cmb_broker_profile.findData("crypto_futures")
+    assert idx_fut >= 0
+    sw._cmb_broker_profile.setCurrentIndex(idx_fut)
+    p_fut = sw.current_preferences()
+    assert p_fut.paper_max_leverage == 5.0
+    assert p_fut.paper_allow_short is True
+    assert p_fut.paper_min_notional_usd == 5.0
+    assert p_fut.paper_fee_bps_per_side == 5.0
+
+    # Alerta AUTO BROKER en ViewModel
+    vm.on_event(
+        AutoPilotSignalSkipped(
+            symbol="SOLUSDT",
+            timeframe="15m",
+            reason="AUTO BROKER · Orden rechazada: margen insuficiente",
+            category="broker",
+        )
+    )
+    assert any("AUTO BROKER" in a.label for a in vm.alerts)
+
+    # Invariante X11/Windows intacto a 22px
+    dash.apply_preferences(UiPreferences(font_size=22))
+    ms = dash.minimumSizeHint()
+    assert ms.width() <= 1150 and ms.height() <= 600
+    dash.close()

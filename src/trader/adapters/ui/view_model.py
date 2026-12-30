@@ -683,6 +683,8 @@ class MarketViewModel(QObject):
                 lbl = "AUTO CORRELACIÓN"
             elif cat == "cooldown":
                 lbl = "AUTO COOLDOWN"
+            elif cat == "broker":
+                lbl = "AUTO BROKER"
             else:
                 lbl = f"AUTO CUPO ({event.open_count}/{event.max_open})"
             self._add_alert(

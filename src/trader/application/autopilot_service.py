@@ -529,10 +529,7 @@ class AutoPilotService:
                 return
 
             if decision.allow_entry and decision.action == "EXECUTE_PAPER":
-                with self._lock:
-                    self._state.idle_symbol = sym
-                    self._state.idle_closed_candles = 0
-                self._paper.open_autopilot_trade(
+                opened = self._paper.open_autopilot_trade(
                     symbol=sym,
                     timeframe=sig.timeframe,
                     side=sig.side,
@@ -546,6 +543,42 @@ class AutoPilotService:
                     mtf_trend=ctx.mtf_direction if ctx is not None else "",
                     mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
                 )
+                if opened is None:
+                    # Regla de broker rechazó la orden -> alerta clara + Modo Sombra (no perder estadística)
+                    broker_reason = self._paper.last_rejection_reason or "BROKER: orden rechazada"
+                    skip_msg = f"AUTO BROKER · Orden rechazada ({sym}): {broker_reason}"
+                    ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
+                    self._shadow.record_rejected(
+                        symbol=sym,
+                        timeframe=sig.timeframe,
+                        strategy_group_id=gid,
+                        side=sig.side,
+                        entry_price=sig.price,
+                        stop_loss=decision.stop_loss,
+                        take_profit=decision.take_profit,
+                        probability_tp=score.probability_tp,
+                        rejection_reason=skip_msg,
+                        regime=ctx.regime if ctx is not None else "",
+                        session=classify_market_session(ts_dt),
+                        mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
+                        opened_at=ts_dt,
+                    )
+                    self._publish(
+                        AutoPilotSignalSkipped(
+                            symbol=sym,
+                            timeframe=sig.timeframe,
+                            reason=skip_msg,
+                            open_count=open_total,
+                            max_open=max(1, int(cfg.max_open_positions)),
+                            category="broker",
+                        )
+                    )
+                    self._on_note(skip_msg)
+                    return
+
+                with self._lock:
+                    self._state.idle_symbol = sym
+                    self._state.idle_closed_candles = 0
                 self._on_note(f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}")
                 # La operación recién abierta queda vigilada en 2º plano (OpenPositionsPricePoller):
                 # si todavía queda cupo global libre, buscar de inmediato otro par libre operable.
