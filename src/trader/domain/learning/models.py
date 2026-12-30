@@ -186,7 +186,7 @@ class AutoPilotConfig:
     min_probability: float = 0.52
     max_consecutive_losses: int = 3
     allow_playbook_switch: bool = True
-    hysteresis_candles: int = 3
+    hysteresis_candles: int = 2
     max_open_positions: int = 3
 
 

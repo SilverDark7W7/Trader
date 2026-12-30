@@ -1569,3 +1569,178 @@ def test_phase4_ui_autopilot_criterio_ia_learning_tab_settings_and_min_size(tmp_
             assert ms.width() <= 1150, f"Ancho mínimo excedido ({ms.width()}) con {big_px}px"
             assert ms.height() <= 600, f"Alto mínimo excedido ({ms.height()}) con {big_px}px"
         dash.close()
+
+
+def test_five_clarity_adjustments_auto_banner_alerts_playbook_pills_and_crossed_levels() -> None:
+    """Verifica los 5 ajustes de claridad: banner Auto, alerta AUTO CAMBIO, confirm_candles, 4 cajitas y Sug. SL/TP."""
+    from datetime import UTC, datetime
+
+    from trader.config import UiPreferences
+    from trader.domain.events import (
+        AutoPilotGroupSwitched,
+        AutoPilotStateChanged,
+        AutoPilotSwitchProgress,
+        StrategyContextUpdated,
+        TradeRecorded,
+    )
+    from trader.domain.models import TradeRecord
+    from trader.domain.strategies.protocol import StrategyRole, StrategyVote
+
+    _ensure_app()
+    vm = MarketViewModel("ETHUSDT", "15m")
+    candles = [_candle(i, 1_550.0 + i * 0.2) for i in range(60)]
+    vm.load_history("ETHUSDT", "15m", candles)
+    dash = DashboardWindow(vm, ["BTCUSDT", "ETHUSDT"], ["1m", "5m", "15m", "1h", "4h"])
+
+    # Cambio 3: control auto_playbook_confirm_candles (1..5) en SettingsWidget
+    p_in = UiPreferences(auto_playbook_confirm_candles=4)
+    dash._settings_widget.load_preferences(p_in)
+    assert dash._settings_widget._spin_auto_confirm_candles.value() == 4
+    assert dash._settings_widget.current_preferences().auto_playbook_confirm_candles == 4
+
+    # Cambio 4: micro-etiqueta de estilo y 4 cajitas coherentes con Cazador de Rangos (3/4)
+    dash.set_active_group("cazador_rangos")
+    assert dash._lbl_group_style.text() == "Reversión (contra-extremo)"
+    votes_3_of_4 = (
+        StrategyVote("range_adx_filter", StrategyRole.FILTER, Side.SELL, True, 1, 1, "ADX 16.0 < 20 (rango)", short_label="Rango ADX"),
+        StrategyVote("bollinger_touch", StrategyRole.SETUP, Side.SELL, True, 1, 1, "Toque banda extrema Bollinger", short_label="Banda BB"),
+        StrategyVote("rsi_extreme", StrategyRole.TRIGGER, Side.SELL, True, 1, 1, "RSI extremo (72.4)", short_label="RSI Extremo"),
+        StrategyVote("band_reentry", StrategyRole.TRIGGER, None, False, 0, 1, "Cierre de regreso dentro de banda", short_label="Regreso BB"),
+    )
+    vm.signal = SignalSnapshot(
+        symbol="ETHUSDT",
+        timeframe="15m",
+        stage=SignalStage.PREPARING,
+        side=Side.SELL,
+        confluences=3,
+        max_confluences=4,
+        price=1_559.52,
+        timestamp_ms=1_700_000_000_000,
+        indicators={"stop_suggest": 1_567.25, "target_suggest": 1_544.69},
+    )
+    ctx_range = StrategyContextUpdated(
+        symbol="ETHUSDT",
+        timeframe="15m",
+        group_id="cazador_rangos",
+        regime="trending",
+        regime_reason="Tendencia iniciando",
+        mtf_timeframe="4h",
+        mtf_direction="alcista",
+        mtf_aligned=False,
+        recommendation_status="no_recomendado",
+        recommendation_reason="Rango roto",
+        recommended_group_id="impulso_rapido",
+        mentor_message="Precio extendido en extremo: espera cierre volviendo hacia dentro de la banda.",
+        votes=votes_3_of_4,
+        is_candle_closed=True,
+    )
+    vm.on_event(ctx_range)
+    dash.refresh_state()
+
+    # Exactamente 3 cajitas verdes y 1 pendiente con las etiquetas de Cazador de Rangos
+    pills = (dash._pill_trend, dash._pill_rsi, dash._pill_price, dash._pill_vol)
+    assert [p.text() for p in pills] == ["Rango ADX", "Banda BB", "RSI Extremo", "Regreso BB"]
+    assert sum(1 for p in pills if p._passed) == 3
+    assert pills[3]._passed is False
+
+    # Verificar micro-etiquetas de todos los playbooks núcleo
+    dash.set_active_group("impulso_rapido")
+    assert dash._lbl_group_style.text() == "Tendencia"
+    dash.set_active_group("ruptura_volatilidad")
+    assert dash._lbl_group_style.text() == "Ruptura"
+    dash.set_active_group("flujo_intradia_vwap")
+    assert dash._lbl_group_style.text() == "Intradía"
+    dash.set_active_group("cazador_rangos")
+    vm.on_event(ctx_range)
+
+    # Cambio 1: Banner manual cuando Auto está OFF vs Banner de progreso cuando Auto está ACTIVO
+    dash.refresh_state()
+    assert not dash._regime_banner.isHidden()
+    assert "se recomienda cambiar" in dash._lbl_regime_suggest.text()
+    assert dash._btn_accept_suggest.text() == "Cambiar"
+
+    # Encender Auto + emitir progreso vela 1/2
+    vm.on_event(AutoPilotStateChanged(enabled=True, braked=False, reason="Auto activo"))
+    vm.on_event(
+        AutoPilotSwitchProgress(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            target_group_id="impulso_rapido",
+            target_group_name="Impulso Rápido (EMA + RSI)",
+            regime="trending",
+            streak=1,
+            required_candles=2,
+            blocked_by_open_position=False,
+        )
+    )
+    dash.refresh_state()
+    assert "Auto: confirmando cambio a 'Impulso Rápido" in dash._lbl_regime_suggest.text()
+    assert "vela 1/2 cerrada" in dash._lbl_regime_suggest.text()
+    assert dash._btn_accept_suggest.text() == "Cambiar ya"
+
+    # Con operación abierta bloqueando la rotación
+    vm.on_event(
+        AutoPilotSwitchProgress(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            target_group_id="impulso_rapido",
+            target_group_name="Impulso Rápido (EMA + RSI)",
+            regime="trending",
+            streak=0,
+            required_candles=2,
+            blocked_by_open_position=True,
+        )
+    )
+    dash.refresh_state()
+    assert "esperando cierre de operación abierta" in dash._lbl_regime_suggest.text()
+
+    # Cambio 2: Al producirse AutoPilotGroupSwitched, registra en Alertas y conserva mensaje en barra de estado
+    status_msgs: list[str] = []
+    vm.status_message.connect(status_msgs.append)
+    vm.on_event(
+        AutoPilotGroupSwitched(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            previous_group_id="cazador_rangos",
+            new_group_id="impulso_rapido",
+            new_group_name="Impulso Rápido (EMA + RSI)",
+            reason="2 velas cerradas en régimen TRENDING (temporalidad 15m fija).",
+        )
+    )
+    assert any("AUTO CAMBIO · Impulso Rápido" in a.label for a in vm.alerts)
+    assert any("AUTO CAMBIO · Impulso Rápido" in m for m in status_msgs)
+
+    # Cambio 5: Ocultar Sug. SL / Sug. TP en PREPARANDO cuando el precio intravela cruza el nivel
+    chart = dash._chart
+    # Venta sugerida: entrada 1559.52, SL 1567.25, TP 1544.69 -> con precio 1560.0 (dentro) SÍ se muestran
+    chart.set_price_levels(1_559.52, 1_567.25, 1_544.69, is_position=False, live_price=1_560.0)
+    assert chart._sl_line.isVisible() and chart._tp_line.isVisible()
+    # Si el precio intravela salta a 1573.21 (cruzó Sug. SL 1567.25) -> se ocultan temporalmente
+    chart.set_price_levels(1_559.52, 1_567.25, 1_544.69, is_position=False, live_price=1_573.21)
+    assert not chart._sl_line.isVisible() and not chart._tp_line.isVisible() and not chart._entry_line.isVisible()
+    # Pero con posición ABIERTA (is_position=True), MI SL / MI TP SIEMPRE siguen visibles y estáticos (movable=False)
+    vm.on_event(
+        TradeRecorded(
+            trade=TradeRecord(
+                trade_id="open-pos-1",
+                market=MarketType.CRYPTO,
+                symbol="ETHUSDT",
+                timeframe="15m",
+                side=Side.SELL,
+                origin="paper_signal",
+                opened_at=datetime.now(UTC),
+                entry_price=1_559.52,
+                stop_loss=1_567.25,
+                take_profit=1_544.69,
+            )
+        )
+    )
+    chart.set_price_levels(1_559.52, 1_567.25, 1_544.69, is_position=True, live_price=1_573.21)
+    assert chart._entry_line.isVisible() and chart._sl_line.isVisible() and chart._tp_line.isVisible()
+    assert not chart._sl_line.movable and not chart._tp_line.movable
+
+    # Invariante minimumSizeHint <= 1150x600 a 22px con la nueva micro-etiqueta de estilo
+    dash.apply_preferences(UiPreferences(font_size=22))
+    ms = dash.minimumSizeHint()
+    assert ms.width() <= 1150 and ms.height() <= 600
+    dash.close()

@@ -52,6 +52,7 @@ class StrategyVote:
     take_profit: float | None = None
     volume_mode_note: str = ""
     overlays: tuple[ChartOverlay, ...] = ()
+    short_label: str = ""
 
 
 @dataclass(frozen=True, slots=True)

@@ -182,13 +182,28 @@ class AutoPilotStateChanged:
 
 @dataclass(frozen=True, slots=True)
 class AutoPilotGroupSwitched:
-    """Cambio automático de Playbook en Auto (Solo Paper) tras histéresis de 3 velas."""
+    """Cambio automático de Playbook en Auto (Solo Paper) tras histéresis de N velas."""
 
     symbol: str
     timeframe: str
     previous_group_id: str
     new_group_id: str
     reason: str
+    new_group_name: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class AutoPilotSwitchProgress:
+    """Estado de progreso de rotación automática de Playbook (velas X/Y o espera de cierre)."""
+
+    symbol: str
+    timeframe: str
+    target_group_id: str
+    target_group_name: str
+    regime: str
+    streak: int
+    required_candles: int
+    blocked_by_open_position: bool = False
 
 
 @dataclass(frozen=True, slots=True)

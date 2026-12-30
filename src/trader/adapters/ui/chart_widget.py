@@ -405,6 +405,58 @@ class LiveChartWidget(QWidget):
         if self._candles:
             self.fit_to_candles()
 
+    @staticmethod
+    def _is_suggested_level_crossed(
+        entry: float | None,
+        stop_loss: float | None,
+        take_profit: float | None,
+        live_price: float | None,
+    ) -> bool:
+        """Verifica en O(1) si el precio vivo ya atravesó el Sug. SL o Sug. TP de una pre-alerta."""
+        if live_price is None or live_price <= 0.0:
+            return False
+        if stop_loss is None or stop_loss <= 0.0:
+            return False
+        if take_profit is not None and take_profit > 0.0:
+            is_buy = stop_loss < take_profit
+            if is_buy:
+                return live_price <= stop_loss or live_price >= take_profit
+            return live_price >= stop_loss or live_price <= take_profit
+        if entry is not None and entry > 0.0:
+            if stop_loss < entry:
+                return live_price <= stop_loss
+            if stop_loss > entry:
+                return live_price >= stop_loss
+        return False
+
+    def _apply_levels_visibility(self, live_price: float | None) -> None:
+        entry, stop_loss, take_profit = self._levels
+        if not self._show_levels:
+            for line in (self._entry_line, self._sl_line, self._tp_line):
+                line.hide()
+            return
+        if not self._levels_is_position and self._is_suggested_level_crossed(
+            entry, stop_loss, take_profit, live_price
+        ):
+            for line in (self._entry_line, self._sl_line, self._tp_line):
+                line.hide()
+            return
+
+        if entry is not None and entry > 0:
+            self._entry_line.show()
+        else:
+            self._entry_line.hide()
+
+        if stop_loss is not None and stop_loss > 0:
+            self._sl_line.show()
+        else:
+            self._sl_line.hide()
+
+        if take_profit is not None and take_profit > 0:
+            self._tp_line.show()
+        else:
+            self._tp_line.hide()
+
     def set_price_levels(
         self,
         entry: float | None,
@@ -412,6 +464,7 @@ class LiveChartWidget(QWidget):
         take_profit: float | None,
         *,
         is_position: bool = False,
+        live_price: float | None = None,
     ) -> None:
         """Muestra u oculta las líneas estáticas de Entrada, SL (rojo) y TP (verde) con pens cacheados."""
         self._levels = (entry, stop_loss, take_profit)
@@ -434,23 +487,17 @@ class LiveChartWidget(QWidget):
         if entry is not None and entry > 0:
             self._entry_line.setValue(entry)
             self._entry_line.label.setFormat(f"{prefix_entry} {format_price_label(entry)}")
-            self._entry_line.show()
-        else:
-            self._entry_line.hide()
-
         if stop_loss is not None and stop_loss > 0:
             self._sl_line.setValue(stop_loss)
             self._sl_line.label.setFormat(f"{prefix_sl} {format_price_label(stop_loss)}")
-            self._sl_line.show()
-        else:
-            self._sl_line.hide()
-
         if take_profit is not None and take_profit > 0:
             self._tp_line.setValue(take_profit)
             self._tp_line.label.setFormat(f"{prefix_tp} {format_price_label(take_profit)}")
-            self._tp_line.show()
-        else:
-            self._tp_line.hide()
+
+        ref_price = live_price if live_price is not None else (
+            self._candles[-1].close if self._candles else None
+        )
+        self._apply_levels_visibility(ref_price)
 
     def _apply_bounds(self, candles: Sequence[Candle]) -> None:
         """Restringe el ViewBox alrededor de velas y SL/TP activos (sin aplastar por indicadores lejanos)."""
@@ -821,6 +868,8 @@ class LiveChartWidget(QWidget):
         self._price_line.setValue(last_price)
         self._price_line.label.setFormat(format_price_label(last_price))
         self._price_line.show()
+        if not self._levels_is_position and self._show_levels:
+            self._apply_levels_visibility(last_price)
 
         self._apply_bounds(self._candles)
         if force_focus or not had_candles or series_key != self._last_series_key:

@@ -56,6 +56,7 @@ from trader.domain.engine.rules import EngineParams
 from trader.domain.events import TradeSlTpHit
 from trader.domain.models import LatencyStatus, MarketType, Side, SignalStage
 from trader.domain.regime.classifier import MarketRegime
+from trader.domain.strategies.playbooks import PLAYBOOK_DEFAULT_CONDITIONS, playbook_style_tag
 from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
 from trader.domain.strategies.recommender import (
     GroupMetadata,
@@ -116,6 +117,11 @@ class _RuleBadge(QFrame):
     def set_font_size(self, font_size: int) -> None:
         self._font_size = max(11, font_size - 1)
         self.set_state(self._passed, self._tooltip)
+
+    def set_label(self, name: str) -> None:
+        if name and name != self._name:
+            self._name = name
+            self._text_lbl.setText(name)
 
     def set_state(self, passed: bool, tooltip: str) -> None:
         self._passed = passed
@@ -622,6 +628,17 @@ class DashboardWindow(QMainWindow):
             self._cmb_group.setCurrentIndex(idx_g)
         self._cmb_group.currentIndexChanged.connect(self._on_group_combo_changed)
         chart_hdr.addWidget(self._cmb_group)
+
+        self._lbl_group_style = QLabel(playbook_style_tag(self._vm.active_group_id))
+        self._lbl_group_style.setToolTip(
+            "Naturaleza del Playbook activo: Tendencia, Reversión (contra-extremo), Ruptura o Intradía."
+        )
+        self._lbl_group_style.setStyleSheet(
+            f"color: {TEXT_MUTED}; background-color: rgba(15, 23, 42, 0.85); "
+            f"border: 1px solid {BORDER_SUBTLE}; border-radius: 6px; "
+            "padding: 2px 7px; font-size: 11px; font-weight: 700;"
+        )
+        chart_hdr.addWidget(self._lbl_group_style)
 
         self._lbl_group_rec = QLabel("Recomendado")
         self._lbl_group_rec.setStyleSheet(
@@ -1307,6 +1324,7 @@ class DashboardWindow(QMainWindow):
         if idx >= 0:
             self._cmb_group.setCurrentIndex(idx)
         self._cmb_group.blockSignals(False)
+        self._lbl_group_style.setText(playbook_style_tag(group_id))
         self._strategy_widget.refresh_live()
 
     def set_active_market_context(self, market: MarketType) -> None:
@@ -1614,7 +1632,8 @@ class DashboardWindow(QMainWindow):
         ema_f, ema_s = self._vm.active_emas()
         markers = self._vm.active_markers()
         entry, sl, tp, is_pos = self._vm.active_levels_info()
-        self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
+        live_p = candles[-1].close if candles else self._vm.watchlist_prices.get(self._vm.active_symbol)
+        self._chart.set_price_levels(entry, sl, tp, is_position=is_pos, live_price=live_p)
 
         # Overlays dinámicos del grupo activo (ignorar ctx si pertenece a un grupo/par/TF anterior)
         cfg = self._strategies_catalog.get(self._vm.active_group_id)
@@ -1702,8 +1721,10 @@ class DashboardWindow(QMainWindow):
 
         # Actualizar líneas SL/TP en el gráfico y banner de posición activa
         entry, sl, tp, is_pos = self._vm.active_levels_info()
-        self._chart.set_price_levels(entry, sl, tp, is_position=is_pos)
+        live_p = self._vm.watchlist_prices.get(self._vm.active_symbol)
+        self._chart.set_price_levels(entry, sl, tp, is_position=is_pos, live_price=live_p)
         self._refresh_position_banner()
+        self._lbl_group_style.setText(playbook_style_tag(self._vm.active_group_id))
 
         # Aviso ligero Swing (0 escaneo multi-TF): solo reglas sobre Playbook activo y TF actual
         swing_groups = {"tendencia_institucional", "ruptura_volatilidad"}
@@ -1757,20 +1778,71 @@ class DashboardWindow(QMainWindow):
             else:
                 self._lbl_volume_mode.hide()
 
-            # Sugerencia no intrusiva si el régimen recomienda otro grupo
-            if (
+            # Banner de sugerencia consciente de Auto (Solo Paper)
+            prog = self._vm.autopilot_switch_progress
+            auto_rotating = (
+                self._vm.autopilot_enabled
+                and self._prefs.auto_allow_playbook_switch
+            )
+            has_manual_suggestion = (
                 self._prefs.suggest_regime_switch
                 and ctx.recommendation_status in ("no_recomendado", "cautela")
-                and ctx.recommended_group_id
+                and bool(ctx.recommended_group_id)
                 and ctx.recommended_group_id != ctx.group_id
                 and self._dismissed_suggestion_key != (ctx.regime, ctx.recommended_group_id)
-            ):
+            )
+            has_auto_target = auto_rotating and (
+                (prog is not None and bool(prog.target_group_id) and prog.target_group_id != ctx.group_id)
+                or (
+                    ctx.recommendation_status in ("no_recomendado", "cautela")
+                    and bool(ctx.recommended_group_id)
+                    and ctx.recommended_group_id != ctx.group_id
+                )
+            )
+            if has_auto_target:
+                target_gid = (
+                    prog.target_group_id
+                    if (prog is not None and prog.target_group_id)
+                    else ctx.recommended_group_id
+                )
+                rec_cfg = self._strategies_catalog.get(target_gid)
+                rec_name = (
+                    prog.target_group_name
+                    if (prog is not None and prog.target_group_id == target_gid and prog.target_group_name)
+                    else (rec_cfg.name if rec_cfg is not None else target_gid)
+                )
+                self._suggested_group_id = target_gid
+                blocked_open = (self._vm.active_position is not None) or (
+                    prog is not None and prog.blocked_by_open_position
+                )
+                if blocked_open:
+                    self._lbl_regime_suggest.setText(
+                        f"Auto: esperando cierre de operación abierta para rotar a '{rec_name}'..."
+                    )
+                else:
+                    streak_cur = (
+                        prog.streak
+                        if (prog is not None and prog.target_group_id == target_gid)
+                        else 0
+                    )
+                    req_bars = (
+                        prog.required_candles
+                        if prog is not None
+                        else self._prefs.auto_playbook_confirm_candles
+                    )
+                    self._lbl_regime_suggest.setText(
+                        f"Auto: confirmando cambio a '{rec_name}' (vela {streak_cur}/{req_bars} cerrada)..."
+                    )
+                self._btn_accept_suggest.setText("Cambiar ya")
+                self._regime_banner.show()
+            elif has_manual_suggestion:
                 rec_cfg = self._strategies_catalog.get(ctx.recommended_group_id)
                 rec_name = rec_cfg.name if rec_cfg is not None else ctx.recommended_group_id
                 self._suggested_group_id = ctx.recommended_group_id
                 self._lbl_regime_suggest.setText(
                     f"Régimen {ctx.regime.upper()}: se recomienda cambiar a '{rec_name}'. {ctx.recommendation_reason}"
                 )
+                self._btn_accept_suggest.setText("Cambiar")
                 self._regime_banner.show()
             else:
                 self._regime_banner.hide()
@@ -1779,6 +1851,10 @@ class DashboardWindow(QMainWindow):
         sig = self._vm.signal
         p = self._engine_params
         action_px = self._prefs.font_size + 7
+        default_labels = PLAYBOOK_DEFAULT_CONDITIONS.get(
+            self._vm.active_group_id, ("Tendencia", "Precio", "Fuerza", "Volumen")
+        )
+        pills = (self._pill_trend, self._pill_rsi, self._pill_price, self._pill_vol)
         if sig is None:
             border_c, bg_c = signal_colors(SignalStage.NEUTRAL, None)
             self._action_card.setStyleSheet(
@@ -1791,10 +1867,9 @@ class DashboardWindow(QMainWindow):
             self._lbl_action_sub.setText("0 de 4 condiciones")
             self._lbl_guidance.setText("Observando el mercado hasta que haya una oportunidad clara.")
             self._confl_bar.setValue(0)
-            self._pill_trend.set_state(False, "Esperando velas...")
-            self._pill_rsi.set_state(False, "Esperando velas...")
-            self._pill_price.set_state(False, "Esperando velas...")
-            self._pill_vol.set_state(False, "Esperando velas...")
+            for pill, lbl in zip(pills, default_labels, strict=True):
+                pill.set_label(lbl)
+                pill.set_state(False, "Esperando velas...")
             if sl is not None and tp is not None and entry is not None and abs(entry - sl) > 0:
                 rr = abs(tp - entry) / abs(entry - sl)
                 self._lbl_levels_summary.setText(
@@ -1835,54 +1910,74 @@ class DashboardWindow(QMainWindow):
                 f"QProgressBar::chunk {{ background-color: {border_c}; border-radius: 4px; }}"
             )
 
-            ind = sig.indicators
-            ema_f = ind.get("ema_fast", 0.0)
-            ema_s = ind.get("ema_slow", 0.0)
-            rsi = ind.get("rsi", 0.0)
-            vol_ratio = ind.get("volume_ratio", 0.0)
-            buy_s = int(ind.get("buy_score", 0))
-            sell_s = int(ind.get("sell_score", 0))
-            target_side = sig.side or (Side.BUY if buy_s >= sell_s else Side.SELL)
-
-            trend_ok = (ema_f > ema_s) if target_side is Side.BUY else (ema_f < ema_s)
-            rsi_ok = (
-                (p.rsi_buy_min <= rsi < p.rsi_buy_max)
-                if target_side is Side.BUY
-                else (p.rsi_sell_min < rsi <= p.rsi_sell_max)
+            use_playbook_votes = (
+                ctx is not None
+                and ctx.group_id == self._vm.active_group_id
+                and len(ctx.votes) == 4
             )
-            price_ok = (sig.price > ema_f) if target_side is Side.BUY else (sig.price < ema_f)
-            vol_ok = vol_ratio >= p.volume_multiplier
-
-            if ctx is not None and ctx.mentor_message:
-                self._lbl_guidance.setText(ctx.mentor_message)
+            if use_playbook_votes:
+                assert ctx is not None
+                if ctx.mentor_message:
+                    self._lbl_guidance.setText(ctx.mentor_message)
+                for pill, vote, fallback_lbl in zip(pills, ctx.votes, default_labels, strict=True):
+                    lbl = getattr(vote, "short_label", "") or fallback_lbl
+                    passed = bool(getattr(vote, "passed", False))
+                    reason_txt = str(getattr(vote, "reason", "")) or lbl
+                    pill.set_label(lbl)
+                    pill.set_state(passed, reason_txt)
             else:
-                self._lbl_guidance.setText(
-                    build_guidance_phrase(
-                        trend_ok=trend_ok,
-                        rsi_ok=rsi_ok,
-                        price_ok=price_ok,
-                        vol_ok=vol_ok,
-                        stage=sig.stage,
-                        side=target_side,
-                    )
+                ind = sig.indicators
+                ema_f = ind.get("ema_fast", 0.0)
+                ema_s = ind.get("ema_slow", 0.0)
+                rsi = ind.get("rsi", 0.0)
+                vol_ratio = ind.get("volume_ratio", 0.0)
+                buy_s = int(ind.get("buy_score", 0))
+                sell_s = int(ind.get("sell_score", 0))
+                target_side = sig.side or (Side.BUY if buy_s >= sell_s else Side.SELL)
+
+                trend_ok = (ema_f > ema_s) if target_side is Side.BUY else (ema_f < ema_s)
+                rsi_ok = (
+                    (p.rsi_buy_min <= rsi < p.rsi_buy_max)
+                    if target_side is Side.BUY
+                    else (p.rsi_sell_min < rsi <= p.rsi_sell_max)
                 )
-            self._pill_trend.set_state(
-                trend_ok,
-                f"EMA {p.ema_fast}: {format_price_label(ema_f)} | EMA {p.ema_slow}: {format_price_label(ema_s)}",
-            )
-            self._pill_rsi.set_state(
-                rsi_ok,
-                f"RSI ({p.rsi_period}) actual: {rsi:.1f} "
-                f"(compra {p.rsi_buy_min:.0f}–{p.rsi_buy_max:.0f}, venta {p.rsi_sell_min:.0f}–{p.rsi_sell_max:.0f})",
-            )
-            self._pill_price.set_state(
-                price_ok,
-                f"Precio: {format_price_label(sig.price)} vs EMA {p.ema_fast}: {format_price_label(ema_f)}",
-            )
-            self._pill_vol.set_state(
-                vol_ok,
-                f"Volumen actual: {vol_ratio:.2f}× (mínimo {p.volume_multiplier:.2f}×)",
-            )
+                price_ok = (sig.price > ema_f) if target_side is Side.BUY else (sig.price < ema_f)
+                vol_ok = vol_ratio >= p.volume_multiplier
+
+                if ctx is not None and ctx.mentor_message:
+                    self._lbl_guidance.setText(ctx.mentor_message)
+                else:
+                    self._lbl_guidance.setText(
+                        build_guidance_phrase(
+                            trend_ok=trend_ok,
+                            rsi_ok=rsi_ok,
+                            price_ok=price_ok,
+                            vol_ok=vol_ok,
+                            stage=sig.stage,
+                            side=target_side,
+                        )
+                    )
+                self._pill_trend.set_label(default_labels[0])
+                self._pill_rsi.set_label(default_labels[2])
+                self._pill_price.set_label(default_labels[1])
+                self._pill_vol.set_label(default_labels[3])
+                self._pill_trend.set_state(
+                    trend_ok,
+                    f"EMA {p.ema_fast}: {format_price_label(ema_f)} | EMA {p.ema_slow}: {format_price_label(ema_s)}",
+                )
+                self._pill_rsi.set_state(
+                    rsi_ok,
+                    f"RSI ({p.rsi_period}) actual: {rsi:.1f} "
+                    f"(compra {p.rsi_buy_min:.0f}–{p.rsi_buy_max:.0f}, venta {p.rsi_sell_min:.0f}–{p.rsi_sell_max:.0f})",
+                )
+                self._pill_price.set_state(
+                    price_ok,
+                    f"Precio: {format_price_label(sig.price)} vs EMA {p.ema_fast}: {format_price_label(ema_f)}",
+                )
+                self._pill_vol.set_state(
+                    vol_ok,
+                    f"Volumen actual: {vol_ratio:.2f}× (mínimo {p.volume_multiplier:.2f}×)",
+                )
 
             if sl is not None and tp is not None and entry is not None and abs(entry - sl) > 0:
                 rr = abs(tp - entry) / abs(entry - sl)

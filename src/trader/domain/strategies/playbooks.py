@@ -23,6 +23,27 @@ CORE_GROUP_IDS: tuple[str, ...] = (
     "flujo_intradia_vwap",
 )
 
+PLAYBOOK_STYLE_TAGS: dict[str, str] = {
+    "impulso_rapido": "Tendencia",
+    "tendencia_institucional": "Tendencia",
+    "cazador_rangos": "Reversión (contra-extremo)",
+    "ruptura_volatilidad": "Ruptura",
+    "flujo_intradia_vwap": "Intradía",
+}
+
+PLAYBOOK_DEFAULT_CONDITIONS: dict[str, tuple[str, str, str, str]] = {
+    "impulso_rapido": ("Tendencia", "Precio", "Fuerza", "Volumen"),
+    "tendencia_institucional": ("Macro SMA", "Zona Fib", "Rechazo", "Giro RSI"),
+    "cazador_rangos": ("Rango ADX", "Banda BB", "RSI Extremo", "Regreso BB"),
+    "ruptura_volatilidad": ("Squeeze", "Sesgo Macro", "Ruptura", "Expansión"),
+    "flujo_intradia_vwap": ("Sesgo VWAP", "Retesteo", "EMA 20", "Vol. Real"),
+}
+
+
+def playbook_style_tag(group_id: str) -> str:
+    """Devuelve la micro-etiqueta de naturaleza del Playbook (Tendencia/Reversión/Ruptura/Intradía)."""
+    return PLAYBOOK_STYLE_TAGS.get(group_id, "Estrategia")
+
 
 def _decide_stage(
     score: int,
@@ -124,10 +145,10 @@ class ImpulsoRapidoPlaybook:
         )
 
         votes = (
-            StrategyVote("ema_trend_filter", StrategyRole.FILTER, side if trend_ok else None, trend_ok, int(trend_ok), 1, f"EMA20 {'>' if ef > es else '<'} EMA50"),
-            StrategyVote("ema_price_zone", StrategyRole.SETUP, side if price_ok else None, price_ok, int(price_ok), 1, "Precio del lado correcto de EMA20"),
-            StrategyVote("rsi_momentum", StrategyRole.TRIGGER, side if rsi_ok else None, rsi_ok, int(rsi_ok), 1, f"RSI {rsi:.1f}"),
-            StrategyVote("volume_or_atr", StrategyRole.TRIGGER, side if vol_ok else None, vol_ok, int(vol_ok), 1, vol_note, volume_mode_note=vol_note),
+            StrategyVote("ema_trend_filter", StrategyRole.FILTER, side if trend_ok else None, trend_ok, int(trend_ok), 1, f"EMA20 {'>' if ef > es else '<'} EMA50", short_label="Tendencia"),
+            StrategyVote("ema_price_zone", StrategyRole.SETUP, side if price_ok else None, price_ok, int(price_ok), 1, "Precio del lado correcto de EMA20", short_label="Precio"),
+            StrategyVote("rsi_momentum", StrategyRole.TRIGGER, side if rsi_ok else None, rsi_ok, int(rsi_ok), 1, f"RSI {rsi:.1f}", short_label="Fuerza"),
+            StrategyVote("volume_or_atr", StrategyRole.TRIGGER, side if vol_ok else None, vol_ok, int(vol_ok), 1, vol_note, volume_mode_note=vol_note, short_label="Volumen" if snapshot.has_real_volume else "Expansión"),
         )
 
         side_es = "compra" if side is Side.BUY else "venta"
@@ -263,10 +284,10 @@ class TendenciaInstitucionalPlaybook:
             tp = c.close + atr * 3.0 if side is Side.BUY else c.close - atr * 3.0
 
         votes = (
-            StrategyVote("sma_50_200_macro", StrategyRole.FILTER, side if macro_ok else None, macro_ok, int(macro_ok), 1, "Sesgo macro SMA 50/200"),
-            StrategyVote("fib_pullback", StrategyRole.SETUP, side if fib_ok else None, fib_ok, int(fib_ok), 1, "Retroceso Zona Dorada Fib 0.50–0.618"),
-            StrategyVote("rejection_candle", StrategyRole.TRIGGER, side if rejection_ok else None, rejection_ok, int(rejection_ok), 1, "Vela de rechazo institucional"),
-            StrategyVote("rsi_turn", StrategyRole.TRIGGER, side if rsi_turn_ok else None, rsi_turn_ok, int(rsi_turn_ok), 1, f"Giro RSI ({snapshot.rsi:.1f})"),
+            StrategyVote("sma_50_200_macro", StrategyRole.FILTER, side if macro_ok else None, macro_ok, int(macro_ok), 1, "Sesgo macro SMA 50/200", short_label="Macro SMA"),
+            StrategyVote("fib_pullback", StrategyRole.SETUP, side if fib_ok else None, fib_ok, int(fib_ok), 1, "Retroceso Zona Dorada Fib 0.50–0.618", short_label="Zona Fib"),
+            StrategyVote("rejection_candle", StrategyRole.TRIGGER, side if rejection_ok else None, rejection_ok, int(rejection_ok), 1, "Vela de rechazo institucional", short_label="Rechazo"),
+            StrategyVote("rsi_turn", StrategyRole.TRIGGER, side if rsi_turn_ok else None, rsi_turn_ok, int(rsi_turn_ok), 1, f"Giro RSI ({snapshot.rsi:.1f})", short_label="Giro RSI"),
         )
 
         side_es = "compra" if side is Side.BUY else "venta"
@@ -368,10 +389,10 @@ class CazadorRangosPlaybook:
         )
 
         votes = (
-            StrategyVote("range_adx_filter", StrategyRole.FILTER, side if range_ok else None, range_ok, int(range_ok), 1, f"ADX {adx:.1f} < 20 (rango)"),
-            StrategyVote("bollinger_touch", StrategyRole.SETUP, side if band_ok else None, band_ok, int(band_ok), 1, "Toque banda extrema Bollinger"),
-            StrategyVote("rsi_extreme", StrategyRole.TRIGGER, side if rsi_ext_ok else None, rsi_ext_ok, int(rsi_ext_ok), 1, f"RSI extremo ({rsi:.1f})"),
-            StrategyVote("band_reentry", StrategyRole.TRIGGER, side if reentry_ok else None, reentry_ok, int(reentry_ok), 1, "Cierre de regreso dentro de banda"),
+            StrategyVote("range_adx_filter", StrategyRole.FILTER, side if range_ok else None, range_ok, int(range_ok), 1, f"ADX {adx:.1f} < 20 (rango)", short_label="Rango ADX"),
+            StrategyVote("bollinger_touch", StrategyRole.SETUP, side if band_ok else None, band_ok, int(band_ok), 1, "Toque banda extrema Bollinger", short_label="Banda BB"),
+            StrategyVote("rsi_extreme", StrategyRole.TRIGGER, side if rsi_ext_ok else None, rsi_ext_ok, int(rsi_ext_ok), 1, f"RSI extremo ({rsi:.1f})", short_label="RSI Extremo"),
+            StrategyVote("band_reentry", StrategyRole.TRIGGER, side if reentry_ok else None, reentry_ok, int(reentry_ok), 1, "Cierre de regreso dentro de banda", short_label="Regreso BB"),
         )
 
         side_es = "rebote alcista" if side is Side.BUY else "giro bajista"
@@ -486,10 +507,10 @@ class RupturaVolatilidadPlaybook:
         tp = c.close + atr * 3.0 if side is Side.BUY else c.close - atr * 3.0
 
         votes = (
-            StrategyVote("squeeze_compression", StrategyRole.FILTER, side if squeeze_ok else None, squeeze_ok, int(squeeze_ok), 1, "Compresión Bollinger en Keltner"),
-            StrategyVote("macro_bias", StrategyRole.SETUP, side if bias_ok else None, bias_ok, int(bias_ok), 1, "Alineado con SMA 200 / MTF"),
-            StrategyVote("channel_breakout", StrategyRole.TRIGGER, side if breakout_ok else None, breakout_ok, int(breakout_ok), 1, "Cierre fuera de canal"),
-            StrategyVote("expansion_confirm", StrategyRole.TRIGGER, side if expansion_ok else None, expansion_ok, int(expansion_ok), 1, vol_note, volume_mode_note=vol_note),
+            StrategyVote("squeeze_compression", StrategyRole.FILTER, side if squeeze_ok else None, squeeze_ok, int(squeeze_ok), 1, "Compresión Bollinger en Keltner", short_label="Squeeze"),
+            StrategyVote("macro_bias", StrategyRole.SETUP, side if bias_ok else None, bias_ok, int(bias_ok), 1, "Alineado con SMA 200 / MTF", short_label="Sesgo Macro"),
+            StrategyVote("channel_breakout", StrategyRole.TRIGGER, side if breakout_ok else None, breakout_ok, int(breakout_ok), 1, "Cierre fuera de canal", short_label="Ruptura"),
+            StrategyVote("expansion_confirm", StrategyRole.TRIGGER, side if expansion_ok else None, expansion_ok, int(expansion_ok), 1, vol_note, volume_mode_note=vol_note, short_label="Expansión"),
         )
 
         side_es = "alcista" if side is Side.BUY else "bajista"
@@ -613,10 +634,10 @@ class FlujoIntradiaVwapPlaybook:
         tp = c.close + atr * 2.8 if side is Side.BUY else c.close - atr * 2.8
 
         votes = (
-            StrategyVote("vwap_bias", StrategyRole.FILTER, side if bias_ok else None, bias_ok, int(bias_ok), 1, "Sesgo respecto a VWAP diario"),
-            StrategyVote("vwap_retest", StrategyRole.SETUP, side if zone_ok else None, zone_ok, int(zone_ok), 1, "Retesteo VWAP / pivote"),
-            StrategyVote("ema20_align", StrategyRole.TRIGGER, side if ema_ok else None, ema_ok, int(ema_ok), 1, "Alineación EMA 20"),
-            StrategyVote("real_volume", StrategyRole.TRIGGER, side if vol_ok else None, vol_ok, int(vol_ok), 1, f"Volumen real {vol_r:.2f}×"),
+            StrategyVote("vwap_bias", StrategyRole.FILTER, side if bias_ok else None, bias_ok, int(bias_ok), 1, "Sesgo respecto a VWAP diario", short_label="Sesgo VWAP"),
+            StrategyVote("vwap_retest", StrategyRole.SETUP, side if zone_ok else None, zone_ok, int(zone_ok), 1, "Retesteo VWAP / pivote", short_label="Retesteo"),
+            StrategyVote("ema20_align", StrategyRole.TRIGGER, side if ema_ok else None, ema_ok, int(ema_ok), 1, "Alineación EMA 20", short_label="EMA 20"),
+            StrategyVote("real_volume", StrategyRole.TRIGGER, side if vol_ok else None, vol_ok, int(vol_ok), 1, f"Volumen real {vol_r:.2f}×", short_label="Vol. Real"),
         )
 
         side_es = "compra" if side is Side.BUY else "venta"

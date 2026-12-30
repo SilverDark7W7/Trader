@@ -20,6 +20,7 @@ from trader.domain.events import (
     AutoPilotGroupSwitched,
     AutoPilotSignalSkipped,
     AutoPilotStateChanged,
+    AutoPilotSwitchProgress,
     CandleUpdated,
     DriftStatusUpdated,
     FeedStatusChanged,
@@ -127,6 +128,7 @@ class MarketViewModel(QObject):
         self.autopilot_braked: bool = False
         self.autopilot_reason: str = ""
         self.autopilot_consecutive_losses: int = 0
+        self.autopilot_switch_progress: AutoPilotSwitchProgress | None = None
         self.active_group_id: str = "impulso_rapido"
         self.context_generation: int = 0
         self.active_position: TradeRecord | None = None
@@ -175,6 +177,7 @@ class MarketViewModel(QObject):
         ):
             self.active_group_id = group_id
             self.strategy_context = None
+            self.autopilot_switch_progress = None
             self.context_generation += 1
         return self.context_generation
 
@@ -184,6 +187,7 @@ class MarketViewModel(QObject):
             self.strategy_context = None
             self.signal = None
             self.last_signal_score = None
+            self.autopilot_switch_progress = None
             self.context_generation += 1
         self.active_symbol = new_sym
         self.active_timeframe = timeframe
@@ -619,6 +623,8 @@ class MarketViewModel(QObject):
             self.autopilot_braked = event.braked
             self.autopilot_reason = event.reason
             self.autopilot_consecutive_losses = event.consecutive_losses
+            if not event.enabled or event.braked:
+                self.autopilot_switch_progress = None
             if event.braked:
                 self._add_alert(
                     self.active_symbol,
@@ -631,15 +637,24 @@ class MarketViewModel(QObject):
             self.state_changed.emit()
             return
 
+        if isinstance(event, AutoPilotSwitchProgress):
+            if event.symbol.upper() == self.active_symbol and event.timeframe == self.active_timeframe:
+                self.autopilot_switch_progress = event if event.target_group_id else None
+                self.state_changed.emit()
+            return
+
         if isinstance(event, AutoPilotGroupSwitched):
+            self.autopilot_switch_progress = None
+            display_name = event.new_group_name or event.new_group_id
             self._add_alert(
                 event.symbol,
                 event.timeframe,
-                f"AUTO PLAYBOOK → {event.new_group_id}",
+                f"AUTO CAMBIO · {display_name}",
                 event.reason,
                 SignalStage.PREPARING,
                 None,
             )
+            self.status_message.emit(f"AUTO CAMBIO · {display_name} — {event.reason}")
             self.state_changed.emit()
             return
 

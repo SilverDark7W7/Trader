@@ -315,12 +315,28 @@ class SettingsWidget(QWidget):
         auto_row1.addStretch(1)
         sec_auto_lay.addLayout(auto_row1)
 
+        auto_row2 = QHBoxLayout()
+        auto_row2.setSpacing(12)
         self._chk_auto_playbook_switch = QCheckBox(
-            "Permitir cambio automático de Playbook por régimen en Auto (histéresis de 3 velas, temporalidad fija)"
+            "Permitir cambio automático de Playbook por régimen en Auto (temporalidad fija)"
         )
         self._chk_auto_playbook_switch.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
         self._chk_auto_playbook_switch.toggled.connect(self._emit_live)
-        sec_auto_lay.addWidget(self._chk_auto_playbook_switch)
+        auto_row2.addWidget(self._chk_auto_playbook_switch)
+
+        auto_row2.addSpacing(8)
+        auto_row2.addWidget(QLabel("Confirmar cambio tras:"))
+        self._spin_auto_confirm_candles = QSpinBox()
+        self._spin_auto_confirm_candles.setRange(1, 5)
+        self._spin_auto_confirm_candles.setSuffix(" velas")
+        self._spin_auto_confirm_candles.setToolTip(
+            "Velas cerradas seguidas en un nuevo régimen antes de que Auto rote de Playbook. "
+            "Usar 2–3 velas evita cambios por ruido (ping-pong)."
+        )
+        self._spin_auto_confirm_candles.valueChanged.connect(self._emit_live)
+        auto_row2.addWidget(self._spin_auto_confirm_candles)
+        auto_row2.addStretch(1)
+        sec_auto_lay.addLayout(auto_row2)
 
         learn_reset_row = QHBoxLayout()
         learn_reset_row.setSpacing(10)
@@ -499,6 +515,7 @@ class SettingsWidget(QWidget):
             self._spin_auto_losses.setValue(clean.auto_max_consecutive_losses)
             self._spin_auto_max_open.setValue(clean.max_auto_open_positions)
             self._chk_auto_playbook_switch.setChecked(clean.auto_allow_playbook_switch)
+            self._spin_auto_confirm_candles.setValue(clean.auto_playbook_confirm_candles)
             self._spin_paper_balance.setValue(clean.paper_initial_balance)
             self._spin_paper_risk.setValue(clean.paper_risk_per_trade_pct)
             self._update_preset_checks(clean.font_size)
@@ -526,6 +543,7 @@ class SettingsWidget(QWidget):
             auto_max_consecutive_losses=self._spin_auto_losses.value(),
             max_auto_open_positions=self._spin_auto_max_open.value(),
             auto_allow_playbook_switch=self._chk_auto_playbook_switch.isChecked(),
+            auto_playbook_confirm_candles=self._spin_auto_confirm_candles.value(),
             paper_initial_balance=self._spin_paper_balance.value(),
             paper_risk_per_trade_pct=self._spin_paper_risk.value(),
         ).normalized()

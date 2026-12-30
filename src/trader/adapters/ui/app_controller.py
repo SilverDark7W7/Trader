@@ -239,6 +239,7 @@ def run_desktop_ui(
             min_probability=ui_prefs.auto_min_probability,
             max_consecutive_losses=ui_prefs.auto_max_consecutive_losses,
             allow_playbook_switch=ui_prefs.auto_allow_playbook_switch,
+            hysteresis_candles=ui_prefs.auto_playbook_confirm_candles,
             max_open_positions=ui_prefs.max_auto_open_positions,
         ),
         publish=bus.publish,
@@ -519,7 +520,7 @@ def run_desktop_ui(
             )
         start_worker(new_market, new_symbol, vm.active_timeframe)
 
-    def switch_group(group_id: str) -> None:
+    def switch_group(group_id: str, *, from_autopilot: bool = False) -> None:
         cur_mkt = current_market_holder[0]
         valid_gid, reason_msg = resolve_valid_group(cur_mkt, group_id, vm.active_timeframe)
         prefs_holder[0] = prefs_holder[0].with_group_for(cur_mkt.value, valid_gid)
@@ -527,6 +528,11 @@ def run_desktop_ui(
         dashboard.set_active_group(valid_gid)
         if worker_holder[0] is not None:
             worker_holder[0].set_active_group(valid_gid)
+        if from_autopilot:
+            # Conservar el mensaje persistente 'AUTO CAMBIO · <Playbook>' sin sobrescribirlo
+            if reason_msg:
+                vm.status_message.emit(reason_msg)
+            return
         if reason_msg:
             vm.status_message.emit(reason_msg)
         else:
@@ -625,6 +631,7 @@ def run_desktop_ui(
                 min_probability=new_prefs.auto_min_probability,
                 max_consecutive_losses=new_prefs.auto_max_consecutive_losses,
                 allow_playbook_switch=new_prefs.auto_allow_playbook_switch,
+                hysteresis_candles=new_prefs.auto_playbook_confirm_candles,
                 max_open_positions=new_prefs.max_auto_open_positions,
             )
         )
@@ -842,7 +849,10 @@ def run_desktop_ui(
     dashboard.request_reset_learning.connect(reset_learning)
     dashboard.request_apply_paper_balance.connect(apply_paper_balance)
     backtest_widget.proposal_approved.connect(apply_approved_proposal)
-    history_bridge.autopilot_group_switch.connect(switch_group, Qt.ConnectionType.QueuedConnection)
+    history_bridge.autopilot_group_switch.connect(
+        lambda gid: switch_group(gid, from_autopilot=True),
+        Qt.ConnectionType.QueuedConnection,
+    )
 
     hotkeys: GlobalHotkeys | None = None
     if enable_hotkeys:

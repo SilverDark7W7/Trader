@@ -964,3 +964,131 @@ def test_fix4_clean_rearm_resets_loss_streak_and_validated_insights_exit_warmup(
     assert scored.confidence == "Calibrado"
     assert scored.sample_size >= 15
     assert scored.suggested_action == "OPERAR"
+
+
+def test_auto_confirm_candles_config_persistence_progress_and_playbook_rotation(tmp_path: Path) -> None:
+    """Cambios 1–3: persistencia 1..5 de confirm_candles, progreso vela X/Y, bloqueo por posición abierta y AUTO CAMBIO."""
+    from trader.config import UiPreferences, load_ui_preferences, save_ui_preferences
+    from trader.domain.events import AutoPilotGroupSwitched, AutoPilotSwitchProgress
+
+    # 1) Validación 1..5 y persistencia en JSON (sin tocar YAML)
+    prefs_path = tmp_path / "ui_prefs.json"
+    assert UiPreferences().auto_playbook_confirm_candles == 2
+    assert UiPreferences(auto_playbook_confirm_candles=0).normalized().auto_playbook_confirm_candles == 1
+    assert UiPreferences(auto_playbook_confirm_candles=99).normalized().auto_playbook_confirm_candles == 5
+    save_ui_preferences(UiPreferences(auto_playbook_confirm_candles=4), prefs_path)
+    loaded = load_ui_preferences(prefs_path)
+    assert loaded.auto_playbook_confirm_candles == 4
+
+    # 2) Efecto real en AutoPilotService con hysteresis_candles=2 + eventos AutoPilotSwitchProgress y AutoPilotGroupSwitched
+    settings = load_settings()
+    metas = tuple(
+        GroupMetadata(
+            id=g.id,
+            name=g.name,
+            tier=g.tier,
+            target_regimes=g.target_regimes,
+            ideal_markets=g.ideal_markets,
+            min_timeframe=g.min_timeframe,
+            ideal_timeframes=g.ideal_timeframes,
+            requires_real_volume=g.requires_real_volume,
+            volume_fallback_for_forex=g.volume_fallback_for_forex,
+        )
+        for g in settings.strategies.groups
+    )
+
+    with SqliteStorageRepository(tmp_path / "confirm_candles.db") as repo:
+        events: list[object] = []
+        notes: list[str] = []
+        switched: list[str] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(initial_balance=1_000.0, risk_per_trade_pct=1.0),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "confirm_candles.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            groups_metadata=metas,
+            config=AutoPilotConfig(allow_playbook_switch=True, hysteresis_candles=2),
+            publish=events.append,
+            on_switch_group=switched.append,
+            on_note=notes.append,
+        )
+        auto.set_enabled(True)
+
+        def _ctx_ranging(gid: str = "impulso_rapido") -> StrategyContextUpdated:
+            return StrategyContextUpdated(
+                symbol="ETHUSDT",
+                timeframe="15m",
+                group_id=gid,
+                regime="ranging",
+                regime_reason="Mercado lateral",
+                mtf_timeframe="4h",
+                mtf_direction="alcista",
+                mtf_aligned=False,
+                recommendation_status="no_recomendado",
+                recommendation_reason="Rango detectado",
+                recommended_group_id="cazador_rangos",
+                mentor_message="",
+                is_candle_closed=True,
+            )
+
+        # Vela cerrada 1/2 -> emite progreso (streak=1, required=2), aún no cambia
+        auto.handle(_ctx_ranging())
+        assert switched == []
+        prog_evts = [e for e in events if isinstance(e, AutoPilotSwitchProgress)]
+        assert len(prog_evts) == 1
+        assert prog_evts[-1].target_group_id == "cazador_rangos"
+        assert prog_evts[-1].streak == 1 and prog_evts[-1].required_candles == 2
+        assert not prog_evts[-1].blocked_by_open_position
+
+        # Vela cerrada 2/2 -> rota automáticamente a cazador_rangos y publica AUTO CAMBIO con nombre legible
+        auto.handle(_ctx_ranging())
+        assert switched == ["cazador_rangos"]
+        sw_evts = [e for e in events if isinstance(e, AutoPilotGroupSwitched)]
+        assert len(sw_evts) == 1
+        assert sw_evts[0].new_group_id == "cazador_rangos"
+        assert "Cazador de Rangos" in sw_evts[0].new_group_name
+        assert any("AUTO CAMBIO · Cazador de Rangos" in n for n in notes)
+
+        # Con posición abierta en ETHUSDT, bloquea la rotación y reporta blocked_by_open_position=True
+        paper.open_autopilot_trade(
+            symbol="ETHUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=1_500.0,
+            stop_loss=1_480.0,
+            take_profit=1_540.0,
+        )
+        events.clear()
+        auto.handle(
+            StrategyContextUpdated(
+                symbol="ETHUSDT",
+                timeframe="15m",
+                group_id="cazador_rangos",
+                regime="trending",
+                regime_reason="Tendencia fuerte",
+                mtf_timeframe="4h",
+                mtf_direction="alcista",
+                mtf_aligned=True,
+                recommendation_status="no_recomendado",
+                recommendation_reason="Tendencia fuerte",
+                recommended_group_id="impulso_rapido",
+                mentor_message="",
+                is_candle_closed=True,
+            )
+        )
+        assert len(switched) == 1  # no rotó con posición abierta
+        prog_blocked = [e for e in events if isinstance(e, AutoPilotSwitchProgress)]
+        assert len(prog_blocked) == 1
+        assert prog_blocked[0].blocked_by_open_position is True
+        assert prog_blocked[0].target_group_id != ""

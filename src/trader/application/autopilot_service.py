@@ -14,6 +14,7 @@ from trader.domain.events import (
     AutoPilotGroupSwitched,
     AutoPilotSignalSkipped,
     AutoPilotStateChanged,
+    AutoPilotSwitchProgress,
     DriftStatusUpdated,
     PaperTradeClosed,
     SignalConfirmed,
@@ -26,6 +27,7 @@ from trader.domain.learning.autopilot import (
     evaluate_autopilot_entry,
     evaluate_playbook_switch,
     evaluate_safety_brake,
+    select_playbook_for_regime,
 )
 from trader.domain.learning.models import AutoPilotConfig, DriftStatus, SignalScore
 from trader.domain.models import MarketType
@@ -206,6 +208,7 @@ class AutoPilotService:
             self._last_ctx[sym] = event
             if not event.is_candle_closed:
                 return
+            validated_ids = self._validated_groups_for(sym, event.timeframe)
             with self._lock:
                 if not self._state.enabled:
                     return
@@ -221,21 +224,73 @@ class AutoPilotService:
                     has_open_position=has_open,
                     config=cfg,
                     groups_metadata=self._groups_metadata,
-                    validated_group_ids=self._validated_groups_for(sym, event.timeframe),
+                    validated_group_ids=validated_ids,
                 )
+                streak_now = self._state.pending_regime_streak
+                req_now = max(1, cfg.hysteresis_candles)
+                allow_sw = cfg.allow_playbook_switch
             if new_gid is not None:
+                meta_by_id = {g.id: g for g in self._groups_metadata}
+                new_name = meta_by_id[new_gid].name if new_gid in meta_by_id else new_gid
                 if self._on_switch_group is not None:
                     self._on_switch_group(new_gid)
+                self._publish(
+                    AutoPilotSwitchProgress(
+                        symbol=sym,
+                        timeframe=event.timeframe,
+                        target_group_id="",
+                        target_group_name="",
+                        regime=event.regime,
+                        streak=0,
+                        required_candles=req_now,
+                        blocked_by_open_position=False,
+                    )
+                )
                 self._publish(
                     AutoPilotGroupSwitched(
                         symbol=sym,
                         timeframe=event.timeframe,
                         previous_group_id=event.group_id,
                         new_group_id=new_gid,
+                        new_group_name=new_name,
                         reason=switch_reason,
                     )
                 )
-                self._on_note(switch_reason)
+                self._on_note(f"AUTO CAMBIO · {new_name} — {switch_reason}")
+            elif allow_sw:
+                candidate = select_playbook_for_regime(
+                    new_regime=event.regime,
+                    market=market,
+                    timeframe=event.timeframe,
+                    groups_metadata=self._groups_metadata,
+                    validated_group_ids=validated_ids,
+                )
+                if candidate is not None and candidate[0] != event.group_id:
+                    self._publish(
+                        AutoPilotSwitchProgress(
+                            symbol=sym,
+                            timeframe=event.timeframe,
+                            target_group_id=candidate[0],
+                            target_group_name=candidate[1],
+                            regime=event.regime,
+                            streak=0 if has_open else min(streak_now, req_now),
+                            required_candles=req_now,
+                            blocked_by_open_position=has_open,
+                        )
+                    )
+                else:
+                    self._publish(
+                        AutoPilotSwitchProgress(
+                            symbol=sym,
+                            timeframe=event.timeframe,
+                            target_group_id="",
+                            target_group_name="",
+                            regime=event.regime,
+                            streak=0,
+                            required_candles=req_now,
+                            blocked_by_open_position=False,
+                        )
+                    )
             return
 
         if isinstance(event, SignalConfirmed):
