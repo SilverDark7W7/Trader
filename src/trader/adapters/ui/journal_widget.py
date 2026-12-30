@@ -41,6 +41,7 @@ from trader.adapters.ui.theme import (
 )
 from trader.adapters.ui.view_model import MarketViewModel
 from trader.application.journal_service import JournalService
+from trader.domain.analysis.chartist import CHARTIST_PATTERN_NAMES, is_chartist_pattern
 from trader.domain.journal.duel import compute_human_vs_system_duel, detect_behavioral_biases
 from trader.domain.journal.levels import (
     compute_sl_from_atr,
@@ -933,8 +934,13 @@ class JournalWidget(QWidget):
             if (trade.mae_r is not None and trade.mfe_r is not None)
             else ""
         )
+        chartist_meta = (
+            f" · Auxiliar Chartista: {CHARTIST_PATTERN_NAMES.get(trade.strategy_group_id, trade.strategy_group_id)}"
+            if is_chartist_pattern(trade.strategy_group_id)
+            else ""
+        )
         self._lbl_audit_meta.setText(
-            f"Origen: {trade.origin} ({trade.timeframe}) · Entrada {trade.entry_price:,.5f}{exit_txt}{mae_txt}"
+            f"Origen: {trade.origin} ({trade.timeframe}){chartist_meta} · Entrada {trade.entry_price:,.5f}{exit_txt}{mae_txt}"
         )
 
         self._loading_trade_ui = True
@@ -1180,11 +1186,16 @@ class JournalWidget(QWidget):
                 if (t.mae_r is not None and t.mfe_r is not None)
                 else ""
             )
+            chartist_badge = (
+                f" · [Auxiliar Chartista: {CHARTIST_PATTERN_NAMES.get(t.strategy_group_id, t.strategy_group_id)}]"
+                if is_chartist_pattern(t.strategy_group_id)
+                else ""
+            )
             stars_txt = f" · {t.execution_score}★" if t.execution_score is not None else ""
             tags_txt = f" · [{', '.join(t.error_tags)}]" if t.error_tags else ""
             when_txt = t.opened_at.strftime("%d/%m %H:%M")
             row_item = QListWidgetItem(
-                f"{when_txt} · {t.symbol} {t.timeframe} · {side_txt} · {status}{mae_mfe}{stars_txt}{tags_txt}"
+                f"{when_txt} · {t.symbol} {t.timeframe} · {side_txt} · {status}{chartist_badge}{mae_mfe}{stars_txt}{tags_txt}"
             )
             row_item.setForeground(QColor(item_color))
             self._trades_list.addItem(row_item)

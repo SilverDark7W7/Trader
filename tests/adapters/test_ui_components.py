@@ -1927,6 +1927,23 @@ def test_journal_widget_cognitive_tabs_and_explicit_button_feedback(tmp_path: Pa
         assert "Auditoría guardada" in jw._feedback_banner.text()
         assert "Guardada" in jw._lbl_audit_status.text()
 
+        # 4b) Operación abierta por Auxiliar Chartista lo muestra explícitamente en lista y detalle del Diario
+        svc.open_trade(
+            market=MarketType.CRYPTO,
+            symbol="SOLUSDT",
+            timeframe="15m",
+            side=Side.BUY,
+            entry_price=100.0,
+            stop_loss=99.0,
+            take_profit=102.0,
+            origin="paper_signal",
+            strategy_group_id="chartist_double_top_bottom",
+        )
+        jw.set_origin_filter("paper")
+        assert jw._trades_list.count() == 1
+        assert "Auxiliar Chartista: Doble Techo / Doble Suelo" in jw._trades_list.item(0).text()
+        assert "Auxiliar Chartista: Doble Techo / Doble Suelo" in jw._lbl_audit_meta.text()
+
         # 5) Montado en DashboardWindow conserva minimumSizeHint <= 1150x600 a 22px
         dash = DashboardWindow(vm, ["BTCUSDT"], ["1m", "5m", "15m"], journal_widget=jw)
         dash.apply_preferences(UiPreferences(font_size=22))
