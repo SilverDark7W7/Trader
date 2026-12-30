@@ -165,6 +165,7 @@ class AutoPilotService:
             self._state.idle_closed_candles = 0
             self._state.pending_regime = ""
             self._state.pending_regime_streak = 0
+            self._state.sync_playbook_on_symbol = new_symbol.upper()
         self._publish(
             AutoPilotAssetSwitched(
                 previous_symbol=previous_symbol.upper(),
@@ -238,6 +239,64 @@ class AutoPilotService:
         if isinstance(event, StrategyContextUpdated):
             sym = event.symbol.upper()
             self._last_ctx[sym] = event
+
+            # Al aterrizar en un par nuevo vía AUTO PAR, alinear DE INMEDIATO al Playbook óptimo
+            # del régimen actual de ese par (en vez de esperar N velas con la estrategia vieja del par anterior).
+            with self._lock:
+                should_sync_landing = (
+                    self._state.enabled
+                    and self._cfg.allow_playbook_switch
+                    and self._state.sync_playbook_on_symbol == sym
+                    and sym not in self._paper.open_positions
+                )
+                landing_market = self._paper.market
+                landing_req = max(1, self._cfg.hysteresis_candles)
+            if should_sync_landing and (event.regime or "").strip().lower() not in ("", "unknown"):
+                validated_landing = self._validated_groups_for(sym, event.timeframe)
+                with self._lock:
+                    self._state.sync_playbook_on_symbol = ""
+                    self._state.pending_regime = ""
+                    self._state.pending_regime_streak = 0
+                chosen = select_playbook_for_regime(
+                    new_regime=event.regime,
+                    market=landing_market,
+                    timeframe=event.timeframe,
+                    groups_metadata=self._groups_metadata,
+                    validated_group_ids=validated_landing,
+                )
+                if chosen is not None and chosen[0] != event.group_id:
+                    new_gid, new_name = chosen
+                    landing_reason = (
+                        f"alineado al instante al aterrizar en {sym} "
+                        f"(régimen {event.regime.upper()}, temporalidad {event.timeframe} fija)."
+                    )
+                    if self._on_switch_group is not None:
+                        self._on_switch_group(new_gid)
+                    self._publish(
+                        AutoPilotSwitchProgress(
+                            symbol=sym,
+                            timeframe=event.timeframe,
+                            target_group_id="",
+                            target_group_name="",
+                            regime=event.regime,
+                            streak=0,
+                            required_candles=landing_req,
+                            blocked_by_open_position=False,
+                        )
+                    )
+                    self._publish(
+                        AutoPilotGroupSwitched(
+                            symbol=sym,
+                            timeframe=event.timeframe,
+                            previous_group_id=event.group_id,
+                            new_group_id=new_gid,
+                            new_group_name=new_name,
+                            reason=landing_reason,
+                        )
+                    )
+                    self._on_note(f"AUTO CAMBIO · {new_name} — {landing_reason}")
+                    return
+
             if not event.is_candle_closed:
                 return
             validated_ids = self._validated_groups_for(sym, event.timeframe)

@@ -29,6 +29,7 @@ class AutoPilotState:
     last_switch_reason: str = ""
     idle_symbol: str = ""
     idle_closed_candles: int = 0
+    sync_playbook_on_symbol: str = ""
 
 
 def evaluate_safety_brake(

@@ -1296,6 +1296,62 @@ def test_auto_asset_opportunity_scanner_rotation_guards_and_idle_trigger(tmp_pat
         )
         assert any(isinstance(e, AutoPilotAssetSwitched) and e.new_symbol == "SOLUSDT" for e in events)
 
+        # Al aterrizar en SOLUSDT (en TRENDING) trayendo una estrategia vieja (cazador_rangos),
+        # Auto alinea DE INMEDIATO al Playbook óptimo sin esperar N velas cerradas
+        settings = load_settings()
+        metas_all = tuple(
+            GroupMetadata(
+                id=g.id,
+                name=g.name,
+                tier=g.tier,
+                target_regimes=g.target_regimes,
+                ideal_markets=g.ideal_markets,
+                min_timeframe=g.min_timeframe,
+                ideal_timeframes=g.ideal_timeframes,
+                requires_real_volume=g.requires_real_volume,
+                volume_fallback_for_forex=g.volume_fallback_for_forex,
+            )
+            for g in settings.strategies.groups
+        )
+        switched_landing: list[str] = []
+        auto_land = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            groups_metadata=metas_all,
+            config=AutoPilotConfig(allow_playbook_switch=True, hysteresis_candles=2),
+            publish=events.append,
+            on_switch_group=switched_landing.append,
+        )
+        auto_land.set_enabled(True)
+        auto_land.notify_asset_rotated(
+            previous_symbol="XRPUSDT",
+            new_symbol="AVAXUSDT",
+            timeframe="5m",
+            reason="AVAXUSDT más activo",
+        )
+        # Primer tick intravela (is_candle_closed=False) ya debe alinear de cazador_rangos -> impulso_rapido
+        auto_land.handle(
+            StrategyContextUpdated(
+                symbol="AVAXUSDT",
+                timeframe="5m",
+                group_id="cazador_rangos",
+                regime="trending",
+                regime_reason="Tendencia alcista",
+                mtf_timeframe="1h",
+                mtf_direction="alcista",
+                mtf_aligned=True,
+                recommendation_status="no_recomendado",
+                recommendation_reason="Cazador de Rangos no recomendado en TRENDING",
+                recommended_group_id="impulso_rapido",
+                mentor_message="",
+                is_candle_closed=False,
+            )
+        )
+        assert switched_landing == ["impulso_rapido"]
+
         # Regresión: repo.load_favorites() (no list_favorites) alimenta el pool de candidatos sin AttributeError
         repo.save_favorites([("SOLUSDT", "crypto"), ("EURUSD", "forex")])
         repo.flush()
