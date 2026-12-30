@@ -1045,9 +1045,13 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         assert g_widget._guide_card.isHidden()
         g_widget._btn_toggle_guide.click()
         assert not g_widget._guide_card.isHidden()
-        # Cargar sesión en Gimnasio, planear SL/TP -> líneas visibles inmediatamente en el gráfico
+        # Cargar sesión en Gimnasio, verifica badge activo/velas, leyenda de colores y líneas SL/TP
         g_widget.load_current_asset_session()
         assert gym_svc.active
+        assert "BTCUSDT" in g_widget._lbl_session_badge.text()
+        assert "1m" in g_widget._lbl_session_badge.text()
+        assert "EMA 20 (rápida)" in g_widget._chart._lbl_legend.text()
+        assert "EMA 50 (lenta)" in g_widget._chart._lbl_legend.text()
         cur_c = gym_svc.current_candle()
         assert cur_c is not None
         g_widget._planned_sl_tp = (Side.BUY, cur_c.close - 50.0, cur_c.close + 100.0)

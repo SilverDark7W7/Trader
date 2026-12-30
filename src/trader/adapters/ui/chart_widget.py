@@ -10,7 +10,7 @@ import time
 import pyqtgraph as pg
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPicture
-from PySide6.QtWidgets import QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from trader.adapters.ui.theme import (
     ACCENT_CYAN,
@@ -139,8 +139,21 @@ class CandlestickItem(pg.GraphicsObject):
         return QRectF(self._picture.boundingRect())
 
 
+_OVERLAY_META: dict[str, tuple[str, str, str]] = {
+    # key -> (etiqueta clara en español, color único de alto contraste, símbolo de trazo)
+    "ema_20": ("EMA 20 (rápida)", "#38bdf8", "━"),
+    "ema_50": ("EMA 50 (lenta)", "#f59e0b", "━"),
+    "sma_50": ("SMA 50 (media)", "#22d3ee", "━"),
+    "sma_200": ("SMA 200 (macro)", "#c084fc", "━"),
+    "bb_upper": ("Bollinger (Sup/Inf)", "#60a5fa", "╍"),
+    "bb_mid": ("Media Bollinger 20", "#facc15", "┈"),
+    "kc_upper": ("Canal Keltner", "#fb7185", "┈"),
+    "vwap": ("VWAP intradía", "#f472b6", "━"),
+}
+
+
 class LiveChartWidget(QWidget):
-    """Widget de gráfico en vivo con horas reales, precio actual, SL/TP estáticos y límites finitos."""
+    """Widget de gráfico en vivo con horas reales, leyenda dinámica, SL/TP estáticos y límites finitos."""
 
     def __init__(self, parent: QWidget | None = None, visible_bars: int = 90) -> None:
         super().__init__(parent)
@@ -159,6 +172,19 @@ class LiveChartWidget(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        # Leyenda compacta y dinámica de líneas activas (actualizada solo al cambiar overlays: 0% FPS)
+        legend_row = QHBoxLayout()
+        legend_row.setContentsMargins(6, 2, 6, 0)
+        legend_row.setSpacing(8)
+        self._lbl_legend = QLabel("")
+        self._lbl_legend.setTextFormat(Qt.TextFormat.RichText)
+        self._lbl_legend.setMinimumWidth(0)
+        self._lbl_legend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_legend.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 700; background: transparent;")
+        legend_row.addWidget(self._lbl_legend, 1)
+        layout.addLayout(legend_row)
 
         self._time_axis = CandleTimeAxis()
         self._plot = pg.PlotWidget(axisItems={"bottom": self._time_axis})
@@ -172,25 +198,26 @@ class LiveChartWidget(QWidget):
         self._candles_item = CandlestickItem()
         self._plot.addItem(self._candles_item)
 
-        self._ema_fast_curve = self._plot.plot(pen=pg.mkPen(ACCENT_CYAN, width=1.6), name="EMA rápida")
-        self._ema_slow_curve = self._plot.plot(pen=pg.mkPen(COLOR_AMBER, width=1.6), name="EMA lenta")
+        self._ema_fast_curve = self._plot.plot(pen=pg.mkPen("#38bdf8", width=1.8), name="EMA 20 (rápida)")
+        self._ema_slow_curve = self._plot.plot(pen=pg.mkPen("#f59e0b", width=1.8), name="EMA 50 (lenta)")
 
-        # Overlays dinámicos adicionales (dibujados solo cuando el grupo activo los requiere)
+        # Overlays dinámicos con colores únicos bien diferenciados (sin colores repetidos en pantalla)
         self._overlay_curves: dict[str, pg.PlotDataItem] = {
             "ema_20": self._ema_fast_curve,
             "ema_50": self._ema_slow_curve,
-            "sma_50": self._plot.plot(pen=pg.mkPen("#38bdf8", width=1.7), name="SMA 50"),
-            "sma_200": self._plot.plot(pen=pg.mkPen("#a855f7", width=2.0), name="SMA 200"),
-            "bb_upper": self._plot.plot(pen=pg.mkPen("#94a3b8", width=1.2, style=Qt.PenStyle.DashLine)),
-            "bb_mid": self._plot.plot(pen=pg.mkPen("#38bdf8", width=1.2, style=Qt.PenStyle.DotLine)),
-            "bb_lower": self._plot.plot(pen=pg.mkPen("#94a3b8", width=1.2, style=Qt.PenStyle.DashLine)),
-            "kc_upper": self._plot.plot(pen=pg.mkPen("#f59e0b", width=1.2, style=Qt.PenStyle.DotLine)),
-            "kc_lower": self._plot.plot(pen=pg.mkPen("#f59e0b", width=1.2, style=Qt.PenStyle.DotLine)),
-            "vwap": self._plot.plot(pen=pg.mkPen("#f59e0b", width=1.8)),
+            "sma_50": self._plot.plot(pen=pg.mkPen("#22d3ee", width=1.8), name="SMA 50 (media)"),
+            "sma_200": self._plot.plot(pen=pg.mkPen("#c084fc", width=2.1), name="SMA 200 (macro)"),
+            "bb_upper": self._plot.plot(pen=pg.mkPen("#60a5fa", width=1.4, style=Qt.PenStyle.DashLine)),
+            "bb_mid": self._plot.plot(pen=pg.mkPen("#facc15", width=1.4, style=Qt.PenStyle.DotLine)),
+            "bb_lower": self._plot.plot(pen=pg.mkPen("#60a5fa", width=1.4, style=Qt.PenStyle.DashLine)),
+            "kc_upper": self._plot.plot(pen=pg.mkPen("#fb7185", width=1.4, style=Qt.PenStyle.DotLine)),
+            "kc_lower": self._plot.plot(pen=pg.mkPen("#fb7185", width=1.4, style=Qt.PenStyle.DotLine)),
+            "vwap": self._plot.plot(pen=pg.mkPen("#f472b6", width=2.0), name="VWAP intradía"),
         }
         for key, curve in self._overlay_curves.items():
             if key not in ("ema_20", "ema_50"):
                 curve.hide()
+        self._refresh_legend(("ema_20", "ema_50"), has_fib=False)
 
         # Zona sombreada causal para Zona Dorada Fibonacci (0.50–0.618)
         self._fib_zone = pg.LinearRegionItem(
@@ -261,6 +288,9 @@ class LiveChartWidget(QWidget):
         axis_font = QFont("Inter", max(9, font_size - 2))
         self._plot.getAxis("left").setTickFont(axis_font)
         self._plot.getAxis("bottom").setTickFont(axis_font)
+        self._lbl_legend.setStyleSheet(
+            f"color: #94a3b8; font-size: {max(11, font_size - 2)}px; font-weight: 700; background: transparent;"
+        )
         self._plot.showGrid(x=show_grid, y=show_grid, alpha=0.16 if show_grid else 0.0)
         self._visible_bars = max(30, min(200, int(visible_bars)))
         self._show_levels = bool(show_levels)
@@ -367,13 +397,28 @@ class LiveChartWidget(QWidget):
         self._last_fib_zone = None
         self._last_intrabar_paint_ts = 0.0
 
+    def _refresh_legend(self, active_keys: Sequence[str], *, has_fib: bool) -> None:
+        parts: list[str] = []
+        seen: set[str] = set()
+        for key in active_keys:
+            meta = _OVERLAY_META.get(key)
+            if meta is None or key in seen:
+                continue
+            seen.add(key)
+            label, color, sym = meta
+            parts.append(f"<span style='color:{color};'>{sym} {label}</span>")
+        if has_fib:
+            parts.append("<span style='color:#f59e0b;'>■ Zona Dorada Fib (0.50–0.618)</span>")
+        self._lbl_legend.setText("   ·   ".join(parts))
+
     def update_dynamic_overlays(
         self,
         overlay_series: dict[str, Sequence[float | None]],
         *,
         fib_zone: tuple[float, float] | None = None,
     ) -> None:
-        """Dibuja únicamente los overlays del grupo activo (oculta el resto)."""
+        """Dibuja únicamente los overlays del grupo activo (oculta el resto) y actualiza leyenda."""
+        visible_keys: list[str] = []
         for key, curve in self._overlay_curves.items():
             vals = overlay_series.get(key)
             if vals:
@@ -381,15 +426,19 @@ class LiveChartWidget(QWidget):
                 ys = [float(v) for v in vals if v is not None]
                 curve.setData(xs, ys)
                 curve.show()
+                visible_keys.append(key)
             else:
                 curve.setData([], [])
                 curve.hide()
 
-        if fib_zone is not None and fib_zone[1] > fib_zone[0]:
+        has_fib = fib_zone is not None and fib_zone[1] > fib_zone[0]
+        if has_fib:
+            assert fib_zone is not None
             self._fib_zone.setRegion(fib_zone)
             self._fib_zone.show()
         else:
             self._fib_zone.hide()
+        self._refresh_legend(visible_keys, has_fib=has_fib)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         self.fit_to_candles()

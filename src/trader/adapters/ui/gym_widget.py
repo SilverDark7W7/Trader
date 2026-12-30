@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from trader.adapters.feeds.resampling import INTRADAY_TIMEFRAMES, timeframe_display_label
 from trader.adapters.ui.chart_widget import LiveChartWidget, format_price_label
 from trader.adapters.ui.icons import app_icon, app_pixmap
 from trader.adapters.ui.theme import (
@@ -31,10 +32,17 @@ from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
 from trader.adapters.ui.view_model import MarketViewModel
 from trader.application.gym_service import GymService, GymStepResult
 from trader.config import StrategiesCatalog, UiPreferences, load_strategies_catalog
-from trader.domain.engine.indicators import IncrementalEMA
+from trader.domain.engine.indicators import (
+    IncrementalBollinger,
+    IncrementalEMA,
+    IncrementalKeltner,
+    IncrementalVWAP,
+    RollingMean,
+)
 from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr
 from trader.domain.journal.risk_advisor import RiskContext
 from trader.domain.models import Side, SignalStage
+from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
 
 
 class GymWidget(QWidget):
@@ -80,6 +88,20 @@ class GymWidget(QWidget):
         lbl_t = QLabel("Modo Gimnasio")
         lbl_t.setObjectName("Title")
 
+        self._lbl_session_badge = QLabel(f"{self._vm.active_symbol} · Velas {self._vm.active_timeframe}")
+        self._lbl_session_badge.setStyleSheet(
+            f"color: {ACCENT_CYAN}; background-color: rgba(56, 189, 248, 0.14); "
+            f"border: 1px solid {ACCENT_CYAN}; border-radius: 6px; padding: 3px 9px; font-weight: 800;"
+        )
+
+        self._cmb_tf = QComboBox()
+        self._cmb_tf.setToolTip("Elige la temporalidad de velas con la que quieres entrenar en el Gimnasio.")
+        for tf in INTRADAY_TIMEFRAMES:
+            self._cmb_tf.addItem(timeframe_display_label(tf), tf)
+        idx_tf = self._cmb_tf.findData(self._vm.active_timeframe)
+        if idx_tf >= 0:
+            self._cmb_tf.setCurrentIndex(idx_tf)
+
         self._cmb_group = QComboBox()
         self._cmb_group.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._cmb_group.setMinimumContentsLength(14)
@@ -106,6 +128,8 @@ class GymWidget(QWidget):
 
         row1.addWidget(ico)
         row1.addWidget(lbl_t)
+        row1.addWidget(self._lbl_session_badge)
+        row1.addWidget(self._cmb_tf)
         row1.addWidget(self._cmb_group, 1)
         row1.addWidget(self._btn_load)
         row1.addWidget(self._btn_toggle_guide)
@@ -322,27 +346,32 @@ class GymWidget(QWidget):
 
     def load_current_asset_session(self) -> None:
         self.pause_playback()
-        gid = self._cmb_group.currentData() or self._vm.active_group_id
+        gid = str(self._cmb_group.currentData() or self._vm.active_group_id)
         sym = self._vm.active_symbol
-        tf = self._vm.active_timeframe
-        live_fallback = [c for c in self._vm.active_candles() if c.is_closed]
+        tf = str(self._cmb_tf.currentData() or self._vm.active_timeframe)
+        live_fallback = (
+            [c for c in self._vm.active_candles() if c.is_closed]
+            if tf == self._vm.active_timeframe
+            else []
+        )
         try:
-            rem = self._gym.start_session(symbol=sym, timeframe=tf, group_id=str(gid))
+            rem = self._gym.start_session(symbol=sym, timeframe=tf, group_id=gid)
         except ValueError:
             if len(live_fallback) >= 25:
                 rem = self._gym.start_session(
                     symbol=sym,
                     timeframe=tf,
-                    group_id=str(gid),
+                    group_id=gid,
                     candles=live_fallback,
                 )
             else:
                 self._lbl_mentor.setText(
                     f"No hay suficientes velas cerradas en caché para {sym} {tf}. "
-                    "Espera a que cargue el gráfico En Vivo o corre un backtest."
+                    "Abre esa temporalidad en 'En Vivo' o corre un backtest para cachearla."
                 )
                 return
         self._planned_sl_tp = None
+        self._lbl_session_badge.setText(f"{sym} · Velas {tf}")
         self._chart.reset_series_focus()
         self._set_controls_enabled(True)
         self._lbl_remaining.setText(f"{rem} velas ocultas")
@@ -490,13 +519,82 @@ class GymWidget(QWidget):
         self._lbl_position.setText(f"Pasada anotada: '{note.reason}'. Avanzando +1 vela...")
         self.step_one()
 
+    def _compute_overlay_series(
+        self,
+        candles: list,
+        overlay_keys: set[str],
+    ) -> dict[str, list[float | None]]:
+        out: dict[str, list[float | None]] = {}
+        if not candles or not overlay_keys:
+            return out
+        if "ema_20" in overlay_keys:
+            ema_f = IncrementalEMA(20)
+            out["ema_20"] = [ema_f.update(c.close) for c in candles]
+        if "ema_50" in overlay_keys:
+            ema_s = IncrementalEMA(50)
+            out["ema_50"] = [ema_s.update(c.close) for c in candles]
+        if "sma_50" in overlay_keys:
+            s50 = RollingMean(50)
+            out["sma_50"] = [s50.update(c.close) for c in candles]
+        if "sma_200" in overlay_keys:
+            s200 = RollingMean(200)
+            out["sma_200"] = [s200.update(c.close) for c in candles]
+        if overlay_keys & {"bb_upper", "bb_mid", "bb_lower", "bollinger"}:
+            bb = IncrementalBollinger(20, 2.0)
+            u_v: list[float | None] = []
+            m_v: list[float | None] = []
+            l_v: list[float | None] = []
+            for c in candles:
+                res = bb.update(c.close)
+                if res is None:
+                    m_v.append(None); u_v.append(None); l_v.append(None)
+                else:
+                    m_v.append(res[0]); u_v.append(res[1]); l_v.append(res[2])
+            out["bb_upper"] = u_v
+            out["bb_mid"] = m_v
+            out["bb_lower"] = l_v
+        if overlay_keys & {"kc_upper", "kc_lower", "keltner"}:
+            kc = IncrementalKeltner(20, 14, 1.5)
+            ku_v: list[float | None] = []
+            kl_v: list[float | None] = []
+            for c in candles:
+                res = kc.update(c.high, c.low, c.close)
+                if res is None:
+                    ku_v.append(None); kl_v.append(None)
+                else:
+                    ku_v.append(res[1]); kl_v.append(res[2])
+            out["kc_upper"] = ku_v
+            out["kc_lower"] = kl_v
+        if "vwap" in overlay_keys:
+            vw = IncrementalVWAP()
+            out["vwap"] = [vw.update(c.open_time_ms, c.high, c.low, c.close, c.volume) for c in candles]
+        return out
+
     def _refresh_view(self, step: GymStepResult | None = None) -> None:
         visible = self._gym.visible_candles()
-        ema_f_calc = IncrementalEMA(20)
-        ema_s_calc = IncrementalEMA(50)
-        ef = [ema_f_calc.update(c.close) for c in visible]
-        es = [ema_s_calc.update(c.close) for c in visible]
-        self._chart.update_chart(visible, ef, es, [], force_focus=False)
+        cur_gid = str(self._cmb_group.currentData() or "impulso_rapido")
+        cfg = self._catalog.get(cur_gid)
+        overlay_keys: set[str] = set(cfg.overlays) if cfg is not None else {"ema_20", "ema_50"}
+        fib_zone: tuple[float, float] | None = None
+        ctx = self._gym.last_context
+        if ctx is not None:
+            for ov in ctx.overlays:
+                if isinstance(ov, ChartOverlay):
+                    if ov.kind is OverlayKind.ZONE and ov.value_low is not None and ov.value_high is not None:
+                        fib_zone = (ov.value_low, ov.value_high)
+                    else:
+                        overlay_keys.add(ov.key)
+        overlay_series = self._compute_overlay_series(visible, overlay_keys)
+        self._chart.update_chart(
+            visible,
+            overlay_series.get("ema_20", []),
+            overlay_series.get("ema_50", []),
+            [],
+            force_focus=False,
+            overlay_series=overlay_series,
+            fib_zone=fib_zone,
+            group_id=cur_gid,
+        )
 
         open_t = self._gym.open_trade
         if open_t is not None:
