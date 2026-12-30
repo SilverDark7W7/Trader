@@ -625,8 +625,8 @@ class SettingsWidget(QWidget):
         sec_chart_lay.addLayout(ch_row2)
         lay.addWidget(sec_chart)
 
-        # Sección 3: Overlay Flotante y Alertas Sonoras
-        sec_ov, sec_ov_lay = self._make_section("Overlay Flotante y Alertas", "overlay", COLOR_AMBER)
+        # Sección 3: Segundo Plano, Overlay Flotante y Alertas Sonoras
+        sec_ov, sec_ov_lay = self._make_section("Segundo Plano, Overlay y Alertas", "overlay", COLOR_AMBER)
 
         ov_row1 = QHBoxLayout()
         ov_row1.setSpacing(10)
@@ -664,6 +664,17 @@ class SettingsWidget(QWidget):
         ov_row3.addStretch(1)
         ov_row3.addWidget(self._btn_test_sound)
         sec_ov_lay.addLayout(ov_row3)
+
+        self._chk_run_in_background = QCheckBox(
+            "Al cerrar la ventana (X), mantener Trader en segundo plano (bandeja / minimizado)"
+        )
+        self._chk_run_in_background.setToolTip(
+            "Cuando está activo, cerrar la ventana pausa el repintado del gráfico para ahorrar CPU/GPU "
+            "mientras Auto, Paper, el Auxiliar Chartista y las alertas siguen operando en vivo. "
+            "Usa 'Herramientas → Salir completamente' (Ctrl+Q) para cerrar del todo."
+        )
+        self._chk_run_in_background.toggled.connect(self._emit_live)
+        sec_ov_lay.addWidget(self._chk_run_in_background)
         lay.addWidget(sec_ov)
 
         # Sección 4: Estado de Conexión y Rutas (solo lectura)
@@ -740,6 +751,7 @@ class SettingsWidget(QWidget):
             self._lbl_ghost_pct.setText(f"{self._slider_ghost_opacity.value()}%")
             self._chk_show_overlay.setChecked(clean.show_overlay_on_start)
             self._chk_sound.setChecked(clean.sound_enabled)
+            self._chk_run_in_background.setChecked(clean.run_in_background_on_close)
             self._chk_auto_close.setChecked(clean.auto_close_manual_sl_tp)
             self._chk_lock_sl_widening.setChecked(clean.lock_sl_widening)
             self._spin_auto_prob.setValue(int(round(clean.auto_min_probability * 100)))
@@ -789,6 +801,7 @@ class SettingsWidget(QWidget):
             overlay_opacity=self._slider_ov_opacity.value() / 100.0,
             ghost_opacity=self._slider_ghost_opacity.value() / 100.0,
             sound_enabled=self._chk_sound.isChecked(),
+            run_in_background_on_close=self._chk_run_in_background.isChecked(),
             auto_close_manual_sl_tp=self._chk_auto_close.isChecked(),
             lock_sl_widening=self._chk_lock_sl_widening.isChecked(),
             auto_min_probability=self._spin_auto_prob.value() / 100.0,

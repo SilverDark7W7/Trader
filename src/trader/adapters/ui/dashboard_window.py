@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QBrush, QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
@@ -173,6 +173,8 @@ class DashboardWindow(QMainWindow):
     request_toggle_autopilot = Signal(bool)
     request_reset_learning = Signal()
     request_apply_paper_balance = Signal(float, float)
+    request_enter_background = Signal()
+    request_quit_app = Signal()
 
     def __init__(
         self,
@@ -237,6 +239,9 @@ class DashboardWindow(QMainWindow):
         self._loading_symbol: str | None = None
         self._tf_buttons: dict[str, QPushButton] = {}
         self._live_chart_paused: bool = False
+        self._window_in_background: bool = False
+        self._background_close_intercept: bool = False
+        self._force_quit: bool = False
         self._gym_widget = gym_widget
         self._journal_widget = journal_widget
         if self._gym_widget is not None and hasattr(self._gym_widget, "request_open_gym_journal"):
@@ -345,6 +350,12 @@ class DashboardWindow(QMainWindow):
 
         shortcut_fullscreen = QShortcut(QKeySequence("F11"), self)
         shortcut_fullscreen.activated.connect(self._toggle_fullscreen_shortcut)
+
+        shortcut_bg = QShortcut(QKeySequence("Ctrl+Shift+B"), self)
+        shortcut_bg.activated.connect(self.request_enter_background.emit)
+
+        shortcut_quit = QShortcut(QKeySequence("Ctrl+Q"), self)
+        shortcut_quit.activated.connect(self._on_quit_requested)
 
         self._vm.state_changed.connect(self.refresh_state)
         self._vm.candles_changed.connect(self.refresh_chart)
@@ -456,6 +467,12 @@ class DashboardWindow(QMainWindow):
         self._act_sound.setChecked(True)
         self._act_sound.toggled.connect(self._on_sound_action_toggled)
 
+        act_bg = QAction(app_icon("overlay", ACCENT_CYAN), "Enviar a segundo plano (Ctrl+Shift+B)", self)
+        act_bg.triggered.connect(self.request_enter_background.emit)
+
+        act_quit = QAction(app_icon("close", COLOR_RED), "Salir completamente (Ctrl+Q)", self)
+        act_quit.triggered.connect(self._on_quit_requested)
+
         self._tools_menu.addAction(act_pos_win)
         self._tools_menu.addSeparator()
         self._tools_menu.addAction(self._act_ghost)
@@ -464,10 +481,88 @@ class DashboardWindow(QMainWindow):
         self._tools_menu.addAction(act_capture)
         self._tools_menu.addSeparator()
         self._tools_menu.addAction(self._act_sound)
+        self._tools_menu.addSeparator()
+        self._tools_menu.addAction(act_bg)
+        self._tools_menu.addAction(act_quit)
         self._btn_tools.setMenu(self._tools_menu)
         layout.addWidget(self._btn_tools)
 
         return bar
+
+    def set_background_close_intercept(self, enabled: bool) -> None:
+        """Activa el interceptado del botón cerrar (X) para mantener la app viva en segundo plano."""
+        self._background_close_intercept = bool(enabled)
+
+    def prepare_force_quit(self) -> None:
+        """Permite cerrar la ventana definitivamente sin enviarla a segundo plano."""
+        self._force_quit = True
+
+    def _on_quit_requested(self) -> None:
+        self._force_quit = True
+        self.request_quit_app.emit()
+
+    @property
+    def is_in_background(self) -> bool:
+        return self._window_in_background
+
+    def set_background_mode(self, active: bool) -> None:
+        """Pausa/reanuda repintados costosos del gráfico al entrar o salir de segundo plano.
+
+        Los hilos de datos, PaperTrader, AutoPilot, Auxiliar Chartista y vigilancia SL/TP
+        siguen operando al 100% en segundo plano.
+        """
+        new_state = bool(active)
+        if new_state == self._window_in_background:
+            return
+        self._window_in_background = new_state
+        if new_state:
+            if self._clock_timer.isActive():
+                self._clock_timer.stop()
+        else:
+            if not self._clock_timer.isActive():
+                self._clock_timer.start()
+            self.refresh_state()
+            self.refresh_chart()
+            if self._pages.currentIndex() == 0:
+                self._chart.ensure_visible_repaint()
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self.isMinimized():
+                self.set_background_mode(True)
+            elif self.isVisible():
+                self.set_background_mode(False)
+
+    def hideEvent(self, event: object) -> None:
+        super().hideEvent(event)  # type: ignore[arg-type]
+        self.set_background_mode(True)
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)  # type: ignore[arg-type]
+        if not self.isMinimized():
+            self.set_background_mode(False)
+            QTimer.singleShot(0, self._repaint_after_restore)
+
+    def _repaint_after_restore(self) -> None:
+        if not self._window_in_background and self.isVisible() and not self.isMinimized():
+            self.refresh_state()
+            self.refresh_chart()
+            if self._pages.currentIndex() == 0:
+                self._chart.ensure_visible_repaint()
+
+    def closeEvent(self, event: object) -> None:
+        if (
+            not self._force_quit
+            and self._background_close_intercept
+            and self._prefs.run_in_background_on_close
+        ):
+            event.ignore()  # type: ignore[attr-defined]
+            self.request_enter_background.emit()
+            return
+        super().closeEvent(event)  # type: ignore[arg-type]
+        if self._background_close_intercept:
+            self.request_quit_app.emit()
 
     def _on_sound_action_toggled(self, enabled: bool) -> None:
         self._act_sound.setIcon(
@@ -1720,7 +1815,7 @@ class DashboardWindow(QMainWindow):
             self._lbl_bias_notice.hide()
 
     def refresh_chart(self) -> None:
-        if self._live_chart_paused:
+        if self._live_chart_paused or self._window_in_background:
             return
         candles = self._vm.active_candles()
         if candles:

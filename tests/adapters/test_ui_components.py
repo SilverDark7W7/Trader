@@ -2055,3 +2055,55 @@ def test_chartist_assistant_ui_settings_alerts_and_min_size() -> None:
     ms = dash.minimumSizeHint()
     assert ms.width() <= 1150 and ms.height() <= 600
     dash.close()
+
+
+def test_dashboard_background_mode_pauses_chart_and_intercepts_close(tmp_path: Path) -> None:
+    """Modo segundo plano: intercepta cerrar (X), pausa repintados/timer y restaura al volver."""
+    from trader.config import UiPreferences, load_ui_preferences, save_ui_preferences
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+    vm.load_history("BTCUSDT", "15m", [_candle(i, 95_000.0 + i * 5.0) for i in range(40)])
+    dash = DashboardWindow(
+        vm,
+        ["BTCUSDT"],
+        ["1m", "5m", "15m"],
+        preferences=UiPreferences(run_in_background_on_close=True),
+    )
+
+    bg_calls: list[bool] = []
+    quit_calls: list[bool] = []
+    dash.request_enter_background.connect(lambda: bg_calls.append(True))
+    dash.request_quit_app.connect(lambda: quit_calls.append(True))
+    dash.set_background_close_intercept(True)
+
+    # 1) Al cerrar con (X) teniendo run_in_background_on_close=True -> intercepta y emite enter_background
+    dash.close()
+    assert len(bg_calls) == 1
+    assert len(quit_calls) == 0
+
+    # 2) Entrar en modo segundo plano pausa el timer y bloquea repintados costosos del gráfico
+    dash.set_background_mode(True)
+    assert dash.is_in_background is True
+    assert not dash._clock_timer.isActive()
+
+    # 3) Al volver de segundo plano, reanuda timer y permite repintar de inmediato
+    dash.set_background_mode(False)
+    assert dash.is_in_background is False
+    assert dash._clock_timer.isActive()
+
+    # 4) Persistencia de preferencia run_in_background_on_close vía config.py + SettingsWidget
+    sw = dash._settings_widget
+    assert sw.current_preferences().run_in_background_on_close is True
+    p_off = UiPreferences(run_in_background_on_close=False)
+    pref_path = tmp_path / "ui_prefs_bg.json"
+    save_ui_preferences(p_off, pref_path)
+    loaded = load_ui_preferences(pref_path)
+    assert loaded.run_in_background_on_close is False
+    sw.load_preferences(loaded)
+    assert sw.current_preferences().run_in_background_on_close is False
+
+    # 5) Salir completamente (prepare_force_quit) sí cierra y emite request_quit_app
+    dash.prepare_force_quit()
+    dash.close()
+    assert len(quit_calls) == 1

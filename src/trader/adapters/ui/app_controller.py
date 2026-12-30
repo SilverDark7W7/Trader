@@ -9,7 +9,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
@@ -29,11 +30,13 @@ from trader.adapters.ui.dashboard_window import DashboardWindow
 from trader.adapters.ui.data_thread import DataWorkerThread, _groups_metadata_from
 from trader.adapters.ui.gym_widget import GymWidget
 from trader.adapters.ui.hotkeys import GlobalHotkeys
+from trader.adapters.ui.icons import app_icon
 from trader.adapters.ui.journal_widget import JournalWidget
 from trader.adapters.ui.overlay_window import OverlayWindow
 from trader.adapters.ui.position_monitor_window import PositionMonitorWindow
 from trader.adapters.ui.region_selector import RegionSelectorOverlay
 from trader.adapters.ui.sound import SoundPlayer
+from trader.adapters.ui.theme import ACCENT_CYAN, COLOR_RED, TEXT_PRIMARY
 from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
 from trader.application.autopilot_service import AutoPilotService
@@ -55,6 +58,7 @@ from trader.domain.regime.classifier import MarketRegime
 from trader.domain.strategies.recommender import StrategyRecommender
 from trader.domain.events import (
     AntiTiltAlert,
+    AutoPilotStateChanged,
     LatencyUpdated,
     PaperPositionUpdated,
     PaperTradeClosed,
@@ -1033,6 +1037,140 @@ def run_desktop_ui(
         lambda tid: open_levels_dialog(True, tid)
     )
 
+    # --- Modo Segundo Plano + Bandeja del Sistema (Linux/Windows) ---
+    tray: QSystemTrayIcon | None = None
+    act_tray_status: QAction | None = None
+    last_tray_summary: list[str] = [""]
+    bg_notified_once: list[bool] = [False]
+
+    def restore_from_background() -> None:
+        dashboard.showNormal()
+        dashboard.raise_()
+        dashboard.activateWindow()
+        dashboard.set_background_mode(False)
+
+    def quit_completely() -> None:
+        dashboard.prepare_force_quit()
+        if tray is not None:
+            tray.hide()
+        overlay.close()
+        position_monitor.close()
+        dashboard.close()
+        app.quit()
+
+    def enter_background() -> None:
+        _persist_live_paper_balance(paper_trader.balance)
+        if tray is not None and tray.isVisible():
+            dashboard.hide()
+            dashboard.set_background_mode(True)
+            if not bg_notified_once[0]:
+                bg_notified_once[0] = True
+                tray.showMessage(
+                    "Trader en segundo plano",
+                    "Auto, Paper, el Auxiliar Chartista y las alertas siguen operando en vivo. "
+                    "Haz clic en el icono de bandeja para volver.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    3500,
+                )
+        else:
+            # Fallback seguro cuando el escritorio no expone bandeja (ej. GNOME sin AppIndicator):
+            # minimiza al dock/barra de tareas pausando repintados del gráfico para ahorrar CPU/GPU.
+            dashboard.showMinimized()
+            dashboard.set_background_mode(True)
+            vm.status_message.emit(
+                "Trader en segundo plano (minimizado) · Auto, Paper y Auxiliar siguen activos. "
+                "Usa Herramientas → Salir completamente (Ctrl+Q) para cerrar."
+            )
+
+    def _toggle_overlay_from_tray() -> None:
+        want = not overlay.isVisible()
+        toggle_overlay(want)
+        dashboard._btn_overlay.blockSignals(True)
+        dashboard._btn_overlay.setChecked(want)
+        dashboard._btn_overlay.blockSignals(False)
+
+    def _update_tray_summary() -> None:
+        if tray is None:
+            return
+        auto_lbl = (
+            "Auto: FRENADO"
+            if vm.autopilot_braked and not vm.autopilot_enabled
+            else ("Auto: ACTIVO" if vm.autopilot_enabled else "Auto: OFF")
+        )
+        paper_lbl = f"Paper: ${paper_trader.balance:,.2f}" if paper_trader.enabled else "Paper: OFF"
+        open_n = len(paper_trader.open_positions)
+        summary = f"Trader · {vm.active_symbol} {vm.active_timeframe} · {auto_lbl} · {paper_lbl} ({open_n} abiertas)"
+        if summary == last_tray_summary[0]:
+            return
+        last_tray_summary[0] = summary
+        tray.setToolTip(summary)
+        if act_tray_status is not None:
+            act_tray_status.setText(f"{auto_lbl} · {paper_lbl}")
+
+    def _notify_tray_event(event: object) -> None:
+        if tray is None or not tray.isVisible() or not dashboard.is_in_background:
+            return
+        if isinstance(event, PaperTradeClosed):
+            tr = event.trade
+            r_v = tr.r_multiple or 0.0
+            side_t = "COMPRA" if tr.side is Side.BUY else "VENTA"
+            tray.showMessage(
+                f"Paper cerrado · {tr.symbol}",
+                f"{side_t} cerró en {r_v:+.2f}R (Balance: ${event.balance:,.2f})",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+        elif isinstance(event, AutoPilotStateChanged) and event.braked:
+            tray.showMessage(
+                "Trader · Auto FRENADO",
+                event.reason,
+                QSystemTrayIcon.MessageIcon.Warning,
+                4000,
+            )
+        elif isinstance(event, TradeSlTpHit):
+            tray.showMessage(
+                f"Trader · {event.hit_level} en {event.trade.symbol}",
+                f"Nivel {event.hit_level} alcanzado @ {event.hit_price:g}",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000,
+            )
+
+    if not overlay_only and QSystemTrayIcon.isSystemTrayAvailable():
+        tray = QSystemTrayIcon(app_icon("live", ACCENT_CYAN), dashboard)
+        tray_menu = QMenu(dashboard)
+        act_open = QAction(app_icon("live", ACCENT_CYAN), "Abrir Trader", tray_menu)
+        act_open.triggered.connect(restore_from_background)
+        act_ov = QAction(app_icon("overlay", TEXT_PRIMARY), "Mostrar / Ocultar Overlay", tray_menu)
+        act_ov.triggered.connect(_toggle_overlay_from_tray)
+        act_tray_status = QAction("Auto: OFF", tray_menu)
+        act_tray_status.setEnabled(False)
+        act_exit = QAction(app_icon("close", COLOR_RED), "Salir completamente", tray_menu)
+        act_exit.triggered.connect(quit_completely)
+        tray_menu.addAction(act_open)
+        tray_menu.addAction(act_ov)
+        tray_menu.addSeparator()
+        tray_menu.addAction(act_tray_status)
+        tray_menu.addSeparator()
+        tray_menu.addAction(act_exit)
+        tray.setContextMenu(tray_menu)
+        tray.activated.connect(
+            lambda reason: restore_from_background()
+            if reason in (
+                QSystemTrayIcon.ActivationReason.Trigger,
+                QSystemTrayIcon.ActivationReason.DoubleClick,
+            )
+            else None
+        )
+        tray.show()
+        app.setQuitOnLastWindowClosed(False)
+        vm.state_changed.connect(_update_tray_summary)
+        bridge.event_received.connect(_notify_tray_event, Qt.ConnectionType.QueuedConnection)
+        _update_tray_summary()
+
+    dashboard.set_background_close_intercept(True)
+    dashboard.request_enter_background.connect(enter_background)
+    dashboard.request_quit_app.connect(quit_completely)
+
     dashboard.request_toggle_overlay.connect(toggle_overlay)
     dashboard.request_toggle_ghost.connect(vm.set_ghost_mode)
     dashboard.request_select_region.connect(open_region_selector)
@@ -1113,6 +1251,8 @@ def run_desktop_ui(
             _persist_live_paper_balance(paper_trader.balance)
         except Exception:
             pass
+        if tray is not None:
+            tray.hide()
         if open_pos_poller is not None:
             open_pos_poller.stop()
         if hotkeys is not None:
