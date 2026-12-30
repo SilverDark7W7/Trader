@@ -175,6 +175,7 @@ class DashboardWindow(QMainWindow):
     request_apply_paper_balance = Signal(float, float)
     request_enter_background = Signal()
     request_quit_app = Signal()
+    restored_from_background = Signal()
 
     def __init__(
         self,
@@ -525,6 +526,7 @@ class DashboardWindow(QMainWindow):
             self.refresh_chart()
             if self._pages.currentIndex() == 0:
                 self._chart.ensure_visible_repaint()
+            self.restored_from_background.emit()
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)

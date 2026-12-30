@@ -185,6 +185,17 @@ class OverlayWindow(QWidget):
     def _refresh_countdown(self) -> None:
         self._lbl_countdown.setText(f"Cierre vela: {self._vm.countdown_text()}")
 
+    def hideEvent(self, event: object) -> None:
+        super().hideEvent(event)  # type: ignore[arg-type]
+        if self._countdown_timer.isActive():
+            self._countdown_timer.stop()
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)  # type: ignore[arg-type]
+        if not self._countdown_timer.isActive():
+            self._countdown_timer.start()
+        self.refresh()
+
     def apply_preferences(self, prefs: UiPreferences) -> None:
         """Actualiza escala tipográfica y opacidades del overlay en vivo."""
         clean = prefs.normalized()

@@ -596,9 +596,10 @@ def run_desktop_ui(
             return
         sound.play("buy" if event.hit_level.upper() == "TP" else "critical")
         if event.auto_closed:
-            after_shot = perform_capture(f"despues_{event.hit_level.lower()}")
-            if after_shot is not None:
-                journal_service.attach_after_screenshot(event.trade.trade_id, after_shot)
+            if not dashboard.is_in_background:
+                after_shot = perform_capture(f"despues_{event.hit_level.lower()}")
+                if after_shot is not None:
+                    journal_service.attach_after_screenshot(event.trade.trade_id, after_shot)
             journal_widget.refresh()
         dashboard.show_sl_tp_hit_notice(event)
 
@@ -1042,12 +1043,26 @@ def run_desktop_ui(
     act_tray_status: QAction | None = None
     last_tray_summary: list[str] = [""]
     bg_notified_once: list[bool] = [False]
+    restore_secondary: dict[str, bool] = {"overlay": False, "monitor": False}
+
+    def _restore_secondary_windows() -> None:
+        if restore_secondary["overlay"]:
+            restore_secondary["overlay"] = False
+            overlay.show()
+            dashboard._btn_overlay.blockSignals(True)
+            dashboard._btn_overlay.setChecked(True)
+            dashboard._btn_overlay.blockSignals(False)
+        if restore_secondary["monitor"]:
+            restore_secondary["monitor"] = False
+            position_monitor.refresh()
+            position_monitor.show()
 
     def restore_from_background() -> None:
         dashboard.showNormal()
         dashboard.raise_()
         dashboard.activateWindow()
         dashboard.set_background_mode(False)
+        _restore_secondary_windows()
 
     def quit_completely() -> None:
         dashboard.prepare_force_quit()
@@ -1060,6 +1075,13 @@ def run_desktop_ui(
 
     def enter_background() -> None:
         _persist_live_paper_balance(paper_trader.balance)
+        # Ocultar TODAS las ventanas flotantes secundarias (Overlay y Monitor) para despejar el escritorio
+        if overlay.isVisible():
+            restore_secondary["overlay"] = True
+            overlay.hide()
+        if position_monitor.isVisible():
+            restore_secondary["monitor"] = True
+            position_monitor.hide()
         if tray is not None and tray.isVisible():
             dashboard.hide()
             dashboard.set_background_mode(True)
@@ -1067,7 +1089,7 @@ def run_desktop_ui(
                 bg_notified_once[0] = True
                 tray.showMessage(
                     "Trader en segundo plano",
-                    "Auto, Paper, el Auxiliar Chartista y las alertas siguen operando en vivo. "
+                    "Auto, AUTO PAR, Paper y el Auxiliar Chartista siguen operando en vivo. "
                     "Haz clic en el icono de bandeja para volver.",
                     QSystemTrayIcon.MessageIcon.Information,
                     3500,
@@ -1078,7 +1100,7 @@ def run_desktop_ui(
             dashboard.showMinimized()
             dashboard.set_background_mode(True)
             vm.status_message.emit(
-                "Trader en segundo plano (minimizado) · Auto, Paper y Auxiliar siguen activos. "
+                "Trader en segundo plano (minimizado) · Auto, AUTO PAR, Paper y Auxiliar siguen activos. "
                 "Usa Herramientas → Salir completamente (Ctrl+Q) para cerrar."
             )
 
@@ -1170,6 +1192,7 @@ def run_desktop_ui(
     dashboard.set_background_close_intercept(True)
     dashboard.request_enter_background.connect(enter_background)
     dashboard.request_quit_app.connect(quit_completely)
+    dashboard.restored_from_background.connect(_restore_secondary_windows)
 
     dashboard.request_toggle_overlay.connect(toggle_overlay)
     dashboard.request_toggle_ghost.connect(vm.set_ghost_mode)
