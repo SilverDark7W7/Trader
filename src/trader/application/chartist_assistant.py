@@ -12,6 +12,7 @@ from trader.application.paper_trader import PaperTrader
 from trader.application.shadow_tracker import ShadowTracker
 from trader.domain.analysis.chartist import (
     CHARTIST_PATTERN_IDS,
+    CHARTIST_PATTERN_NAMES,
     ChartistDetectorEngine,
     ChartistSignal,
     is_chartist_pattern,
@@ -19,6 +20,7 @@ from trader.domain.analysis.chartist import (
 from trader.domain.events import (
     CandleUpdated,
     ChartistNotice,
+    ChartistThoughtUpdated,
     DriftStatusUpdated,
     PaperTradeClosed,
     ShadowTradeResolved,
@@ -76,6 +78,8 @@ class ChartistAssistantService:
         self._statuses: dict[tuple[MarketType, str, str], ChartistPatternStatus] = {}
         self._last_ctx: dict[str, StrategyContextUpdated] = {}
         self._pattern_drift: dict[tuple[MarketType, str, str], str] = {}
+        self._closed_candles_seen: dict[tuple[str, str], int] = {}
+        self._last_active_pair: tuple[str, str, MarketType] | None = None
 
     def update_settings(
         self,
@@ -95,6 +99,65 @@ class ChartistAssistantService:
                     rolling_demote_window=self._lifecycle_cfg.rolling_demote_window,
                     min_recent_for_demote=self._lifecycle_cfg.min_recent_for_demote,
                 )
+            active = self._last_active_pair
+        if active is not None:
+            self.publish_thought(active[0], active[1], active[2])
+
+    def _validated_names_for(self, market: MarketType, timeframe: str) -> tuple[str, ...]:
+        names: list[str] = []
+        for pid in CHARTIST_PATTERN_IDS:
+            st = self.pattern_state(market, timeframe, pid)
+            if st == "VALIDADO_ACTIVO":
+                names.append(CHARTIST_PATTERN_NAMES.get(pid, pid))
+        return tuple(names)
+
+    def publish_thought(
+        self,
+        symbol: str,
+        timeframe: str,
+        market: MarketType,
+        *,
+        thought: str | None = None,
+        last_kind: str = "idle",
+        refresh_lifecycle: bool = False,
+    ) -> None:
+        """Publica el pensamiento actual del Auxiliar para la tarjeta izquierda (0 µs intravela)."""
+        sym = symbol.upper()
+        if refresh_lifecycle:
+            for pid in CHARTIST_PATTERN_IDS:
+                self.evaluate_pattern_lifecycle(market, timeframe, pid, symbol_for_notice=sym)
+        with self._lock:
+            self._last_active_pair = (sym, timeframe, market)
+            en = self.enabled
+            allow_ex = self.allow_execution
+            seen = self._closed_candles_seen.get((sym, timeframe), 0)
+        validated = self._validated_names_for(market, timeframe)
+        if not en:
+            badge = "OFF"
+            txt = "Desactivado en Configuración."
+            kind_eff = "idle"
+        else:
+            badge = "PAPER" if allow_ex else "SOMBRA"
+            kind_eff = last_kind
+            if thought:
+                txt = thought
+            elif seen == 0:
+                txt = f"Escuchando {sym} {timeframe} · esperando cierre de vela para evaluar 6 patrones."
+            else:
+                txt = f"Vela #{seen} cerrada ({sym} {timeframe}): sin patrón claro; esperando próximo cierre."
+        self._publish(
+            ChartistThoughtUpdated(
+                symbol=sym,
+                timeframe=timeframe,
+                enabled=en,
+                allow_execution=allow_ex,
+                status_badge=badge,
+                validated_patterns=validated,
+                thought=txt,
+                last_kind=kind_eff,
+                candles_seen=seen,
+            )
+        )
 
     def pattern_state(
         self,
@@ -258,8 +321,10 @@ class ChartistAssistantService:
             )
         return status
 
-    def _process_signal(self, sig: ChartistSignal) -> None:
+    def _process_signal(self, sig: ChartistSignal) -> tuple[str, str]:
         sym = sig.symbol.upper()
+        p_name = CHARTIST_PATTERN_NAMES.get(sig.pattern_id, sig.pattern_id)
+        dir_txt = "COMPRA" if sig.direction.value == "buy" else "VENTA"
         # 1) Paridad 1:1 con reglas reales del broker desde las simulaciones
         broker_res = self._paper.validate_order(
             market=sig.market,
@@ -280,7 +345,7 @@ class ChartistAssistantService:
                     message=msg,
                 )
             )
-            return
+            return "blocked", f"{p_name} ({dir_txt}) bloqueado: {broker_res.reason}"
 
         so = broker_res.order
         ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
@@ -347,7 +412,7 @@ class ChartistAssistantService:
                         ),
                     )
                 )
-                return
+                return "executed", f"{p_name} ({dir_txt}) → Ejecutada en Paper (margen ${so.required_margin_usd:.2f})."
 
             # Bloqueado por algún candado del ejecutor central -> enviar a Sombra y avisar
             self._shadow.record_rejected(
@@ -374,7 +439,7 @@ class ChartistAssistantService:
                     message=f"[Auxiliar Chartista] {sig.pattern_id} enviado a Sombra: {exec_reason}",
                 )
             )
-            return
+            return "blocked", f"{p_name} ({dir_txt}) → Sombra ({exec_reason})."
 
         # 3) Cuarentena obligatoria (SHADOW_ONLY) o ejecución apagada -> solo ShadowTracker (0 margen, 0 cupo)
         self._shadow.record_rejected(
@@ -404,6 +469,7 @@ class ChartistAssistantService:
                 ),
             )
         )
+        return "shadow", f"{p_name} ({dir_txt}) → En Sombra ({status.state}, n={status.sample_size})."
 
     def handle(self, event: object) -> None:
         """Escucha eventos del EventBus con 0 µs en ticks intravela (solo velas cerradas)."""
@@ -455,10 +521,18 @@ class ChartistAssistantService:
             # 0 µs en ticks intravela: solo evaluar estrictamente al cierre oficial de vela
             if not c.is_closed or not self.enabled:
                 return
+            key = (c.symbol.upper(), c.timeframe)
+            with self._lock:
+                self._closed_candles_seen[key] = self._closed_candles_seen.get(key, 0) + 1
             ctx = self._last_ctx.get(c.symbol.upper())
             regime = ctx.regime if ctx is not None else "unknown"
             mtf_aligned = ctx.mtf_aligned if ctx is not None else None
             det = self._detector_for(c.symbol, c.timeframe)
             signals = det.on_closed_candle(c, regime=regime, mtf_aligned=mtf_aligned)
-            for sig in signals:
-                self._process_signal(sig)
+            if signals:
+                last_k, last_txt = "shadow", ""
+                for sig in signals:
+                    last_k, last_txt = self._process_signal(sig)
+                self.publish_thought(c.symbol, c.timeframe, c.market, thought=last_txt, last_kind=last_k)
+            else:
+                self.publish_thought(c.symbol, c.timeframe, c.market, last_kind="idle")

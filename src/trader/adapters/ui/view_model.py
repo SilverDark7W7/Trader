@@ -24,6 +24,7 @@ from trader.domain.events import (
     AutoPilotSwitchProgress,
     CandleUpdated,
     ChartistNotice,
+    ChartistThoughtUpdated,
     DriftStatusUpdated,
     FeedStatusChanged,
     LatencyUpdated,
@@ -131,6 +132,7 @@ class MarketViewModel(QObject):
         self.autopilot_reason: str = ""
         self.autopilot_consecutive_losses: int = 0
         self.autopilot_switch_progress: AutoPilotSwitchProgress | None = None
+        self.chartist_thought: ChartistThoughtUpdated | None = None
         self.active_group_id: str = "impulso_rapido"
         self.context_generation: int = 0
         self.active_position: TradeRecord | None = None
@@ -696,6 +698,11 @@ class MarketViewModel(QObject):
                 SignalStage.NEUTRAL,
                 None,
             )
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, ChartistThoughtUpdated):
+            self.chartist_thought = event
             self.state_changed.emit()
             return
 

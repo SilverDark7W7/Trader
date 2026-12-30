@@ -246,3 +246,18 @@ class ChartistNotice:
     pattern_id: str
     kind: str  # "shadow" | "promoted" | "demoted" | "blocked" | "executed"
     message: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChartistThoughtUpdated:
+    """Resumen compacto del pensamiento actual del Auxiliar Chartista (solo al cierre de vela)."""
+
+    symbol: str
+    timeframe: str
+    enabled: bool
+    allow_execution: bool
+    status_badge: str  # "SOMBRA" | "PAPER" | "OFF"
+    validated_patterns: tuple[str, ...]
+    thought: str
+    last_kind: str = "idle"  # "idle" | "shadow" | "executed" | "blocked" | "promoted" | "demoted"
+    candles_seen: int = 0

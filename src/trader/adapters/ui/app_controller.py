@@ -520,6 +520,14 @@ def run_desktop_ui(
         lambda: learning_service.load_pair_state(vm.active_symbol, vm.active_timeframe)
     )
     backtest_widget.study_completed.connect(backtest_widget.refresh_learning_panel)
+    backtest_widget.study_completed.connect(
+        lambda: chartist_assistant.publish_thought(
+            vm.active_symbol,
+            vm.active_timeframe,
+            current_market_holder[0],
+            refresh_lifecycle=True,
+        )
+    )
     dashboard.set_bias_notice(journal_widget.latest_bias_notice())
     dashboard.set_active_market_context(market)
     dashboard.set_active_group(initial_gid)
@@ -627,6 +635,12 @@ def run_desktop_ui(
         target_symbol: str,
         target_tf: str | None = None,
     ) -> None:
+        chartist_assistant.publish_thought(
+            target_symbol,
+            target_tf or vm.active_timeframe,
+            target_market,
+            refresh_lifecycle=True,
+        )
         if worker_holder[0] is not None:
             worker_holder[0].stop()
             worker_holder[0] = None

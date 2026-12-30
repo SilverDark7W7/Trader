@@ -478,7 +478,7 @@ class DashboardWindow(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         side = QFrame()
         side.setObjectName("Panel")
-        side.setFixedWidth(148)
+        side.setFixedWidth(168)
         layout = QVBoxLayout(side)
         layout.setContentsMargins(8, 10, 8, 10)
         layout.setSpacing(6)
@@ -507,6 +507,42 @@ class DashboardWindow(QMainWindow):
             layout.addWidget(btn)
             self._nav_buttons.append(btn)
         layout.addStretch(1)
+
+        # Tarjeta compacta en vivo del Auxiliar Chartista (pensamiento paralelo al sistema principal)
+        self._chartist_card = QFrame()
+        self._chartist_card.setObjectName("Card")
+        self._chartist_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Maximum)
+        c_lay = QVBoxLayout(self._chartist_card)
+        c_lay.setContentsMargins(8, 8, 8, 8)
+        c_lay.setSpacing(4)
+
+        ch_hdr = QHBoxLayout()
+        ch_hdr.setSpacing(4)
+        lbl_ch_title = QLabel("AUXILIAR")
+        lbl_ch_title.setStyleSheet(f"color: {ACCENT_CYAN}; font-size: 10px; font-weight: 800;")
+        self._lbl_chartist_badge = QLabel("SOMBRA")
+        self._lbl_chartist_badge.setStyleSheet(
+            f"color: {ACCENT_CYAN}; border: 1px solid {ACCENT_CYAN}; "
+            "border-radius: 5px; padding: 1px 5px; font-size: 9px; font-weight: 800;"
+        )
+        ch_hdr.addWidget(lbl_ch_title)
+        ch_hdr.addStretch(1)
+        ch_hdr.addWidget(self._lbl_chartist_badge)
+        c_lay.addLayout(ch_hdr)
+
+        self._lbl_chartist_validated = QLabel("Validados: 0/6")
+        self._lbl_chartist_validated.setWordWrap(True)
+        self._lbl_chartist_validated.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_chartist_validated.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 700;")
+        c_lay.addWidget(self._lbl_chartist_validated)
+
+        self._lbl_chartist_thought = QLabel("Esperando cierre de vela para evaluar 6 patrones...")
+        self._lbl_chartist_thought.setWordWrap(True)
+        self._lbl_chartist_thought.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._lbl_chartist_thought.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 10px;")
+        c_lay.addWidget(self._lbl_chartist_thought)
+
+        layout.addWidget(self._chartist_card)
         return side
 
     def toggle_sidebar(self, visible: bool) -> None:
@@ -1408,6 +1444,66 @@ class DashboardWindow(QMainWindow):
         if self._vm.active_position is not None:
             self._position_banner.show()
 
+    def _refresh_chartist_sidebar_card(self) -> None:
+        """Actualiza la tarjeta izquierda con lo que está pensando y validando el Auxiliar Chartista."""
+        th = self._vm.chartist_thought
+        if th is None:
+            en = self._prefs.chartist_assistant_enabled
+            allow_ex = self._prefs.chartist_assistant_allow_execution
+            badge = "OFF" if not en else ("PAPER" if allow_ex else "SOMBRA")
+            b_col = TEXT_MUTED if not en else (COLOR_GREEN if allow_ex else ACCENT_CYAN)
+            self._lbl_chartist_badge.setText(badge)
+            self._lbl_chartist_badge.setStyleSheet(
+                f"color: {b_col}; border: 1px solid {b_col}; "
+                "border-radius: 5px; padding: 1px 5px; font-size: 9px; font-weight: 800;"
+            )
+            self._lbl_chartist_validated.setText("Validados: --")
+            self._lbl_chartist_thought.setText(
+                "Desactivado en Configuración."
+                if not en
+                else f"Escuchando {self._vm.active_symbol} {self._vm.active_timeframe} al cierre de vela..."
+            )
+            return
+
+        b_col = (
+            TEXT_MUTED
+            if th.status_badge == "OFF"
+            else (COLOR_GREEN if th.status_badge == "PAPER" else ACCENT_CYAN)
+        )
+        self._lbl_chartist_badge.setText(th.status_badge)
+        self._lbl_chartist_badge.setStyleSheet(
+            f"color: {b_col}; border: 1px solid {b_col}; "
+            "border-radius: 5px; padding: 1px 5px; font-size: 9px; font-weight: 800;"
+        )
+
+        n_val = len(th.validated_patterns)
+        if n_val > 0:
+            short_names = ", ".join(p.split("(")[0].strip() for p in th.validated_patterns[:2])
+            if n_val > 2:
+                short_names += f" +{n_val - 2}"
+            self._lbl_chartist_validated.setText(f"Validados ({th.timeframe}): {n_val}/6 · {short_names}")
+            self._lbl_chartist_validated.setStyleSheet(f"color: {COLOR_GREEN}; font-size: 10px; font-weight: 700;")
+            self._lbl_chartist_validated.setToolTip("Patrones VALIDADO_ACTIVO:\n• " + "\n• ".join(th.validated_patterns))
+        else:
+            self._lbl_chartist_validated.setText(f"Validados ({th.timeframe}): 0/6 (cuarentena)")
+            self._lbl_chartist_validated.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 700;")
+            self._lbl_chartist_validated.setToolTip(
+                "Ningún patrón ha superado aún la cuarentena en esta temporalidad. Ejecuta Auto-Estudio o deja aprender en Sombra."
+            )
+
+        t_col = (
+            COLOR_GREEN
+            if th.last_kind in ("executed", "promoted")
+            else (COLOR_AMBER if th.last_kind in ("blocked", "demoted") else (ACCENT_CYAN if th.last_kind == "shadow" else TEXT_PRIMARY))
+        )
+        self._lbl_chartist_thought.setText(th.thought)
+        self._lbl_chartist_thought.setStyleSheet(f"color: {t_col}; font-size: 10px; font-weight: 600;")
+        self._lbl_chartist_thought.setToolTip(
+            f"Auxiliar Chartista · {th.symbol} {th.timeframe}\n"
+            f"Modo: {th.status_badge} | Velas cerradas vistas: {th.candles_seen}\n"
+            f"{th.thought}"
+        )
+
     def _refresh_position_banner(self) -> None:
         pos = self._vm.active_position
         if pos is None:
@@ -1725,6 +1821,7 @@ class DashboardWindow(QMainWindow):
         live_p = self._vm.watchlist_prices.get(self._vm.active_symbol)
         self._chart.set_price_levels(entry, sl, tp, is_position=is_pos, live_price=live_p)
         self._refresh_position_banner()
+        self._refresh_chartist_sidebar_card()
         self._lbl_group_style.setText(playbook_style_tag(self._vm.active_group_id))
 
         # Aviso ligero Swing (0 escaneo multi-TF): solo reglas sobre Playbook activo y TF actual

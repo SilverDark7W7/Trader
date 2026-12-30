@@ -2002,9 +2002,9 @@ def test_mejora0b_broker_profile_settings_alerts_and_min_size() -> None:
 
 
 def test_chartist_assistant_ui_settings_alerts_and_min_size() -> None:
-    """Auxiliar Chartista UI: switches en Configuración, alerta [Auxiliar Chartista] y minSize <= 1150x600 a 22px."""
+    """Auxiliar Chartista UI: switches en Configuración, tarjeta pensamiento izquierda, alerta y minSize a 22px."""
     from trader.config import UiPreferences
-    from trader.domain.events import ChartistNotice
+    from trader.domain.events import ChartistNotice, ChartistThoughtUpdated
 
     _ensure_app()
     vm = MarketViewModel("BTCUSDT", "15m")
@@ -2020,6 +2020,25 @@ def test_chartist_assistant_ui_settings_alerts_and_min_size() -> None:
     p_out = sw.current_preferences()
     assert p_out.chartist_assistant_enabled is False
     assert p_out.chartist_assistant_allow_execution is True
+
+    # Tarjeta en vivo en la barra lateral izquierda muestra qué está pensando y cuántos patrones tiene validados
+    vm.on_event(
+        ChartistThoughtUpdated(
+            symbol="BTCUSDT",
+            timeframe="15m",
+            enabled=True,
+            allow_execution=True,
+            status_badge="PAPER",
+            validated_patterns=("Doble Techo / Doble Suelo", "Bandera / Banderín"),
+            thought="Doble Techo (VENTA) → Ejecutada en Paper (margen $25.00).",
+            last_kind="executed",
+            candles_seen=12,
+        )
+    )
+    dash.refresh_state()
+    assert dash._lbl_chartist_badge.text() == "PAPER"
+    assert "2/6" in dash._lbl_chartist_validated.text()
+    assert "Doble Techo" in dash._lbl_chartist_thought.text()
 
     vm.on_event(
         ChartistNotice(
