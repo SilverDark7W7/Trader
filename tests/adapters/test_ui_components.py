@@ -1070,6 +1070,19 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         assert g_widget._chart._sl_line.isVisible()
         assert g_widget._chart._tp_line.isVisible()
         g_widget.step_one()
+        # Entrar y cerrar un trade de Gimnasio con velas históricas (fecha pasada) debe verse en Diario -> Gimnasio
+        # y NO debe contaminar Carril Manual ni vm.active_position
+        g_widget.enter_trade(Side.BUY)
+        assert vm.active_position is None
+        g_widget.close_open_trade()
+        j_widget.set_origin_filter("manual")
+        assert j_widget._trades_list.count() == 0
+        g_widget._btn_open_gym_journal.click()
+        assert dash._pages.currentIndex() == dash._journal_page_idx
+        assert j_widget._origin_filter == "gym"
+        assert j_widget._trades_list.count() == 1
+        assert j_widget._kpi_ops[1].text() == "1"
+
         g_widget.reset_view()
         assert not gym_svc.active
         # Botón de reset en Configuración existe y actualiza feedback

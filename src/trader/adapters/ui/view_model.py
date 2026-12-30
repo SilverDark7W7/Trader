@@ -29,6 +29,7 @@ from trader.domain.events import (
     TradeLevelsUpdated,
     TradeRecorded,
 )
+from trader.domain.journal.context import normalize_origin
 from trader.domain.latency import candle_countdown_ms
 from trader.domain.models import (
     Candle,
@@ -506,6 +507,8 @@ class MarketViewModel(QObject):
             return
 
         if isinstance(event, TradeRecorded):
+            if normalize_origin(event.trade.origin) in ("gym", "self_study", "backtest"):
+                return
             sym = event.trade.symbol.upper()
             self._planned_levels.pop((sym, event.trade.side), None)
             if event.trade.closed_at is None:
@@ -517,6 +520,8 @@ class MarketViewModel(QObject):
             return
 
         if isinstance(event, TradeLevelsUpdated):
+            if normalize_origin(event.trade.origin) in ("gym", "self_study", "backtest"):
+                return
             sym = event.trade.symbol.upper()
             if event.trade.closed_at is None:
                 self._open_positions[sym] = event.trade
@@ -527,6 +532,8 @@ class MarketViewModel(QObject):
             return
 
         if isinstance(event, TradeClosed):
+            if normalize_origin(event.trade.origin) in ("gym", "self_study", "backtest"):
+                return
             sym = event.trade.symbol.upper()
             existing = self._open_positions.get(sym)
             if existing is not None and existing.trade_id == event.trade.trade_id:

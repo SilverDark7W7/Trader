@@ -293,9 +293,9 @@ class JournalWidget(QWidget):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        hdr = QLabel("Operaciones del día")
-        hdr.setObjectName("Title")
-        lay.addWidget(hdr)
+        self._lbl_trades_hdr = QLabel("Operaciones del día")
+        self._lbl_trades_hdr.setObjectName("Title")
+        lay.addWidget(self._lbl_trades_hdr)
 
         self._trades_list = QListWidget()
         self._trades_list.currentRowChanged.connect(self._on_trade_selected)
@@ -683,6 +683,16 @@ class JournalWidget(QWidget):
             r_lay.addWidget(bar, 1)
             self._weekly_errors_box.addWidget(row_w)
 
+    def set_origin_filter(self, origin: str) -> None:
+        """Cambia el carril visible ('manual', 'paper', 'gym', 'all') y recarga el Diario."""
+        idx = self._cmb_origin_filter.findData(origin)
+        if idx >= 0:
+            self._cmb_origin_filter.blockSignals(True)
+            self._cmb_origin_filter.setCurrentIndex(idx)
+            self._cmb_origin_filter.blockSignals(False)
+            self._origin_filter = origin
+        self.refresh()
+
     def _on_origin_filter_changed(self, _index: int) -> None:
         val = self._cmb_origin_filter.currentData()
         self._origin_filter = str(val) if isinstance(val, str) else "manual"
@@ -712,6 +722,16 @@ class JournalWidget(QWidget):
             self._active_day,
             origin_filter=self._origin_filter,
         )
+        if self._origin_filter == "gym":
+            self._lbl_trades_hdr.setText("Prácticas del Gimnasio (todas las sesiones)")
+            self._lbl_verdict_sub.setText(
+                "Mostrando tu historial completo de prácticas en Modo Gimnasio (aislado del Diario manual)."
+            )
+        else:
+            self._lbl_trades_hdr.setText("Operaciones del día")
+            self._lbl_verdict_sub.setText(
+                "Registra y audita tus operaciones para evaluar tu disciplina."
+            )
 
         # Actualizar Duelo Humano vs. Sistema + Detector de Sesgos
         start_day = self._active_day - timedelta(days=self._duel_days - 1)
@@ -769,9 +789,10 @@ class JournalWidget(QWidget):
                 else ""
             )
             tags_txt = f" · [{', '.join(t.error_tags)}]" if t.error_tags else ""
+            when_txt = t.opened_at.strftime("%d/%m %H:%M")
             self._trades_list.addItem(
                 QListWidgetItem(
-                    f"[{t.origin}] {t.symbol} {t.timeframe} · {side_txt} · {status}{mae_mfe}{tags_txt}"
+                    f"[{t.origin}] {when_txt} · {t.symbol} {t.timeframe} · {side_txt} · {status}{mae_mfe}{tags_txt}"
                 )
             )
             if t.trade_id == self._selected_trade_id:

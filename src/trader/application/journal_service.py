@@ -55,10 +55,23 @@ class JournalService:
         """Borra únicamente los trades practicados en Modo Gimnasio (origin='gym')."""
         return self._repo.delete_trades_by_origin("gym")
 
+    def list_trades_by_origin(self, origin_filter: str) -> list[TradeRecord]:
+        """Devuelve todas las operaciones históricas de un carril (ej. todas las prácticas 'gym')."""
+        target = normalize_origin(origin_filter)
+        all_rows = self._repo.list_trades_range(date(2000, 1, 1), date(2100, 1, 1))
+        return [t for t in all_rows if normalize_origin(t.origin) == target]
+
     def list_day_trades(self, day: date, *, origin_filter: str | None = None) -> list[TradeRecord]:
+        if origin_filter and normalize_origin(origin_filter) == "gym":
+            # En Gimnasio las velas replayed tienen fecha histórica: mostrar todas las prácticas
+            return self.list_trades_by_origin("gym")
         trades = self._repo.list_trades_by_day(day)
-        if not origin_filter or origin_filter == "all":
+        if not origin_filter:
             return trades
+        if origin_filter == "all":
+            seen = {t.trade_id for t in trades}
+            extra_gym = [t for t in self.list_trades_by_origin("gym") if t.trade_id not in seen]
+            return sorted([*trades, *extra_gym], key=lambda t: t.opened_at)
         target = normalize_origin(origin_filter)
         return [t for t in trades if normalize_origin(t.origin) == target]
 
@@ -388,17 +401,20 @@ class JournalService:
         improvement_action: str | None = None,
         origin_filter: str | None = None,
     ) -> DailyReview:
-        all_trades = self._repo.list_trades_by_day(day)
-        if origin_filter and origin_filter != "all":
-            target = normalize_origin(origin_filter)
-            trades = [t for t in all_trades if normalize_origin(t.origin) == target]
+        if origin_filter and normalize_origin(origin_filter) == "gym":
+            trades = self.list_trades_by_origin("gym")
         else:
-            # Nunca contaminar la evaluación diaria en vivo con prácticas de Gimnasio o Auto-Estudio
-            trades = [
-                t
-                for t in all_trades
-                if normalize_origin(t.origin) not in ("gym", "self_study", "backtest")
-            ]
+            all_trades = self._repo.list_trades_by_day(day)
+            if origin_filter and origin_filter != "all":
+                target = normalize_origin(origin_filter)
+                trades = [t for t in all_trades if normalize_origin(t.origin) == target]
+            else:
+                # Nunca contaminar la evaluación diaria en vivo con prácticas de Gimnasio o Auto-Estudio
+                trades = [
+                    t
+                    for t in all_trades
+                    if normalize_origin(t.origin) not in ("gym", "self_study", "backtest")
+                ]
         existing = self._repo.get_daily_review(day)
         final_reflection = (
             reflection
@@ -426,6 +442,8 @@ class JournalService:
         *,
         origin_filter: str | None = None,
     ) -> tuple[tuple[str, int], ...]:
+        if origin_filter and normalize_origin(origin_filter) == "gym":
+            return aggregate_error_counts(self.list_trades_by_origin("gym"))
         start_day = end_day - timedelta(days=6)
         trades = self.list_trades_range(start_day, end_day, origin_filter=origin_filter)
         if not origin_filter or origin_filter == "all":

@@ -229,6 +229,9 @@ class DashboardWindow(QMainWindow):
         self._tf_buttons: dict[str, QPushButton] = {}
         self._live_chart_paused: bool = False
         self._gym_widget = gym_widget
+        self._journal_widget = journal_widget
+        if self._gym_widget is not None and hasattr(self._gym_widget, "request_open_gym_journal"):
+            self._gym_widget.request_open_gym_journal.connect(self._open_gym_in_journal)
         self._gym_page_idx: int = 4
         self._journal_page_idx: int = 5
 
@@ -510,6 +513,13 @@ class DashboardWindow(QMainWindow):
                 self._gym_widget.pause_playback()
             if index == 0:
                 self.refresh_chart()
+        if index == self._journal_page_idx and self._journal_widget is not None and hasattr(self._journal_widget, "refresh"):
+            self._journal_widget.refresh()
+
+    def _open_gym_in_journal(self) -> None:
+        if self._journal_widget is not None and hasattr(self._journal_widget, "set_origin_filter"):
+            self._journal_widget.set_origin_filter("gym")
+        self._select_page(self._journal_page_idx)
 
     def _build_alerts_page(self) -> QWidget:
         panel = QFrame()

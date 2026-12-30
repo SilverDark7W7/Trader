@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -47,6 +47,8 @@ from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
 
 class GymWidget(QWidget):
     """Simulador interactivo paso a paso (vela futura oculta, auto-cierre SL/TP, origin='gym')."""
+
+    request_open_gym_journal = Signal()
 
     def __init__(
         self,
@@ -287,15 +289,22 @@ class GymWidget(QWidget):
         r_lay.addWidget(self._inp_pass)
         r_lay.addWidget(self._btn_pass)
 
-        # Resumen de la sesión de práctica
+        # Resumen de la sesión de práctica + acceso directo al Diario (Carril Gimnasio)
         self._lbl_summary = QLabel("Sesión: 0 trades · 0.00R · 0 pasadas")
         self._lbl_summary.setWordWrap(True)
         self._lbl_summary.setStyleSheet(
             f"color: {TEXT_MUTED}; background-color: #0f172a; border: 1px solid #263244; "
             "border-radius: 6px; padding: 8px; font-weight: 700;"
         )
+        self._btn_open_gym_journal = QPushButton(" Ver prácticas en Diario")
+        self._btn_open_gym_journal.setIcon(app_icon("journal", ACCENT_CYAN))
+        self._btn_open_gym_journal.setToolTip(
+            "Abre el Diario filtrado automáticamente en el carril 'Gimnasio (Replay)' para auditar tus prácticas."
+        )
+        self._btn_open_gym_journal.clicked.connect(self.request_open_gym_journal.emit)
         r_lay.addStretch(1)
         r_lay.addWidget(self._lbl_summary)
+        r_lay.addWidget(self._btn_open_gym_journal)
         right_scroll.setWidget(right)
         body.addWidget(right_scroll, 0)
         root.addLayout(body, 1)
