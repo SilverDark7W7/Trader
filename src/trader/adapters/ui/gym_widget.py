@@ -150,6 +150,7 @@ class GymWidget(QWidget):
         for g in self._catalog.groups:
             if g.tier == "core":
                 self._cmb_group.addItem(g.name, g.id)
+        self._cmb_group.currentIndexChanged.connect(self._on_group_selection_changed)
 
         self._btn_load = QPushButton(" Cargar sesión")
         self._btn_load.setIcon(app_icon("reset", ACCENT_CYAN))
@@ -465,6 +466,15 @@ class GymWidget(QWidget):
         tf = str(self._cmb_tf.currentData() or self._vm.active_timeframe)
         self._lbl_session_badge.setText(f"{self._vm.active_symbol} · Velas {tf}")
         self._refresh_group_combo_recommendations()
+
+    def _on_group_selection_changed(self) -> None:
+        gid = str(self._cmb_group.currentData() or "impulso_rapido")
+        if not self._gym.active:
+            return
+        self._gym.set_active_group(gid)
+        self._chart.bump_context_generation()
+        self._chart.clear_strategy_overlays()
+        self._refresh_view()
 
     def on_page_entered(self) -> None:
         """Sincroniza par/temporalidad desde En Vivo cuando no hay sesión y garantiza repintado limpio."""

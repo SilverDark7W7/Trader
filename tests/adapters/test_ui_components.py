@@ -1072,6 +1072,17 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
                 g_widget._cmb_group.itemData(idx_g, Qt.ItemDataRole.ForegroundRole),
                 QBrush,
             )
+        # Cambiar de estrategia en Gimnasio actualiza overlays, leyenda y motor AL INSTANTE sin avanzar vela
+        rem_before = gym_svc.remaining_bars
+        g_widget._cmb_group.setCurrentIndex(g_widget._cmb_group.findData("ruptura_volatilidad"))
+        assert gym_svc.remaining_bars == rem_before
+        assert {"bb_upper", "bb_lower", "kc_upper", "kc_lower"}.issubset(
+            g_widget._chart.active_strategy_overlay_keys()
+        )
+        assert "Bollinger" in g_widget._chart._lbl_legend.text()
+        assert "Keltner" in g_widget._chart._lbl_legend.text()
+        g_widget._cmb_group.setCurrentIndex(g_widget._cmb_group.findData("impulso_rapido"))
+        assert g_widget._chart.active_strategy_overlay_keys() == frozenset({"ema_20", "ema_50"})
         cur_c = gym_svc.current_candle()
         assert cur_c is not None
         g_widget._planned_sl_tp = (Side.BUY, cur_c.close - 50.0, cur_c.close + 100.0)

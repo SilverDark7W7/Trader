@@ -184,6 +184,27 @@ class GymService:
             elif isinstance(ev, (SignalConfirmed, SignalPreparing, SignalEvaluated)):
                 self._last_signal = ev.signal
 
+    def set_active_group(self, group_id: str) -> None:
+        """Cambia la estrategia activa al instante re-evaluando SOLO las velas ya reveladas (0 look-ahead)."""
+        if not group_id or group_id == self._group_id:
+            return
+        self._group_id = group_id
+        if not self.active or self._cursor <= 0:
+            return
+        revealed = self._all_candles[: self._cursor]
+        self._composer = StrategyComposer(
+            symbol=self._symbol,
+            timeframe=self._timeframe,
+            group_id=self._group_id,
+            engine_params=self._params,
+            history_capacity=max(500, len(revealed) + 100),
+        )
+        self._last_signal = None
+        self._last_context = None
+        if len(revealed) > 1:
+            self._composer.warmup(revealed[:-1])
+        self._process_events(self._composer.on_candle(revealed[-1]))
+
     def step_one(self) -> GymStepResult:
         """Avanza exactamente 1 vela cerrada, evalúa SL/TP (MAE/MFE) y actualiza señal."""
         if not self.active or self._cursor >= len(self._all_candles):
