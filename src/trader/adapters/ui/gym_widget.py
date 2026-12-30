@@ -300,21 +300,31 @@ class GymWidget(QWidget):
         self._btn_buy = QPushButton(" Entrar Compra")
         self._btn_buy.setIcon(app_icon("buy", COLOR_GREEN))
         self._btn_buy.setStyleSheet(
-            f"background-color: rgba(16, 185, 129, 0.20); color: {COLOR_GREEN}; "
-            f"border: 1px solid {COLOR_GREEN}; font-weight: 800; padding: 8px;"
+            f"QPushButton {{ background-color: rgba(16, 185, 129, 0.22); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; font-weight: 800; padding: 8px; }}"
+            f"QPushButton:disabled {{ background-color: #111827; color: #475569; "
+            "border: 1px solid #1e293b; }}"
         )
         self._btn_buy.clicked.connect(lambda: self.enter_trade(Side.BUY))
 
         self._btn_sell = QPushButton(" Entrar Venta")
         self._btn_sell.setIcon(app_icon("sell", COLOR_RED))
         self._btn_sell.setStyleSheet(
-            f"background-color: rgba(239, 68, 68, 0.20); color: {COLOR_RED}; "
-            f"border: 1px solid {COLOR_RED}; font-weight: 800; padding: 8px;"
+            f"QPushButton {{ background-color: rgba(239, 68, 68, 0.22); color: {COLOR_RED}; "
+            f"border: 1px solid {COLOR_RED}; font-weight: 800; padding: 8px; }}"
+            f"QPushButton:disabled {{ background-color: #111827; color: #475569; "
+            "border: 1px solid #1e293b; }}"
         )
         self._btn_sell.clicked.connect(lambda: self.enter_trade(Side.SELL))
 
         self._btn_close = QPushButton(" Cerrar posición actual")
         self._btn_close.setIcon(app_icon("close", COLOR_AMBER))
+        self._btn_close.setStyleSheet(
+            f"QPushButton {{ background-color: rgba(245, 158, 11, 0.20); color: {COLOR_AMBER}; "
+            f"border: 1px solid {COLOR_AMBER}; font-weight: 800; padding: 8px; }}"
+            f"QPushButton:disabled {{ background-color: #111827; color: #475569; "
+            "border: 1px solid #1e293b; }}"
+        )
         self._btn_close.clicked.connect(self.close_open_trade)
         self._btn_close.setEnabled(False)
 
@@ -459,7 +469,13 @@ class GymWidget(QWidget):
         self._lbl_mentor.setText(
             "Modo Gimnasio reiniciado. Paso 1: pulsa 'Cargar sesión' arriba para empezar a practicar."
         )
+        self._lbl_position.setStyleSheet(
+            f"color: {TEXT_MUTED}; background-color: #0f172a; border: 1px solid #263244; "
+            "border-radius: 6px; padding: 8px;"
+        )
         self._lbl_position.setText("Sin posición abierta en Gimnasio.")
+        self._btn_buy.setText(" Entrar Compra")
+        self._btn_sell.setText(" Entrar Venta")
         self._lbl_summary.setText("Sesión: 0 trades · 0.00R · 0 pasadas")
 
     def _on_tf_selection_changed(self) -> None:
@@ -839,15 +855,36 @@ class GymWidget(QWidget):
             side_txt = "COMPRA" if open_t.side is Side.BUY else "VENTA"
             cur = self._gym.current_candle()
             cur_p = cur.close if cur is not None else open_t.entry_price
+            direction = 1.0 if open_t.side is Side.BUY else -1.0
+            diff = (cur_p - open_t.entry_price) * direction
+            risk = abs(open_t.entry_price - open_t.stop_loss)
+            r_float = (diff / risk) if risk > 0 else 0.0
+            pct_float = (diff / open_t.entry_price) * 100.0 if open_t.entry_price > 0 else 0.0
+            pos_col = COLOR_GREEN if r_float >= 0.0 else COLOR_RED
+            pos_bg = "rgba(16, 185, 129, 0.14)" if r_float >= 0.0 else "rgba(239, 68, 68, 0.14)"
+            tag = "GANANDO" if r_float >= 0.0 else "PERDIENDO"
+            self._lbl_position.setStyleSheet(
+                f"color: {pos_col}; background-color: {pos_bg}; "
+                f"border: 1px solid {pos_col}; border-radius: 6px; padding: 8px; font-weight: 800;"
+            )
             self._lbl_position.setText(
-                f"ABIERTA (gym): {side_txt} @ {format_price_label(open_t.entry_price)} | "
-                f"Actual: {format_price_label(cur_p)} | "
-                f"SL {format_price_label(open_t.stop_loss)} · TP {format_price_label(open_t.take_profit)}"
+                f"POSICIÓN ABIERTA: {side_txt} @ {format_price_label(open_t.entry_price)}\n"
+                f"{tag} {r_float:+.2f}R ({pct_float:+.2f}%) · Actual: {format_price_label(cur_p)}\n"
+                f"SL {format_price_label(open_t.stop_loss)} · TP {format_price_label(open_t.take_profit)}\n"
+                "(Avanza velas o pulsa 'Cerrar posición actual' para abrir otra)"
             )
             self._btn_buy.setEnabled(False)
             self._btn_sell.setEnabled(False)
+            self._btn_buy.setText(" Posición ya abierta")
+            self._btn_sell.setText(" Posición ya abierta")
+            self._btn_buy.setToolTip("Ya tienes una posición abierta en Gimnasio. Ciérrala o avanza velas hasta SL/TP.")
+            self._btn_sell.setToolTip("Ya tienes una posición abierta en Gimnasio. Ciérrala o avanza velas hasta SL/TP.")
             self._btn_close.setEnabled(True)
         else:
+            self._lbl_position.setStyleSheet(
+                f"color: {TEXT_MUTED}; background-color: #0f172a; border: 1px solid #263244; "
+                "border-radius: 6px; padding: 8px;"
+            )
             cur = self._gym.current_candle()
             if self._planned_sl_tp is not None and cur is not None:
                 _p_side, p_sl, p_tp = self._planned_sl_tp
@@ -856,6 +893,10 @@ class GymWidget(QWidget):
                 self._chart.set_price_levels(None, None, None, is_position=False)
             self._btn_buy.setEnabled(self._gym.active)
             self._btn_sell.setEnabled(self._gym.active)
+            self._btn_buy.setText(" Entrar Compra")
+            self._btn_sell.setText(" Entrar Venta")
+            self._btn_buy.setToolTip("Abre una operación de COMPRA de práctica (origin='gym').")
+            self._btn_sell.setToolTip("Abre una operación de VENTA de práctica (origin='gym').")
             self._btn_close.setEnabled(False)
             if step is not None and step.closed_trade is not None:
                 ct = step.closed_trade

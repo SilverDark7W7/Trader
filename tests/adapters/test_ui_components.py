@@ -1094,7 +1094,13 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         # y NO debe contaminar Carril Manual ni vm.active_position
         g_widget.enter_trade(Side.BUY)
         assert vm.active_position is None
+        assert not g_widget._btn_buy.isEnabled()
+        assert "ya abierta" in g_widget._btn_buy.text().lower()
+        assert "POSICIÓN ABIERTA" in g_widget._lbl_position.text()
+        assert g_widget._btn_close.isEnabled()
         g_widget.close_open_trade()
+        assert g_widget._btn_buy.isEnabled()
+        assert "Entrar Compra" in g_widget._btn_buy.text()
         j_widget.set_origin_filter("manual")
         assert j_widget._trades_list.count() == 0
         g_widget._btn_open_gym_journal.click()
@@ -1149,6 +1155,8 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         )
         assert dlg._recommendation.source == "mae_mfe"
         assert "Respaldado por 42 trades" in dlg._lbl_rec_reason.text()
+        assert dlg._spin_sl_price.minimumHeight() >= 32
+        assert dlg._spin_tp_price.minimumHeight() >= 32
         dlg.close()
 
         # 4) JournalWidget expone selector de carril/origen y bloque Duelo

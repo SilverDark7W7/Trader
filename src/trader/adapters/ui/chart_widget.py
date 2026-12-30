@@ -310,15 +310,25 @@ class LiveChartWidget(QWidget):
             return
         axis_w = int(self._plot.getAxis("left").width())
         left_x = max(56, axis_w + 8) if axis_w > 0 else 64
-        max_w = max(160, self._plot.width() - left_x - 16)
+        plot_w = self._plot.width()
+        max_w = max(320, plot_w - left_x - 20) if plot_w > 200 else 680
         self._lbl_legend.setMaximumWidth(max_w)
-        self._lbl_legend.adjustSize()
+        self._lbl_legend.setWordWrap(False)
+        hint = self._lbl_legend.sizeHint()
+        if hint.width() > max_w:
+            self._lbl_legend.setWordWrap(True)
+            self._lbl_legend.setFixedWidth(max_w)
+            self._lbl_legend.adjustSize()
+        else:
+            self._lbl_legend.setMinimumWidth(0)
+            self._lbl_legend.setMaximumWidth(max_w)
+            self._lbl_legend.resize(hint)
         self._lbl_legend.move(left_x, 8)
         self._lbl_legend.show()
         self._lbl_legend.raise_()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self._plot and event.type() == QEvent.Type.Resize:
+        if watched is self._plot and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
             self._position_legend()
         return super().eventFilter(watched, event)
 

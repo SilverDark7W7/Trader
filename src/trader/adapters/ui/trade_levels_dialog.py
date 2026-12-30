@@ -11,7 +11,9 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
 )
 
@@ -125,12 +127,14 @@ class TradeLevelsDialog(QDialog):
         mode_title = "Editar SL / TP en Vivo" if is_open_trade else "Ajustar SL / TP y R:R"
         self.setWindowTitle(f"Trader — {mode_title} ({self._symbol})")
         self.setWindowIcon(app_icon("shield", ACCENT_CYAN))
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(580)
         self.setStyleSheet(build_app_qss(self._prefs.font_size))
+        spin_min_h = max(32, self._prefs.font_size + 18)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(10)
+        root.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
 
         # Cabecera: Activo, Dirección y Entrada
         hdr = QFrame()
@@ -224,6 +228,8 @@ class TradeLevelsDialog(QDialog):
         self._spin_rr_risk.setRange(0.1, 10.0)
         self._spin_rr_risk.setDecimals(2)
         self._spin_rr_risk.setSingleStep(0.25)
+        self._spin_rr_risk.setMinimumHeight(spin_min_h)
+        self._spin_rr_risk.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._spin_rr_risk.setValue(self._prefs.default_rr_risk)
         self._spin_rr_risk.valueChanged.connect(self._on_rr_changed)
         custom_rr.addWidget(self._spin_rr_risk)
@@ -233,6 +239,8 @@ class TradeLevelsDialog(QDialog):
         self._spin_rr_reward.setRange(0.1, 20.0)
         self._spin_rr_reward.setDecimals(2)
         self._spin_rr_reward.setSingleStep(0.25)
+        self._spin_rr_reward.setMinimumHeight(spin_min_h)
+        self._spin_rr_reward.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._spin_rr_reward.setValue(self._prefs.default_rr_reward)
         self._spin_rr_reward.valueChanged.connect(self._on_rr_changed)
         custom_rr.addWidget(self._spin_rr_reward)
@@ -261,6 +269,9 @@ class TradeLevelsDialog(QDialog):
         self._spin_sl_price.setRange(0.00001, 10_000_000.0)
         self._spin_sl_price.setDecimals(self._decimals)
         self._spin_sl_price.setSingleStep(self._price_step)
+        self._spin_sl_price.setMinimumHeight(spin_min_h)
+        self._spin_sl_price.setMinimumWidth(132)
+        self._spin_sl_price.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._spin_sl_price.valueChanged.connect(self._on_sl_price_changed)
 
         self._spin_sl_pct = QDoubleSpinBox()
@@ -268,6 +279,9 @@ class TradeLevelsDialog(QDialog):
         self._spin_sl_pct.setDecimals(3)
         self._spin_sl_pct.setSingleStep(0.10)
         self._spin_sl_pct.setSuffix(" %")
+        self._spin_sl_pct.setMinimumHeight(spin_min_h)
+        self._spin_sl_pct.setMinimumWidth(108)
+        self._spin_sl_pct.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._spin_sl_pct.valueChanged.connect(self._on_sl_pct_changed)
 
         grid.addWidget(lbl_sl, 0, 0)
@@ -283,6 +297,9 @@ class TradeLevelsDialog(QDialog):
         self._spin_tp_price.setRange(0.00001, 10_000_000.0)
         self._spin_tp_price.setDecimals(self._decimals)
         self._spin_tp_price.setSingleStep(self._price_step)
+        self._spin_tp_price.setMinimumHeight(spin_min_h)
+        self._spin_tp_price.setMinimumWidth(132)
+        self._spin_tp_price.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._spin_tp_price.valueChanged.connect(self._on_tp_price_changed)
 
         self._spin_tp_pct = QDoubleSpinBox()
@@ -290,6 +307,9 @@ class TradeLevelsDialog(QDialog):
         self._spin_tp_pct.setDecimals(3)
         self._spin_tp_pct.setSingleStep(0.10)
         self._spin_tp_pct.setSuffix(" %")
+        self._spin_tp_pct.setMinimumHeight(spin_min_h)
+        self._spin_tp_pct.setMinimumWidth(108)
+        self._spin_tp_pct.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._spin_tp_pct.valueChanged.connect(self._on_tp_pct_changed)
 
         grid.addWidget(lbl_tp, 1, 0)
