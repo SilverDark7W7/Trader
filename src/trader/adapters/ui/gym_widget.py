@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import threading
+
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
@@ -16,7 +19,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from trader.adapters.feeds.resampling import INTRADAY_TIMEFRAMES, timeframe_display_label
+from trader.adapters.feeds.resampling import (
+    INTRADAY_TIMEFRAMES,
+    TIMEFRAME_INTERVAL_MS,
+    resample_candles,
+    timeframe_display_label,
+)
 from trader.adapters.ui.chart_widget import LiveChartWidget, format_price_label
 from trader.adapters.ui.icons import app_icon, app_pixmap
 from trader.adapters.ui.theme import (
@@ -41,7 +49,7 @@ from trader.domain.engine.indicators import (
 )
 from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr
 from trader.domain.journal.risk_advisor import RiskContext
-from trader.domain.models import Side, SignalStage
+from trader.domain.models import Candle, Side, SignalStage
 from trader.domain.strategies.protocol import ChartOverlay, OverlayKind
 
 
@@ -49,6 +57,7 @@ class GymWidget(QWidget):
     """Simulador interactivo paso a paso (vela futura oculta, auto-cierre SL/TP, origin='gym')."""
 
     request_open_gym_journal = Signal()
+    _candles_fetched = Signal(str, str, str, list, str)
 
     def __init__(
         self,
@@ -57,6 +66,8 @@ class GymWidget(QWidget):
         *,
         catalog: StrategiesCatalog | None = None,
         prefs: UiPreferences | None = None,
+        fetch_candles_cb: Callable[[str, str], list[Candle]] | None = None,
+        cache_candles_cb: Callable[[list[Candle]], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -64,8 +75,12 @@ class GymWidget(QWidget):
         self._vm = vm
         self._catalog = catalog or load_strategies_catalog()
         self._prefs = (prefs or UiPreferences()).normalized()
+        self._fetch_candles_cb = fetch_candles_cb
+        self._cache_candles_cb = cache_candles_cb
+        self._fetching: bool = False
         self._planned_sl_tp: tuple[Side, float, float] | None = None
         self._playing = False
+        self._candles_fetched.connect(self._on_candles_fetched, Qt.ConnectionType.QueuedConnection)
 
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(700)
@@ -103,6 +118,7 @@ class GymWidget(QWidget):
         idx_tf = self._cmb_tf.findData(self._vm.active_timeframe)
         if idx_tf >= 0:
             self._cmb_tf.setCurrentIndex(idx_tf)
+        self._cmb_tf.currentIndexChanged.connect(self._on_tf_selection_changed)
 
         self._cmb_group = QComboBox()
         self._cmb_group.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -355,39 +371,136 @@ class GymWidget(QWidget):
         self._lbl_position.setText("Sin posición abierta en Gimnasio.")
         self._lbl_summary.setText("Sesión: 0 trades · 0.00R · 0 pasadas")
 
-    def load_current_asset_session(self) -> None:
-        self.pause_playback()
-        gid = str(self._cmb_group.currentData() or self._vm.active_group_id)
-        sym = self._vm.active_symbol
+    def _on_tf_selection_changed(self) -> None:
         tf = str(self._cmb_tf.currentData() or self._vm.active_timeframe)
-        live_fallback = (
-            [c for c in self._vm.active_candles() if c.is_closed]
-            if tf == self._vm.active_timeframe
-            else []
-        )
-        try:
-            rem = self._gym.start_session(symbol=sym, timeframe=tf, group_id=gid)
-        except ValueError:
-            if len(live_fallback) >= 25:
-                rem = self._gym.start_session(
-                    symbol=sym,
-                    timeframe=tf,
-                    group_id=gid,
-                    candles=live_fallback,
-                )
-            else:
-                self._lbl_mentor.setText(
-                    f"No hay suficientes velas cerradas en caché para {sym} {tf}. "
-                    "Abre esa temporalidad en 'En Vivo' o corre un backtest para cachearla."
-                )
-                return
+        self._lbl_session_badge.setText(f"{self._vm.active_symbol} · Velas {tf}")
+
+    def on_page_entered(self) -> None:
+        """Sincroniza par/temporalidad desde En Vivo cuando no hay sesión y garantiza repintado limpio."""
+        if not self._gym.active:
+            self._cmb_tf.blockSignals(True)
+            idx_tf = self._cmb_tf.findData(self._vm.active_timeframe)
+            if idx_tf >= 0:
+                self._cmb_tf.setCurrentIndex(idx_tf)
+            self._cmb_tf.blockSignals(False)
+
+            self._cmb_group.blockSignals(True)
+            idx_g = self._cmb_group.findData(self._vm.active_group_id)
+            if idx_g >= 0:
+                self._cmb_group.setCurrentIndex(idx_g)
+            self._cmb_group.blockSignals(False)
+
+            self._lbl_session_badge.setText(
+                f"{self._vm.active_symbol} · Velas {self._vm.active_timeframe}"
+            )
+        else:
+            self._chart.ensure_visible_repaint()
+
+    def _finish_start_session(self, sym: str, tf: str, rem: int) -> None:
         self._planned_sl_tp = None
         self._lbl_session_badge.setText(f"{sym} · Velas {tf}")
         self._chart.bump_context_generation()
         self._chart.reset_series_focus(clear_overlays=True)
         self._set_controls_enabled(True)
         self._lbl_remaining.setText(f"{rem} velas ocultas")
-        self._refresh_view()
+        self._refresh_view(force_focus=True)
+        self._chart.ensure_visible_repaint()
+
+    def _on_candles_fetched(
+        self,
+        sym: str,
+        tf: str,
+        gid: str,
+        candles: list[Candle],
+        error_msg: str,
+    ) -> None:
+        self._fetching = False
+        self._btn_load.setEnabled(True)
+        self._btn_load.setText(" Cargar sesión")
+        if error_msg or len(candles) < 25:
+            self._lbl_mentor.setText(
+                error_msg
+                or f"No se pudieron obtener suficientes velas cerradas para {sym} {tf} (recibidas: {len(candles)})."
+            )
+            return
+        if self._cache_candles_cb is not None:
+            self._cache_candles_cb(candles)
+        try:
+            rem = self._gym.start_session(symbol=sym, timeframe=tf, group_id=gid, candles=candles)
+        except ValueError as exc:
+            self._lbl_mentor.setText(str(exc))
+            return
+        self._finish_start_session(sym, tf, rem)
+
+    def load_current_asset_session(self) -> None:
+        if self._fetching:
+            return
+        self.pause_playback()
+        gid = str(self._cmb_group.currentData() or self._vm.active_group_id)
+        sym = self._vm.active_symbol
+        tf = str(self._cmb_tf.currentData() or self._vm.active_timeframe)
+        self._lbl_session_badge.setText(f"{sym} · Velas {tf}")
+
+        # 1) Intentar desde caché SQLite para (sym, tf)
+        try:
+            rem = self._gym.start_session(symbol=sym, timeframe=tf, group_id=gid)
+            self._finish_start_session(sym, tf, rem)
+            return
+        except ValueError:
+            pass
+
+        # 2) Fallback: velas ya cargadas en memoria en 'En Vivo' (misma TF o remuestreable hacia arriba)
+        live_closed = [c for c in self._vm.active_candles() if c.is_closed]
+        candidate_candles: list[Candle] = []
+        if live_closed:
+            if tf == self._vm.active_timeframe:
+                candidate_candles = live_closed
+            else:
+                src_ms = TIMEFRAME_INTERVAL_MS.get(self._vm.active_timeframe, 0)
+                dst_ms = TIMEFRAME_INTERVAL_MS.get(tf, 0)
+                if src_ms > 0 and dst_ms > src_ms and dst_ms % src_ms == 0:
+                    candidate_candles = resample_candles(live_closed, tf)
+
+        if len(candidate_candles) >= 25:
+            if self._cache_candles_cb is not None:
+                self._cache_candles_cb(candidate_candles)
+            rem = self._gym.start_session(
+                symbol=sym,
+                timeframe=tf,
+                group_id=gid,
+                candles=candidate_candles,
+            )
+            self._finish_start_session(sym, tf, rem)
+            return
+
+        # 3) Fallback automático: descargar velas históricas en hilo secundario sin bloquear Qt
+        if self._fetch_candles_cb is not None:
+            self._fetching = True
+            self._btn_load.setEnabled(False)
+            self._btn_load.setText(" Cargando...")
+            self._lbl_mentor.setText(f"Descargando velas históricas de {sym} {tf} en segundo plano...")
+
+            def _worker() -> None:
+                try:
+                    fetched = self._fetch_candles_cb(sym, tf)
+                    closed = [c for c in fetched if c.is_closed]
+                    self._candles_fetched.emit(sym, tf, gid, closed, "")
+                except Exception as exc:
+                    self._candles_fetched.emit(
+                        sym,
+                        tf,
+                        gid,
+                        [],
+                        f"No se pudieron descargar velas de {sym} {tf}: {exc}",
+                    )
+
+            threading.Thread(target=_worker, name="trader-gym-fetch", daemon=True).start()
+            return
+
+        self._lbl_mentor.setText(
+            f"No hay suficientes velas cerradas en caché para {sym} {tf}. "
+            "Cambia la temporalidad arriba a la misma de 'En Vivo' o corre un backtest para cachearla."
+        )
 
     def _on_speed_changed(self) -> None:
         ms = self._cmb_speed.currentData()
@@ -582,7 +695,7 @@ class GymWidget(QWidget):
             out["vwap"] = [vw.update(c.open_time_ms, c.high, c.low, c.close, c.volume) for c in candles]
         return out
 
-    def _refresh_view(self, step: GymStepResult | None = None) -> None:
+    def _refresh_view(self, step: GymStepResult | None = None, *, force_focus: bool = False) -> None:
         visible = self._gym.visible_candles()
         cur_gid = str(self._cmb_group.currentData() or "impulso_rapido")
         cfg = self._catalog.get(cur_gid)
@@ -605,7 +718,7 @@ class GymWidget(QWidget):
             overlay_series.get("ema_20", []),
             overlay_series.get("ema_50", []),
             [],
-            force_focus=False,
+            force_focus=force_focus,
             overlay_series=overlay_series,
             fib_zone=fib_zone,
             horizontal_levels=horizontal_levels,

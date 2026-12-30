@@ -1056,13 +1056,13 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         assert g_widget._guide_card.isHidden()
         g_widget._btn_toggle_guide.click()
         assert not g_widget._guide_card.isHidden()
-        # Cargar sesión en Gimnasio, verifica badge activo/velas, leyenda de colores y líneas SL/TP
+        # Cargar sesión en Gimnasio: hereda el grupo activo de En Vivo (tendencia_institucional)
         g_widget.load_current_asset_session()
         assert gym_svc.active
         assert "BTCUSDT" in g_widget._lbl_session_badge.text()
         assert "1m" in g_widget._lbl_session_badge.text()
-        assert "EMA 20" in g_widget._chart._lbl_legend.text()
-        assert "EMA 50" in g_widget._chart._lbl_legend.text()
+        assert "SMA 50" in g_widget._chart._lbl_legend.text()
+        assert "SMA 200" in g_widget._chart._lbl_legend.text()
         cur_c = gym_svc.current_candle()
         assert cur_c is not None
         g_widget._planned_sl_tp = (Side.BUY, cur_c.close - 50.0, cur_c.close + 100.0)
@@ -1085,13 +1085,26 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
 
         g_widget.reset_view()
         assert not gym_svc.active
+        # Al cambiar de activo/temporalidad en En Vivo y volver a Gimnasio, _cmb_tf y badge se sincronizan
+        vm.set_active("ETHUSDT", "15m")
+        dash._select_page(dash._gym_page_idx)
+        assert g_widget._cmb_tf.currentData() == "15m"
+        assert "ETHUSDT" in g_widget._lbl_session_badge.text()
+        assert "15m" in g_widget._lbl_session_badge.text()
+        # Si el usuario selecciona otra TF en Gimnasio, el badge se actualiza al instante sin contradecirse
+        g_widget._cmb_tf.setCurrentIndex(g_widget._cmb_tf.findData("5m"))
+        assert "5m" in g_widget._lbl_session_badge.text()
+        # Si la vista del gráfico quedó fuera de rango (pantalla vacía), ensure_visible_repaint() la re-enfoca
+        dash._select_page(0)
+        assert not dash._live_chart_paused
+        dash._chart._plot.setYRange(1.0, 2.0, padding=0.0)
+        dash._chart.ensure_visible_repaint()
+        _xr, yr = dash._chart._plot.getViewBox().viewRange()
+        assert yr[1] > 10_000.0
         # Botón de reset en Configuración existe y actualiza feedback
         assert hasattr(dash._settings_widget, "_btn_reset_gym")
         dash._settings_widget.notify_gym_reset(2)
         assert "2 práctica" in dash._settings_widget._lbl_feedback.text()
-        # Al volver a En Vivo, se reanuda el gráfico
-        dash._select_page(0)
-        assert not dash._live_chart_paused
 
         # 3) TradeLevelsDialog muestra respaldo MAE/MFE real cuando HistoricalRiskHint está presente
         dlg = TradeLevelsDialog(

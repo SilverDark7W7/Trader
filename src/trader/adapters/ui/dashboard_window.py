@@ -511,9 +511,13 @@ class DashboardWindow(QMainWindow):
         if was_gym and not in_gym:
             if self._gym_widget is not None and hasattr(self._gym_widget, "pause_playback"):
                 self._gym_widget.pause_playback()
-            if index == 0:
-                self.refresh_chart()
-        if index == self._journal_page_idx and self._journal_widget is not None and hasattr(self._journal_widget, "refresh"):
+        if index == 0:
+            self._chart.ensure_visible_repaint()
+            self.refresh_chart()
+            self._chart.ensure_visible_repaint()
+        elif in_gym and self._gym_widget is not None and hasattr(self._gym_widget, "on_page_entered"):
+            self._gym_widget.on_page_entered()
+        elif index == self._journal_page_idx and self._journal_widget is not None and hasattr(self._journal_widget, "refresh"):
             self._journal_widget.refresh()
 
     def _open_gym_in_journal(self) -> None:

@@ -13,6 +13,8 @@ from PySide6.QtWidgets import QApplication
 from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.feeds.catalog import fetch_full_catalog_sync
+from trader.adapters.feeds.factory import create_market_feed
+from trader.runtime import run_async
 from trader.adapters.storage.signal_log import JsonlSignalLogger
 from trader.adapters.storage.sqlite import SqliteStorageRepository
 from trader.adapters.study.worker import SpawnStudyRunner
@@ -111,7 +113,6 @@ def run_desktop_ui(
         ema_slow_period=engine_params.ema_slow,
     )
     bridge.event_received.connect(vm.on_event, Qt.ConnectionType.QueuedConnection)
-    history_bridge.history_loaded.connect(vm.load_history, Qt.ConnectionType.QueuedConnection)
 
     sound = SoundPlayer(settings.storage.data_dir / "sounds", enabled=ui_prefs.sound_enabled)
     capturer = MssScreenCapturer()
@@ -130,6 +131,14 @@ def run_desktop_ui(
     bridge.event_received.connect(on_alert_sound, Qt.ConnectionType.QueuedConnection)
 
     repo = SqliteStorageRepository(settings.storage.db_path)
+
+    def _on_live_history_loaded(sym: str, tf: str, candles: list[Candle]) -> None:
+        vm.load_history(sym, tf, candles)
+        closed = [c for c in candles if c.is_closed]
+        if closed:
+            repo.save_candles(closed)
+
+    history_bridge.history_loaded.connect(_on_live_history_loaded, Qt.ConnectionType.QueuedConnection)
     journal_service = JournalService(
         repo=repo,
         publish=bus.publish,
@@ -239,11 +248,27 @@ def run_desktop_ui(
         journal=journal_service,
         engine_params=engine_params,
     )
+    worker_holder: list[DataWorkerThread | None] = [None]
+    current_market_holder: list[MarketType] = [market]
+
+    def _fetch_gym_candles(sym: str, tf: str) -> list[Candle]:
+        feed = create_market_feed(market=current_market_holder[0], settings=settings)
+
+        async def _run() -> list[Candle]:
+            try:
+                return await feed.fetch_historical(sym, tf, max(300, settings.markets.history_candles))
+            finally:
+                await feed.close()
+
+        return run_async(_run())
+
     gym_widget = GymWidget(
         gym_service=gym_service,
         vm=vm,
         catalog=settings.strategies,
         prefs=ui_prefs,
+        fetch_candles_cb=_fetch_gym_candles if enable_feed else None,
+        cache_candles_cb=repo.save_candles,
     )
     backtest_widget = BacktestWidget(
         vm=vm,
@@ -367,9 +392,6 @@ def run_desktop_ui(
     overlay.request_select_region.connect(open_region_selector)
     overlay.request_capture.connect(lambda: perform_capture("overlay"))
     overlay.request_toggle_ghost.connect(vm.set_ghost_mode)
-
-    worker_holder: list[DataWorkerThread | None] = [None]
-    current_market_holder: list[MarketType] = [market]
 
     def start_worker(
         target_market: MarketType,

@@ -484,6 +484,26 @@ class LiveChartWidget(QWidget):
         self._plot.setXRange(float(x_start) - 1.0, float(n) + 2.0, padding=0.0)
         self._plot.setYRange(min_low - pad_y, max_high + pad_y, padding=0.0)
 
+    def ensure_visible_repaint(self) -> None:
+        """Asegura repintado limpio al cambiar de pestaña y re-enfoca si la vista quedó fuera de rango."""
+        self._last_intrabar_paint_ts = 0.0
+        if self._candles:
+            n = len(self._candles)
+            x_start = max(0, n - self._visible_bars)
+            vis = self._candles[x_start:]
+            c_low = min(c.low for c in vis)
+            c_high = max(c.high for c in vis)
+            x_rng, y_rng = self._plot.getViewBox().viewRange()
+            out_of_y = y_rng[1] < c_low or y_rng[0] > c_high
+            out_of_x = x_rng[1] < 0 or x_rng[0] > n
+            if out_of_y or out_of_x:
+                self.fit_to_candles()
+        self._candles_item.update()
+        self._position_legend()
+        vp = self._plot.viewport()
+        if vp is not None:
+            vp.update()
+
     def reset_series_focus(self, *, clear_overlays: bool = False) -> None:
         """Fuerza re-enfoque automático y opcionalmente limpia overlays de estrategia."""
         self._last_series_key = None
