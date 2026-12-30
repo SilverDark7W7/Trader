@@ -132,6 +132,10 @@ class LearningService:
             return existing
         return self.refresh_drift(key[0], key[1])
 
+    def score_features(self, features: SignalFeatures) -> SignalScore:
+        """Puntúa un vector de características arbitrario (usado por Auxiliar Chartista sin pisar el Playbook principal)."""
+        return self._scorer.score(features)
+
     def build_features_from_signal(
         self,
         signal: SignalSnapshot,
@@ -316,6 +320,35 @@ class LearningService:
         if isinstance(event, ShadowTradeResolved):
             sh = event.shadow_trade
             if hasattr(sh, "symbol") and hasattr(sh, "timeframe"):
+                gid = str(getattr(sh, "strategy_group_id", ""))
+                r_val = getattr(sh, "r_multiple", None)
+                if gid.startswith("chartist_") and r_val is not None and hasattr(self._scorer, "update_on_close"):
+                    sym_u = str(sh.symbol).upper()
+                    is_crypto = sym_u.endswith(("USDT", "BUSD", "USDC", "FDUSD", "BTC", "ETH")) and len(sym_u) > 4
+                    mkt = MarketType.CRYPTO if is_crypto else MarketType.FOREX
+                    pool_sym = f"__POOL_{mkt.value.upper()}__"
+                    b_pair = self._scorer.update_on_close(  # type: ignore[attr-defined]
+                        symbol=sym_u,
+                        timeframe=str(sh.timeframe),
+                        strategy_group_id=gid,
+                        regime=str(getattr(sh, "regime", "") or "unknown"),
+                        mtf_aligned=getattr(sh, "mtf_aligned", None),
+                        session=str(getattr(sh, "session", "") or "FUERA_SESION"),
+                        won_tp=(float(r_val) > 0.0),
+                        r_multiple=float(r_val),
+                    )
+                    b_pool = self._scorer.update_on_close(  # type: ignore[attr-defined]
+                        symbol=pool_sym,
+                        timeframe=str(sh.timeframe),
+                        strategy_group_id=gid,
+                        regime=str(getattr(sh, "regime", "") or "unknown"),
+                        mtf_aligned=getattr(sh, "mtf_aligned", None),
+                        session=str(getattr(sh, "session", "") or "FUERA_SESION"),
+                        won_tp=(float(r_val) > 0.0),
+                        r_multiple=float(r_val),
+                    )
+                    self._repo.save_bayesian_bucket(b_pair)
+                    self._repo.save_bayesian_bucket(b_pool)
                 self.refresh_drift(str(sh.symbol), str(sh.timeframe))
 
     # --- Recalibración Walk-Forward en subproceso spawn ---

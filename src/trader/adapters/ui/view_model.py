@@ -23,6 +23,7 @@ from trader.domain.events import (
     AutoPilotStateChanged,
     AutoPilotSwitchProgress,
     CandleUpdated,
+    ChartistNotice,
     DriftStatusUpdated,
     FeedStatusChanged,
     LatencyUpdated,
@@ -695,6 +696,25 @@ class MarketViewModel(QObject):
                 SignalStage.NEUTRAL,
                 None,
             )
+            self.state_changed.emit()
+            return
+
+        if isinstance(event, ChartistNotice):
+            stage = (
+                SignalStage.CONFIRMED
+                if event.kind in ("promoted", "executed")
+                else (SignalStage.PREPARING if event.kind == "shadow" else SignalStage.NEUTRAL)
+            )
+            self._add_alert(
+                event.symbol,
+                event.timeframe,
+                f"[Auxiliar Chartista] {event.pattern_id}",
+                event.message,
+                stage,
+                None,
+            )
+            if event.kind in ("promoted", "demoted", "executed"):
+                self.status_message.emit(event.message)
             self.state_changed.emit()
             return
 

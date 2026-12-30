@@ -235,3 +235,14 @@ class TuningProposalCreated:
     """Nueva propuesta supervisada lista para aprobación humana (nunca muta YAML)."""
 
     proposal: object  # TuningProposal
+
+
+@dataclass(frozen=True, slots=True)
+class ChartistNotice:
+    """Aviso del Auxiliar Chartista para la pestaña Alertas (sombra, ascenso, bloqueo o descenso)."""
+
+    symbol: str
+    timeframe: str
+    pattern_id: str
+    kind: str  # "shadow" | "promoted" | "demoted" | "blocked" | "executed"
+    message: str

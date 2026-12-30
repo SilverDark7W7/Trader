@@ -501,9 +501,12 @@ class BacktestWidget(QWidget):
         self._lbl_study_status.setText(
             f"Lanzando Auto-Estudio Walk-Forward en subproceso spawn para {sym} {tf}..."
         )
+        from trader.domain.study.walk_forward import ALL_STUDY_GROUP_IDS
+
         self._study_handle = self._study_service.start_background(
             symbol=sym,
             timeframe=tf,
+            group_ids=ALL_STUDY_GROUP_IDS,
             engine_params=self._params,
             backtest_config=self._bt_cfg,
         )

@@ -546,6 +546,28 @@ class SettingsWidget(QWidget):
         mgmt_row.addStretch(1)
         sec_auto_lay.addLayout(mgmt_row)
 
+        # Fila 7: Auxiliar Chartista (Cuarentena Sombra + permiso de ejecución para patrones VALIDADO)
+        chartist_row = QHBoxLayout()
+        chartist_row.setSpacing(12)
+        self._chk_chartist_enabled = QCheckBox("Activar Auxiliar Chartista (aprende en Sombra al cierre de vela)")
+        self._chk_chartist_enabled.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_chartist_enabled.setToolTip(
+            "Detecta 6 patrones de velas y figuras chartistas al cierre de vela en cuarentena (Modo Sombra) "
+            "sin interferir con los Playbooks 4/4."
+        )
+        self._chk_chartist_enabled.toggled.connect(self._emit_live)
+        chartist_row.addWidget(self._chk_chartist_enabled)
+
+        self._chk_chartist_allow_exec = QCheckBox("Permitir ejecución Paper (solo patrones VALIDADO)")
+        self._chk_chartist_allow_exec.setToolTip(
+            "Apagado por defecto. Si se activa, solo los patrones que superen cuarentena con E[R] neto > +0.05R "
+            "podrán proponer órdenes al ejecutor central bajo las mismas reglas de broker."
+        )
+        self._chk_chartist_allow_exec.toggled.connect(self._emit_live)
+        chartist_row.addWidget(self._chk_chartist_allow_exec)
+        chartist_row.addStretch(1)
+        sec_auto_lay.addLayout(chartist_row)
+
         learn_reset_row = QHBoxLayout()
         learn_reset_row.setSpacing(10)
         self._btn_reset_learning = QPushButton(" Reiniciar pesos de aprendizaje del par actual")
@@ -737,6 +759,8 @@ class SettingsWidget(QWidget):
             self._chk_paper_auto_trailing.setChecked(clean.paper_auto_trailing_enabled)
             self._spin_paper_trail_trigger.setValue(clean.paper_auto_trailing_trigger_r)
             self._spin_paper_trail_atr.setValue(clean.paper_auto_trailing_atr_mult)
+            self._chk_chartist_enabled.setChecked(clean.chartist_assistant_enabled)
+            self._chk_chartist_allow_exec.setChecked(clean.chartist_assistant_allow_execution)
             self._spin_paper_balance.setValue(clean.paper_initial_balance)
             self._spin_paper_risk.setValue(clean.paper_risk_per_trade_pct)
             self._spin_paper_leverage.setValue(clean.paper_max_leverage)
@@ -783,6 +807,8 @@ class SettingsWidget(QWidget):
             paper_auto_trailing_enabled=self._chk_paper_auto_trailing.isChecked(),
             paper_auto_trailing_trigger_r=self._spin_paper_trail_trigger.value(),
             paper_auto_trailing_atr_mult=self._spin_paper_trail_atr.value(),
+            chartist_assistant_enabled=self._chk_chartist_enabled.isChecked(),
+            chartist_assistant_allow_execution=self._chk_chartist_allow_exec.isChecked(),
             paper_initial_balance=self._spin_paper_balance.value(),
             paper_current_balance=self._base_prefs.paper_current_balance,
             paper_risk_per_trade_pct=self._spin_paper_risk.value(),

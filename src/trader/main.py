@@ -643,17 +643,28 @@ def _cmd_study(settings: Settings, args: argparse.Namespace) -> int:
                 cache.flush()
             print(f"[SYNC] {len(candles)} velas Forex cacheadas para {symbol} {timeframe}.")
 
+    from trader.domain.analysis.chartist import CHARTIST_PATTERN_IDS
+    from trader.domain.study.walk_forward import ALL_STUDY_GROUP_IDS
+    from trader.domain.trading.broker_rules import BROKER_PROFILES
+
+    broker_profile = str(getattr(args, "broker_profile", "crypto_futures") or "crypto_futures")
+    prof_spec = BROKER_PROFILES.get(broker_profile) or BROKER_PROFILES["crypto_futures"]
+    comm_bps = prof_spec.fee_bps_per_side if market is MarketType.CRYPTO else 0.0
+    spr_bps = prof_spec.spread_bps
+
     bt_cfg = BacktestConfig(
         initial_capital=settings.backtest.initial_capital,
         risk_per_trade_pct=settings.backtest.risk_per_trade_pct,
-        commission_bps=settings.backtest.commission_bps,
-        spread_bps=settings.backtest.spread_bps,
+        commission_bps=comm_bps,
+        spread_bps=spr_bps,
         max_hold_candles=settings.backtest.max_hold_candles,
         close_on_opposite_signal=settings.backtest.close_on_opposite_signal,
         warmup_candles=settings.backtest.warmup_candles,
     )
+    study_groups = CHARTIST_PATTERN_IDS if getattr(args, "chartist_only", False) else ALL_STUDY_GROUP_IDS
     print(
-        f"Iniciando Auto-Estudio Walk-Forward (subproceso spawn, solo caché SQLite) "
+        f"Iniciando Auto-Estudio Walk-Forward (subproceso spawn, perfil {broker_profile}, "
+        f"{len(study_groups)} estrategias/patrones, solo caché SQLite) "
         f"para {symbol} {timeframe} [{market.value.upper()}]..."
     )
     t0 = time.perf_counter()
@@ -664,10 +675,12 @@ def _cmd_study(settings: Settings, args: argparse.Namespace) -> int:
                 symbol=symbol,
                 timeframe=timeframe,
                 market=market,
+                group_ids=study_groups,
                 engine_params=engine_params_from(settings),
                 backtest_config=bt_cfg,
                 min_study_trades=int(args.min_study),
                 min_oos_trades=int(args.min_oos),
+                broker_profile=broker_profile,
                 on_progress=lambda pct, msg: print(f"  [{pct:>3}%] {msg}", flush=True),
             )
             repo.flush()
@@ -851,6 +864,17 @@ def build_parser() -> argparse.ArgumentParser:
     study.add_argument("--sync", action="store_true", help="Descarga histórico a SQLite antes de estudiar.")
     study.add_argument("--min-study", type=int, default=25, help="Mínimo de trades en bloque Estudio.")
     study.add_argument("--min-oos", type=int, default=8, help="Mínimo de trades en Examen a Ciegas OOS.")
+    study.add_argument(
+        "--broker-profile",
+        choices=["crypto_futures", "crypto_spot", "forex_cfd"],
+        default="crypto_futures",
+        help="Perfil de broker para validar reglas y comisiones en Auto-Estudio.",
+    )
+    study.add_argument(
+        "--chartist-only",
+        action="store_true",
+        help="Evalúa únicamente los 6 patrones del Auxiliar Chartista.",
+    )
 
     train = sub.add_parser(
         "train",

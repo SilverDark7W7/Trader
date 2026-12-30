@@ -1,0 +1,855 @@
+"""Detectores determinísticos y estrictamente causales del Auxiliar Chartista (Python puro).
+
+Reglas de diseño:
+- 0 librerías externas (100% Python puro).
+- Corre ÚNICAMENTE al cierre oficial de vela (is_closed=True) -> 0 µs en ticks intravela.
+- Cero repaint y cero look-ahead: jamás lee velas futuras; los pivotes usan SwingDetector
+  confirmado estrictamente en t + k.
+- Exactamente 6 detectores limpios (4 de velas + 2 figuras chartistas) para evitar sobreajuste.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+
+from trader.domain.engine.indicators import IncrementalATR, IncrementalEMA
+from trader.domain.engine.swing_detector import SwingDetector, SwingPivot
+from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr, validate_sl_tp
+from trader.domain.models import Candle, MarketType, Side
+
+CHARTIST_PATTERN_IDS: tuple[str, ...] = (
+    "chartist_engulfing",
+    "chartist_pinbar",
+    "chartist_inside_breakout",
+    "chartist_three_drive",
+    "chartist_flag_pennant",
+    "chartist_double_top_bottom",
+)
+
+CHARTIST_PATTERN_NAMES: dict[str, str] = {
+    "chartist_engulfing": "Envolvente (Engulfing)",
+    "chartist_pinbar": "Pin Bar (Martillo / Shooting Star)",
+    "chartist_inside_breakout": "Ruptura Inside Bar",
+    "chartist_three_drive": "Tres Soldados / Tres Cuervos",
+    "chartist_flag_pennant": "Bandera / Banderín",
+    "chartist_double_top_bottom": "Doble Techo / Doble Suelo",
+}
+
+
+def is_chartist_pattern(group_id: str) -> bool:
+    return group_id in CHARTIST_PATTERN_NAMES
+
+
+@dataclass(frozen=True, slots=True)
+class ChartistSignal:
+    """Detección inmutable emitida al cierre de vela por el Auxiliar Chartista."""
+
+    pattern_id: str
+    symbol: str
+    timeframe: str
+    market: MarketType
+    direction: Side
+    entry_price: float
+    stop_loss: float
+    take_profit: float
+    confidence_raw: float
+    context_tags: tuple[str, ...]
+    atr: float
+    regime: str
+    mtf_aligned: bool | None
+    relative_volume: float
+    timestamp_ms: int
+    reason: str
+
+
+def _candle_body(c: Candle) -> float:
+    return abs(c.close - c.open)
+
+
+def _candle_range(c: Candle) -> float:
+    return max(0.0, c.high - c.low)
+
+
+def _is_bull(c: Candle) -> bool:
+    return c.close > c.open
+
+
+def _is_bear(c: Candle) -> bool:
+    return c.close < c.open
+
+
+def _build_levels(
+    *,
+    side: Side,
+    entry: float,
+    atr: float,
+    structural_sl: float | None,
+    sl_atr_mult: float = 1.5,
+    rr_reward: float = 2.0,
+) -> tuple[float, float]:
+    """Calcula SL/TP respetando estructura del patrón dentro de límites sanos de ATR."""
+    fallback_sl = compute_sl_from_atr(side, entry, atr, sl_atr_mult)
+    sl = fallback_sl
+    if structural_sl is not None and atr > 0.0:
+        dist = abs(entry - structural_sl)
+        # Mantener SL estructural dentro de [0.8× ATR, 2.5× ATR] para evitar extremos irreales
+        if (0.8 * atr) <= dist <= (2.5 * atr):
+            if (side is Side.BUY and structural_sl < entry) or (side is Side.SELL and structural_sl > entry):
+                sl = structural_sl
+    tp = compute_tp_from_rr(side, entry, sl, 1.0, rr_reward)
+    if not validate_sl_tp(side, entry, sl, tp).valid:
+        sl = fallback_sl
+        tp = compute_tp_from_rr(side, entry, sl, 1.0, rr_reward)
+    return sl, tp
+
+
+class ChartistDetectorEngine:
+    """Motor incremental y causal de los 6 patrones del Auxiliar Chartista para un (symbol, timeframe)."""
+
+    def __init__(
+        self,
+        *,
+        atr_period: int = 14,
+        swing_k: int = 2,
+        sl_atr_mult: float = 1.5,
+        rr_reward: float = 2.0,
+    ) -> None:
+        self._atr = IncrementalATR(atr_period)
+        self._ema50 = IncrementalEMA(50)
+        self._ema200 = IncrementalEMA(200)
+        self._swing = SwingDetector(window_k=swing_k, min_atr_impulse=1.2)
+        self._sl_atr_mult = float(sl_atr_mult)
+        self._rr_reward = float(rr_reward)
+
+        self._candles: deque[Candle] = deque(maxlen=64)
+        self._volumes: deque[float] = deque(maxlen=25)
+        self._confirmed_highs: deque[SwingPivot] = deque(maxlen=12)
+        self._confirmed_lows: deque[SwingPivot] = deque(maxlen=12)
+        self._last_high_ms: int = -1
+        self._last_low_ms: int = -1
+        self._fired_double_top_pair: tuple[int, int] | None = None
+        self._fired_double_bot_pair: tuple[int, int] | None = None
+        self._last_flag_ms: int = -1
+
+    def on_closed_candle(
+        self,
+        candle: Candle,
+        *,
+        regime: str = "unknown",
+        mtf_aligned: bool | None = None,
+        allowed_patterns: frozenset[str] | None = None,
+    ) -> list[ChartistSignal]:
+        """Procesa una vela cerrada y devuelve las señales chartistas confirmadas en ese cierre.
+
+        Si `candle.is_closed` es False, retorna `[]` de inmediato (0 costo y 0 repaint).
+        """
+        if not candle.is_closed:
+            return []
+
+        atr = self._atr.update(candle.high, candle.low, candle.close)
+        ema50 = self._ema50.update(candle.close)
+        ema200 = self._ema200.update(candle.close)
+
+        # Relativo de volumen causal (contra las velas previas)
+        prev_vol_avg = (
+            (sum(self._volumes) / len(self._volumes))
+            if self._volumes
+            else 0.0
+        )
+        rel_vol = (candle.volume / prev_vol_avg) if (prev_vol_avg > 1e-12 and candle.volume > 0.0) else 1.0
+        self._volumes.append(max(0.0, candle.volume))
+
+        # Actualizar SwingDetector estrictamente causal (pivote confirmado en t + k)
+        self._swing.update(candle, atr)
+        if self._swing.last_high is not None and self._swing.last_high.pivot_time_ms != self._last_high_ms:
+            self._last_high_ms = self._swing.last_high.pivot_time_ms
+            self._confirmed_highs.append(self._swing.last_high)
+        if self._swing.last_low is not None and self._swing.last_low.pivot_time_ms != self._last_low_ms:
+            self._last_low_ms = self._swing.last_low.pivot_time_ms
+            self._confirmed_lows.append(self._swing.last_low)
+
+        self._candles.append(candle)
+        if atr is None or atr <= 1e-12 or len(self._candles) < 3:
+            return []
+
+        tags = self._build_context_tags(candle.close, atr, ema50, ema200, regime, mtf_aligned)
+        signals: list[ChartistSignal] = []
+
+        def _want(pid: str) -> bool:
+            return allowed_patterns is None or pid in allowed_patterns
+
+        # --- 4 patrones de velas japonesas (ventana 1..4 velas, < 5 µs) ---
+        if _want("chartist_engulfing"):
+            sig = self._detect_engulfing(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        if _want("chartist_pinbar"):
+            sig = self._detect_pinbar(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        if _want("chartist_inside_breakout"):
+            sig = self._detect_inside_breakout(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        if _want("chartist_three_drive"):
+            sig = self._detect_three_drive(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        # --- 2 figuras chartistas causales (ventana 15..60 velas, < 40 µs) ---
+        if _want("chartist_flag_pennant") and len(self._candles) >= 15:
+            sig = self._detect_flag_pennant(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        if _want("chartist_double_top_bottom") and len(self._candles) >= 15:
+            sig = self._detect_double_top_bottom(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        return signals
+
+    @staticmethod
+    def _build_context_tags(
+        price: float,
+        atr: float,
+        ema50: float | None,
+        ema200: float | None,
+        regime: str,
+        mtf_aligned: bool | None,
+    ) -> tuple[str, ...]:
+        out: list[str] = [f"regime:{regime or 'unknown'}"]
+        if mtf_aligned is True:
+            out.append("mtf:aligned")
+        elif mtf_aligned is False:
+            out.append("mtf:counter")
+        if ema50 is not None and atr > 0.0:
+            dist50 = (price - ema50) / atr
+            out.append(f"ema50_atr:{dist50:+.2f}")
+        if ema200 is not None and atr > 0.0:
+            dist200 = (price - ema200) / atr
+            out.append(f"ema200_atr:{dist200:+.2f}")
+        return tuple(out)
+
+    # ------------------------------------------------------------------
+    # Detector 1: Envolvente (chartist_engulfing)
+    # ------------------------------------------------------------------
+
+    def _detect_engulfing(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        prev = self._candles[-2]
+        cur_body = _candle_body(cur)
+        prev_body = _candle_body(prev)
+        if cur_body < 0.60 * atr or prev_body <= 1e-12:
+            return None
+
+        # Envolvente alcista: vela previa bajista, actual alcista absorbiendo cuerpo previo
+        if _is_bear(prev) and _is_bull(cur) and cur.open <= prev.close and cur.close >= prev.open:
+            struct_sl = min(cur.low, prev.low) - 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.BUY,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            ratio = cur_body / max(prev_body, 1e-9)
+            conf = min(0.95, 0.55 + 0.15 * min(2.0, ratio - 1.0) + 0.10 * min(1.0, cur_body / atr))
+            return ChartistSignal(
+                pattern_id="chartist_engulfing",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.BUY,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=round(conf, 3),
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason=f"Envolvente alcista (cuerpo {cur_body / atr:.2f}× ATR absorbe vela previa).",
+            )
+
+        # Envolvente bajista: vela previa alcista, actual bajista absorbiendo cuerpo previo
+        if _is_bull(prev) and _is_bear(cur) and cur.open >= prev.close and cur.close <= prev.open:
+            struct_sl = max(cur.high, prev.high) + 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.SELL,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            ratio = cur_body / max(prev_body, 1e-9)
+            conf = min(0.95, 0.55 + 0.15 * min(2.0, ratio - 1.0) + 0.10 * min(1.0, cur_body / atr))
+            return ChartistSignal(
+                pattern_id="chartist_engulfing",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.SELL,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=round(conf, 3),
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason=f"Envolvente bajista (cuerpo {cur_body / atr:.2f}× ATR absorbe vela previa).",
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 2: Pin Bar — Martillo / Shooting Star (chartist_pinbar)
+    # ------------------------------------------------------------------
+
+    def _detect_pinbar(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        rng = _candle_range(cur)
+        if rng < 0.65 * atr or rng <= 1e-12:
+            return None
+        body = _candle_body(cur)
+        eff_body = max(body, 0.05 * rng)
+        upper_wick = cur.high - max(cur.open, cur.close)
+        lower_wick = min(cur.open, cur.close) - cur.low
+        close_pos = (cur.close - cur.low) / rng  # 0=fondo, 1=techo
+
+        # Martillo alcista: mecha inferior >= 2.0× cuerpo, cierre en el tercio superior (>= 0.66)
+        if lower_wick >= 2.0 * eff_body and upper_wick <= 0.35 * lower_wick and close_pos >= 0.66:
+            struct_sl = cur.low - 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.BUY,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            wick_ratio = lower_wick / eff_body
+            conf = min(0.95, 0.55 + 0.10 * min(3.0, wick_ratio - 1.5))
+            return ChartistSignal(
+                pattern_id="chartist_pinbar",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.BUY,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=round(conf, 3),
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason=f"Pin Bar alcista (mecha rechazo {wick_ratio:.1f}× cuerpo, cierre en tercio superior).",
+            )
+
+        # Shooting Star bajista: mecha superior >= 2.0× cuerpo, cierre en el tercio inferior (<= 0.34)
+        if upper_wick >= 2.0 * eff_body and lower_wick <= 0.35 * upper_wick and close_pos <= 0.34:
+            struct_sl = cur.high + 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.SELL,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            wick_ratio = upper_wick / eff_body
+            conf = min(0.95, 0.55 + 0.10 * min(3.0, wick_ratio - 1.5))
+            return ChartistSignal(
+                pattern_id="chartist_pinbar",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.SELL,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=round(conf, 3),
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason=f"Pin Bar bajista (mecha rechazo {wick_ratio:.1f}× cuerpo, cierre en tercio inferior).",
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 3: Ruptura de Inside Bar (chartist_inside_breakout)
+    # ------------------------------------------------------------------
+
+    def _detect_inside_breakout(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        if len(self._candles) < 3:
+            return None
+        mother = self._candles[-3]
+        inside = self._candles[-2]
+        m_rng = _candle_range(mother)
+        i_rng = _candle_range(inside)
+        if m_rng < 0.70 * atr or i_rng <= 1e-12:
+            return None
+        # Inside bar estricta y comprimida dentro de la vela madre
+        if not (inside.high <= mother.high and inside.low >= mother.low and i_rng <= 0.75 * m_rng):
+            return None
+
+        if cur.close > mother.high and _is_bull(cur):
+            struct_sl = inside.low - 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.BUY,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            return ChartistSignal(
+                pattern_id="chartist_inside_breakout",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.BUY,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=0.68,
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason=f"Ruptura alcista de Inside Bar (cierre > máximo madre {mother.high:,.5f}).",
+            )
+
+        if cur.close < mother.low and _is_bear(cur):
+            struct_sl = inside.high + 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.SELL,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            return ChartistSignal(
+                pattern_id="chartist_inside_breakout",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.SELL,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=0.68,
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason=f"Ruptura bajista de Inside Bar (cierre < mínimo madre {mother.low:,.5f}).",
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 4: Tres Soldados / Tres Cuervos (chartist_three_drive)
+    # ------------------------------------------------------------------
+
+    def _detect_three_drive(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        if len(self._candles) < 3:
+            return None
+        c1, c2, c3 = self._candles[-3], self._candles[-2], cur
+        b1, b2, b3 = _candle_body(c1), _candle_body(c2), _candle_body(c3)
+        min_b = 0.55 * atr
+        if b1 < min_b or b2 < min_b or b3 < min_b:
+            return None
+
+        # Tres Soldados Blancos
+        if _is_bull(c1) and _is_bull(c2) and _is_bull(c3):
+            opens_inside = (c1.open <= c2.open <= c1.close) and (c2.open <= c3.open <= c2.close)
+            closes_higher = c2.close > c1.close and c3.close > c2.close
+            small_upper_wicks = (
+                (c1.high - c1.close) <= 0.35 * b1
+                and (c2.high - c2.close) <= 0.35 * b2
+                and (c3.high - c3.close) <= 0.35 * b3
+            )
+            if opens_inside and closes_higher and small_upper_wicks:
+                struct_sl = c2.low - 0.15 * atr
+                sl, tp = _build_levels(
+                    side=Side.BUY,
+                    entry=cur.close,
+                    atr=atr,
+                    structural_sl=struct_sl,
+                    sl_atr_mult=self._sl_atr_mult,
+                    rr_reward=self._rr_reward,
+                )
+                return ChartistSignal(
+                    pattern_id="chartist_three_drive",
+                    symbol=cur.symbol.upper(),
+                    timeframe=cur.timeframe,
+                    market=cur.market,
+                    direction=Side.BUY,
+                    entry_price=cur.close,
+                    stop_loss=sl,
+                    take_profit=tp,
+                    confidence_raw=0.72,
+                    context_tags=tags,
+                    atr=atr,
+                    regime=regime,
+                    mtf_aligned=mtf_aligned,
+                    relative_volume=rel_vol,
+                    timestamp_ms=cur.close_time_ms,
+                    reason="Tres Soldados Blancos (3 cuerpos alcistas >= 0.55× ATR consecutivos).",
+                )
+
+        # Tres Cuervos Negros
+        if _is_bear(c1) and _is_bear(c2) and _is_bear(c3):
+            opens_inside = (c1.close <= c2.open <= c1.open) and (c2.close <= c3.open <= c2.open)
+            closes_lower = c2.close < c1.close and c3.close < c2.close
+            small_lower_wicks = (
+                (c1.close - c1.low) <= 0.35 * b1
+                and (c2.close - c2.low) <= 0.35 * b2
+                and (c3.close - c3.low) <= 0.35 * b3
+            )
+            if opens_inside and closes_lower and small_lower_wicks:
+                struct_sl = c2.high + 0.15 * atr
+                sl, tp = _build_levels(
+                    side=Side.SELL,
+                    entry=cur.close,
+                    atr=atr,
+                    structural_sl=struct_sl,
+                    sl_atr_mult=self._sl_atr_mult,
+                    rr_reward=self._rr_reward,
+                )
+                return ChartistSignal(
+                    pattern_id="chartist_three_drive",
+                    symbol=cur.symbol.upper(),
+                    timeframe=cur.timeframe,
+                    market=cur.market,
+                    direction=Side.SELL,
+                    entry_price=cur.close,
+                    stop_loss=sl,
+                    take_profit=tp,
+                    confidence_raw=0.72,
+                    context_tags=tags,
+                    atr=atr,
+                    regime=regime,
+                    mtf_aligned=mtf_aligned,
+                    relative_volume=rel_vol,
+                    timestamp_ms=cur.close_time_ms,
+                    reason="Tres Cuervos Negros (3 cuerpos bajistas >= 0.55× ATR consecutivos).",
+                )
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 5: Bandera / Banderín (chartist_flag_pennant)
+    # ------------------------------------------------------------------
+
+    def _detect_flag_pennant(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        buf = list(self._candles)
+        n = len(buf)
+        if n < 15:
+            return None
+        # Evitar disparos duplicados en velas consecutivas de la misma ruptura
+        if self._last_flag_ms > 0 and (cur.close_time_ms - self._last_flag_ms) < 5 * max(
+            1, cur.close_time_ms - cur.open_time_ms
+        ):
+            return None
+
+        # Probar longitudes de pausa ordenada (5..20 velas antes de la vela actual de ruptura)
+        max_pause = min(20, n - 7)
+        for pause_len in range(5, max_pause + 1):
+            pause = buf[n - 1 - pause_len : n - 1]
+            pause_hi = max(c.high for c in pause)
+            pause_lo = min(c.low for c in pause)
+            pause_avg_rng = sum(_candle_range(c) for c in pause) / pause_len
+
+            # ¿La vela actual rompe el extremo superior o inferior de la pausa?
+            bull_break = cur.close > pause_hi and _is_bull(cur)
+            bear_break = cur.close < pause_lo and _is_bear(cur)
+            if not (bull_break or bear_break):
+                continue
+
+            # Buscar mástil previo de 5..12 velas inmediatamente antes de la pausa
+            pole_end = n - 1 - pause_len
+            max_pole = min(12, pole_end)
+            for pole_len in range(5, max_pole + 1):
+                pole = buf[pole_end - pole_len : pole_end]
+                pole_avg_rng = sum(_candle_range(c) for c in pole) / pole_len
+                if pole_avg_rng <= 1e-12:
+                    continue
+                # Compresión de rango en la pausa respecto al mástil
+                if pause_avg_rng > 0.80 * pole_avg_rng:
+                    continue
+
+                # Volumen decreciente si hay volumen real (Cripto)
+                pole_vol = sum(c.volume for c in pole) / pole_len
+                pause_vol = sum(c.volume for c in pause) / pause_len
+                if cur.market is MarketType.CRYPTO and pole_vol > 0.0 and pause_vol > 0.95 * pole_vol:
+                    continue
+
+                if bull_break:
+                    pole_lo = min(c.low for c in pole)
+                    pole_hi = max(c.high for c in pole)
+                    pole_move = pole_hi - pole_lo
+                    if pole_move < 2.5 * atr:
+                        continue
+                    # El mástil debe terminar cerca del techo (impulso alcista)
+                    if pole[-1].close < pole_lo + 0.65 * pole_move:
+                        continue
+                    # Retroceso de la pausa <= 50% del mástil
+                    retrace = (pole_hi - pause_lo) / pole_move
+                    if retrace > 0.50 or pause_hi > pole_hi + 0.35 * atr:
+                        continue
+
+                    struct_sl = pause_lo - 0.15 * atr
+                    sl, tp = _build_levels(
+                        side=Side.BUY,
+                        entry=cur.close,
+                        atr=atr,
+                        structural_sl=struct_sl,
+                        sl_atr_mult=self._sl_atr_mult,
+                        rr_reward=self._rr_reward,
+                    )
+                    self._last_flag_ms = cur.close_time_ms
+                    return ChartistSignal(
+                        pattern_id="chartist_flag_pennant",
+                        symbol=cur.symbol.upper(),
+                        timeframe=cur.timeframe,
+                        market=cur.market,
+                        direction=Side.BUY,
+                        entry_price=cur.close,
+                        stop_loss=sl,
+                        take_profit=tp,
+                        confidence_raw=0.76,
+                        context_tags=tags,
+                        atr=atr,
+                        regime=regime,
+                        mtf_aligned=mtf_aligned,
+                        relative_volume=rel_vol,
+                        timestamp_ms=cur.close_time_ms,
+                        reason=(
+                            f"Bandera alcista: mástil {pole_move / atr:.1f}× ATR, "
+                            f"pausa {pause_len}v (retroceso {retrace * 100:.0f}%) y ruptura al cierre."
+                        ),
+                    )
+
+                if bear_break:
+                    pole_hi = max(c.high for c in pole)
+                    pole_lo = min(c.low for c in pole)
+                    pole_move = pole_hi - pole_lo
+                    if pole_move < 2.5 * atr:
+                        continue
+                    if pole[-1].close > pole_hi - 0.65 * pole_move:
+                        continue
+                    retrace = (pause_hi - pole_lo) / pole_move
+                    if retrace > 0.50 or pause_lo < pole_lo - 0.35 * atr:
+                        continue
+
+                    struct_sl = pause_hi + 0.15 * atr
+                    sl, tp = _build_levels(
+                        side=Side.SELL,
+                        entry=cur.close,
+                        atr=atr,
+                        structural_sl=struct_sl,
+                        sl_atr_mult=self._sl_atr_mult,
+                        rr_reward=self._rr_reward,
+                    )
+                    self._last_flag_ms = cur.close_time_ms
+                    return ChartistSignal(
+                        pattern_id="chartist_flag_pennant",
+                        symbol=cur.symbol.upper(),
+                        timeframe=cur.timeframe,
+                        market=cur.market,
+                        direction=Side.SELL,
+                        entry_price=cur.close,
+                        stop_loss=sl,
+                        take_profit=tp,
+                        confidence_raw=0.76,
+                        context_tags=tags,
+                        atr=atr,
+                        regime=regime,
+                        mtf_aligned=mtf_aligned,
+                        relative_volume=rel_vol,
+                        timestamp_ms=cur.close_time_ms,
+                        reason=(
+                            f"Bandera bajista: mástil {pole_move / atr:.1f}× ATR, "
+                            f"pausa {pause_len}v (retroceso {retrace * 100:.0f}%) y ruptura al cierre."
+                        ),
+                    )
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 6: Doble Techo / Doble Suelo (chartist_double_top_bottom)
+    # ------------------------------------------------------------------
+
+    def _detect_double_top_bottom(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        prev = self._candles[-2]
+
+        # Doble Techo (SELL): 2 Swing Highs confirmados con diferencia <= 0.35× ATR y valle intermedio (neckline)
+        if len(self._confirmed_highs) >= 2:
+            h1, h2 = self._confirmed_highs[-2], self._confirmed_highs[-1]
+            pair_key = (h1.pivot_time_ms, h2.pivot_time_ms)
+            if (
+                pair_key != self._fired_double_top_pair
+                and h2.confirmed_at_ms <= cur.close_time_ms
+                and abs(h1.price - h2.price) <= 0.35 * atr
+            ):
+                between = [
+                    c.low
+                    for c in self._candles
+                    if h1.pivot_time_ms < c.open_time_ms < h2.pivot_time_ms
+                ]
+                if between:
+                    neckline = min(between)
+                    avg_top = (h1.price + h2.price) / 2.0
+                    height = avg_top - neckline
+                    # Ruptura fresca al cierre por debajo de neckline
+                    if height >= 1.2 * atr and cur.close < neckline and prev.close >= neckline - 0.15 * atr:
+                        self._fired_double_top_pair = pair_key
+                        struct_sl = max(h1.price, h2.price) + 0.15 * atr
+                        sl, tp = _build_levels(
+                            side=Side.SELL,
+                            entry=cur.close,
+                            atr=atr,
+                            structural_sl=struct_sl,
+                            sl_atr_mult=self._sl_atr_mult,
+                            rr_reward=self._rr_reward,
+                        )
+                        return ChartistSignal(
+                            pattern_id="chartist_double_top_bottom",
+                            symbol=cur.symbol.upper(),
+                            timeframe=cur.timeframe,
+                            market=cur.market,
+                            direction=Side.SELL,
+                            entry_price=cur.close,
+                            stop_loss=sl,
+                            take_profit=tp,
+                            confidence_raw=0.75,
+                            context_tags=tags,
+                            atr=atr,
+                            regime=regime,
+                            mtf_aligned=mtf_aligned,
+                            relative_volume=rel_vol,
+                            timestamp_ms=cur.close_time_ms,
+                            reason=(
+                                f"Doble Techo causal ({h1.price:,.4f} / {h2.price:,.4f}): "
+                                f"ruptura de cuello {neckline:,.4f} al cierre."
+                            ),
+                        )
+
+        # Doble Suelo (BUY): 2 Swing Lows confirmados con diferencia <= 0.35× ATR y cresta intermedia (neckline)
+        if len(self._confirmed_lows) >= 2:
+            l1, l2 = self._confirmed_lows[-2], self._confirmed_lows[-1]
+            pair_key = (l1.pivot_time_ms, l2.pivot_time_ms)
+            if (
+                pair_key != self._fired_double_bot_pair
+                and l2.confirmed_at_ms <= cur.close_time_ms
+                and abs(l1.price - l2.price) <= 0.35 * atr
+            ):
+                between = [
+                    c.high
+                    for c in self._candles
+                    if l1.pivot_time_ms < c.open_time_ms < l2.pivot_time_ms
+                ]
+                if between:
+                    neckline = max(between)
+                    avg_bot = (l1.price + l2.price) / 2.0
+                    height = neckline - avg_bot
+                    if height >= 1.2 * atr and cur.close > neckline and prev.close <= neckline + 0.15 * atr:
+                        self._fired_double_bot_pair = pair_key
+                        struct_sl = min(l1.price, l2.price) - 0.15 * atr
+                        sl, tp = _build_levels(
+                            side=Side.BUY,
+                            entry=cur.close,
+                            atr=atr,
+                            structural_sl=struct_sl,
+                            sl_atr_mult=self._sl_atr_mult,
+                            rr_reward=self._rr_reward,
+                        )
+                        return ChartistSignal(
+                            pattern_id="chartist_double_top_bottom",
+                            symbol=cur.symbol.upper(),
+                            timeframe=cur.timeframe,
+                            market=cur.market,
+                            direction=Side.BUY,
+                            entry_price=cur.close,
+                            stop_loss=sl,
+                            take_profit=tp,
+                            confidence_raw=0.75,
+                            context_tags=tags,
+                            atr=atr,
+                            regime=regime,
+                            mtf_aligned=mtf_aligned,
+                            relative_volume=rel_vol,
+                            timestamp_ms=cur.close_time_ms,
+                            reason=(
+                                f"Doble Suelo causal ({l1.price:,.4f} / {l2.price:,.4f}): "
+                                f"ruptura de cuello {neckline:,.4f} al cierre."
+                            ),
+                        )
+
+        return None

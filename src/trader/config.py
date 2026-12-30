@@ -174,6 +174,8 @@ class UiPreferences:
     paper_auto_trailing_enabled: bool = False
     paper_auto_trailing_trigger_r: float = 1.5
     paper_auto_trailing_atr_mult: float = 1.0
+    chartist_assistant_enabled: bool = True
+    chartist_assistant_allow_execution: bool = False
 
     def effective_paper_balance(self) -> float:
         """Balance Paper real a restaurar al abrir la app (conserva ganancias/pérdidas acumuladas)."""
@@ -273,6 +275,8 @@ class UiPreferences:
             paper_auto_trailing_enabled=bool(self.paper_auto_trailing_enabled),
             paper_auto_trailing_trigger_r=max(1.0, min(3.0, float(self.paper_auto_trailing_trigger_r))),
             paper_auto_trailing_atr_mult=max(0.5, min(2.5, float(self.paper_auto_trailing_atr_mult))),
+            chartist_assistant_enabled=bool(self.chartist_assistant_enabled),
+            chartist_assistant_allow_execution=bool(self.chartist_assistant_allow_execution),
         )
 
 
@@ -441,6 +445,15 @@ def load_ui_preferences(path: Path) -> UiPreferences:
             ),
             paper_auto_trailing_atr_mult=float(
                 raw.get("paper_auto_trailing_atr_mult", defaults.paper_auto_trailing_atr_mult)
+            ),
+            chartist_assistant_enabled=bool(
+                raw.get("chartist_assistant_enabled", defaults.chartist_assistant_enabled)
+            ),
+            chartist_assistant_allow_execution=bool(
+                raw.get(
+                    "chartist_assistant_allow_execution",
+                    defaults.chartist_assistant_allow_execution,
+                )
             ),
         ).normalized()
     except (OSError, ValueError, TypeError):

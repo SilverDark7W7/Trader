@@ -644,3 +644,95 @@ class AutoPilotService:
                     self._paper.market,
                     frozenset(open_map.keys()),
                 )
+
+    def propose_external_order(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        pattern_id: str,
+        side: Side,
+        entry_price: float,
+        stop_loss: float,
+        take_profit: float,
+        score: SignalScore,
+        timestamp_ms: int,
+        regime: str = "",
+        mtf_trend: str = "",
+        mtf_aligned: bool | None = None,
+        indicators_snapshot: dict[str, float] | None = None,
+    ) -> tuple[bool, str]:
+        """Puerta única de ejecución para módulos auxiliares (ej. Auxiliar Chartista VALIDADO_ACTIVO).
+
+        Aplica TODOS los candados del Bloque 1: Auto activo/no frenado, máx 1 operación por símbolo,
+        cupo global, cooldown tras SL, correlación mismo lado, Anti-Fricción y reglas reales de broker.
+        """
+        sym = symbol.upper()
+        with self._lock:
+            if not self._state.enabled:
+                return False, "Auto (Solo Paper) apagado o frenado"
+            if self._state.braked:
+                return False, f"Auto FRENADO: {self._state.brake_reason}"
+            cfg = self._cfg
+            consec = self._state.consecutive_losses
+            cd_rem = self._state.sl_cooldown_by_symbol.get(sym, 0)
+            drift = self._last_drift.get((sym, timeframe))
+
+        open_map = self._paper.open_positions
+        if sym in open_map:
+            return False, f"ya existe operación abierta en {sym} (máx. 1 por símbolo)"
+
+        open_total = len(open_map)
+        same_side_total = sum(
+            1
+            for t_op in open_map.values()
+            if t_op.market is self._paper.market and t_op.side is side
+        )
+
+        decision = evaluate_autopilot_entry(
+            score=score,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            config=cfg,
+            drift=drift,
+            consecutive_losses=consec,
+            open_positions_count=open_total,
+            entry_price=entry_price,
+            market=self._paper.market,
+            same_side_open_count=same_side_total,
+            side_label=side.value.upper(),
+            sl_cooldown_remaining=cd_rem,
+            symbol=sym,
+            timeframe=timeframe,
+        )
+        if decision.action == "BRAKED":
+            self._trigger_brake(decision.reason)
+            return False, decision.reason
+
+        if not (decision.allow_entry and decision.action == "EXECUTE_PAPER"):
+            return False, decision.reason
+
+        opened = self._paper.open_autopilot_trade(
+            symbol=sym,
+            timeframe=timeframe,
+            side=side,
+            entry_price=entry_price,
+            stop_loss=decision.stop_loss,
+            take_profit=decision.take_profit,
+            risk_multiplier=decision.risk_multiplier,
+            indicators_snapshot=dict(indicators_snapshot or {}),
+            strategy_group_id=pattern_id,
+            regime=regime,
+            mtf_trend=mtf_trend,
+            mtf_aligned=mtf_aligned,
+        )
+        if opened is None:
+            return False, self._paper.last_rejection_reason or "BROKER: orden rechazada"
+
+        with self._lock:
+            self._state.idle_symbol = sym
+            self._state.idle_closed_candles = 0
+        self._on_note(
+            f"[Auxiliar Chartista] Auto (Paper) abrió {side.value.upper()} {sym} ({pattern_id})."
+        )
+        return True, "Ejecutada en Paper"

@@ -1982,3 +1982,40 @@ def test_mejora0b_broker_profile_settings_alerts_and_min_size() -> None:
     ms = dash.minimumSizeHint()
     assert ms.width() <= 1150 and ms.height() <= 600
     dash.close()
+
+
+def test_chartist_assistant_ui_settings_alerts_and_min_size() -> None:
+    """Auxiliar Chartista UI: switches en Configuración, alerta [Auxiliar Chartista] y minSize <= 1150x600 a 22px."""
+    from trader.config import UiPreferences
+    from trader.domain.events import ChartistNotice
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+    dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m", "15m"])
+    sw = dash._settings_widget
+
+    # Por defecto: enabled=True, allow_execution=False
+    p_def = sw.current_preferences()
+    assert p_def.chartist_assistant_enabled is True
+    assert p_def.chartist_assistant_allow_execution is False
+
+    sw.load_preferences(UiPreferences(chartist_assistant_enabled=False, chartist_assistant_allow_execution=True))
+    p_out = sw.current_preferences()
+    assert p_out.chartist_assistant_enabled is False
+    assert p_out.chartist_assistant_allow_execution is True
+
+    vm.on_event(
+        ChartistNotice(
+            symbol="SOLUSDT",
+            timeframe="15m",
+            pattern_id="chartist_flag_pennant",
+            kind="demoted",
+            message="[Auxiliar Chartista] chartist_flag_pennant degradado a Modo Sombra por Drift.",
+        )
+    )
+    assert any("[Auxiliar Chartista]" in a.label for a in vm.alerts)
+
+    dash.apply_preferences(UiPreferences(font_size=22))
+    ms = dash.minimumSizeHint()
+    assert ms.width() <= 1150 and ms.height() <= 600
+    dash.close()

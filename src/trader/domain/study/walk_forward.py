@@ -8,12 +8,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from trader.domain.analysis.chartist import CHARTIST_PATTERN_IDS
 from trader.domain.backtest.models import BacktestConfig, BacktestResult, SimulatedTrade
 from trader.domain.backtest.simulator import run_group_backtest
 from trader.domain.engine.rules import EngineParams
 from trader.domain.journal.context import LearnedInsight, percentile
 from trader.domain.models import Candle, MarketType
 from trader.domain.strategies.playbooks import CORE_GROUP_IDS
+
+ALL_STUDY_GROUP_IDS: tuple[str, ...] = (*CORE_GROUP_IDS, *CHARTIST_PATTERN_IDS)
 
 
 class StudyVerdict(StrEnum):
@@ -174,6 +177,7 @@ class WalkForwardEvaluator:
         study_ratio: float = 0.70,
         min_study_trades: int = 25,
         min_oos_trades: int = 8,
+        broker_profile: str = "crypto_futures",
         on_progress: Callable[[int, str], None] | None = None,
     ) -> WalkForwardReport:
         closed = sorted(
@@ -269,6 +273,7 @@ class WalkForwardEvaluator:
                     config=study_cfg,
                     override_sl_atr_mult=var.sl_atr_mult,
                     override_rr_reward=var.rr_reward,
+                    broker_profile=broker_profile,
                 )
                 score = bayesian_shrink_expectancy(
                     res.metrics.expectancy_r,
@@ -293,6 +298,7 @@ class WalkForwardEvaluator:
                 config=oos_cfg,
                 override_sl_atr_mult=best_var.sl_atr_mult,
                 override_rr_reward=best_var.rr_reward,
+                broker_profile=broker_profile,
             )
             done_steps += 1
             if on_progress is not None:

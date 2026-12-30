@@ -57,6 +57,7 @@ class SelfStudyService:
         max_candles: int = 8000,
         min_study_trades: int = 25,
         min_oos_trades: int = 8,
+        broker_profile: str = "crypto_futures",
     ) -> StudyHandleProtocol:
         return self._runner.start(
             db_path=self._db_path,
@@ -70,6 +71,7 @@ class SelfStudyService:
             max_candles=max_candles,
             min_study_trades=min_study_trades,
             min_oos_trades=min_oos_trades,
+            broker_profile=broker_profile,
         )
 
     def run_and_persist(
@@ -85,6 +87,7 @@ class SelfStudyService:
         max_candles: int = 8000,
         min_study_trades: int = 25,
         min_oos_trades: int = 8,
+        broker_profile: str = "crypto_futures",
         on_progress: Callable[[int, str], None] | None = None,
     ) -> WalkForwardReport:
         report = self._runner.run_sync(
@@ -99,6 +102,7 @@ class SelfStudyService:
             max_candles=max_candles,
             min_study_trades=min_study_trades,
             min_oos_trades=min_oos_trades,
+            broker_profile=broker_profile,
             on_progress=on_progress,
         )
         self.persist_report(report)

@@ -37,6 +37,7 @@ from trader.adapters.ui.sound import SoundPlayer
 from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
 from trader.application.autopilot_service import AutoPilotService
+from trader.application.chartist_assistant import ChartistAssistantService
 from trader.application.gym_service import GymService
 from trader.application.journal_service import JournalService
 from trader.application.learning_service import LearningService
@@ -363,6 +364,23 @@ def run_desktop_ui(
     # Orden importante: LearningService puntúa 4/4 primero, luego ShadowTracker vigila sombras y AutoPilot decide
     bus.subscribe(object, shadow_tracker.handle)
     bus.subscribe(object, autopilot.handle)
+
+    chartist_assistant = ChartistAssistantService(
+        paper_trader=paper_trader,
+        autopilot=autopilot,
+        learning=learning_service,
+        shadow_tracker=shadow_tracker,
+        repo=repo,
+        publish=bus.publish,
+        enabled=ui_prefs.chartist_assistant_enabled,
+        allow_execution=ui_prefs.chartist_assistant_allow_execution,
+    )
+    chartist_assistant.update_settings(
+        enabled=ui_prefs.chartist_assistant_enabled,
+        allow_execution=ui_prefs.chartist_assistant_allow_execution,
+        min_probability=ui_prefs.auto_min_probability,
+    )
+    bus.subscribe(object, chartist_assistant.handle)
 
     overlay = OverlayWindow(vm)
     overlay.apply_preferences(ui_prefs)
@@ -794,6 +812,11 @@ def run_desktop_ui(
                 fee_bps_per_side=new_prefs.paper_fee_bps_per_side,
                 spread_bps=new_prefs.paper_spread_bps,
             )
+        )
+        chartist_assistant.update_settings(
+            enabled=new_prefs.chartist_assistant_enabled,
+            allow_execution=new_prefs.chartist_assistant_allow_execution,
+            min_probability=new_prefs.auto_min_probability,
         )
 
     def persist_preferences(new_prefs: UiPreferences) -> None:

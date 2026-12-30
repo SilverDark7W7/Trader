@@ -411,8 +411,22 @@ def run_group_backtest(
     *,
     override_sl_atr_mult: float | None = None,
     override_rr_reward: float | None = None,
+    broker_profile: str = "crypto_futures",
 ) -> BacktestResult:
-    """Simulador determinista sin look-ahead usando IndicatorHub + StrategyComposer."""
+    """Simulador determinista sin look-ahead usando IndicatorHub + StrategyComposer (o Auxiliar Chartista)."""
+    from trader.domain.analysis.chartist import is_chartist_pattern
+
+    if is_chartist_pattern(group_id):
+        return run_chartist_backtest(
+            candles,
+            group_id,
+            engine_params=engine_params,
+            config=config,
+            override_sl_atr_mult=override_sl_atr_mult,
+            override_rr_reward=override_rr_reward,
+            broker_profile=broker_profile,
+        )
+
     from trader.domain.strategies.composer import StrategyComposer
 
     params = engine_params or EngineParams()
@@ -594,6 +608,237 @@ def run_group_backtest(
         elif confirmed is not None and confirmed.side is not None:
             pending_signal = confirmed
             pending_regime = last_regime
+
+        equity_curve.append(equity)
+
+    if position is not None:
+        last_candle = eval_candles[-1]
+        close_fill = (
+            last_candle.close * (1.0 - half_spread)
+            if position.side is Side.BUY
+            else last_candle.close * (1.0 + half_spread)
+        )
+        trade = _close_position(
+            position, symbol, timeframe, last_candle.close_time_ms, close_fill, ExitReason.END_OF_DATA, commission_rate
+        )
+        trades.append(trade)
+        equity += trade.net_pnl
+        equity_curve[-1] = equity
+
+    metrics = compute_metrics(trades, equity_curve, cfg.initial_capital)
+    return BacktestResult(
+        symbol=symbol,
+        timeframe=timeframe,
+        candles_evaluated=len(eval_candles),
+        warmup_used=warmup_used,
+        start_ms=eval_candles[0].open_time_ms,
+        end_ms=eval_candles[-1].close_time_ms,
+        config=cfg,
+        engine_params=params,
+        metrics=metrics,
+        trades=tuple(trades),
+        equity_curve=tuple(equity_curve),
+    )
+
+
+def run_chartist_backtest(
+    candles: Sequence[Candle],
+    pattern_id: str,
+    engine_params: EngineParams | None = None,
+    config: BacktestConfig | None = None,
+    *,
+    override_sl_atr_mult: float | None = None,
+    override_rr_reward: float | None = None,
+    broker_profile: str = "crypto_futures",
+) -> BacktestResult:
+    """Simulador causal 1:1 para un patrón del Auxiliar Chartista con reglas reales de broker."""
+    from trader.domain.analysis.chartist import ChartistDetectorEngine, ChartistSignal
+    from trader.domain.models import MarketType
+    from trader.domain.trading.broker_rules import (
+        BROKER_PROFILES,
+        BrokerAccountRules,
+        default_instrument_spec,
+        validate_and_size_order,
+    )
+
+    params = engine_params or EngineParams()
+    cfg = config or BacktestConfig()
+    closed = sorted((c for c in candles if c.is_closed), key=lambda c: c.open_time_ms)
+    if not closed:
+        return BacktestResult(
+            symbol="",
+            timeframe="",
+            candles_evaluated=0,
+            warmup_used=0,
+            start_ms=0,
+            end_ms=0,
+            config=cfg,
+            engine_params=params,
+            metrics=compute_metrics([], [cfg.initial_capital], cfg.initial_capital),
+            trades=(),
+            equity_curve=(cfg.initial_capital,),
+        )
+
+    symbol = closed[0].symbol.upper()
+    timeframe = closed[0].timeframe
+    market = closed[0].market
+    warmup_used = min(max(30, cfg.warmup_candles), max(0, len(closed) - 1))
+    warmup_candles = closed[:warmup_used]
+    eval_candles = closed[warmup_used:]
+
+    prof = BROKER_PROFILES.get(broker_profile) or BROKER_PROFILES["crypto_futures"]
+    if market is MarketType.FOREX and broker_profile != "forex_cfd":
+        prof = BROKER_PROFILES["forex_cfd"]
+
+    fee_bps = cfg.commission_bps if cfg.commission_bps >= 0.0 else prof.fee_bps_per_side
+    spread_bps = cfg.spread_bps if cfg.spread_bps >= 0.0 else prof.spread_bps
+    commission_rate = (fee_bps / 10_000.0) if market is MarketType.CRYPTO else 0.0
+    half_spread = (spread_bps / 10_000.0) / 2.0
+
+    rules = BrokerAccountRules(
+        max_leverage=prof.max_leverage,
+        allow_short=prof.allow_short,
+        min_notional_usd=prof.min_notional_usd,
+        min_sl_pct=prof.min_sl_pct,
+        profile=prof.id,
+        fee_bps_per_side=fee_bps if market is MarketType.CRYPTO else 0.0,
+        spread_bps=spread_bps,
+    )
+    spec = default_instrument_spec(
+        symbol,
+        market,
+        reference_price=closed[0].close,
+        min_notional_override=rules.min_notional_usd,
+    )
+
+    sl_mult = override_sl_atr_mult if override_sl_atr_mult is not None else 1.5
+    rr_rew = override_rr_reward if override_rr_reward is not None else 2.0
+    detector = ChartistDetectorEngine(sl_atr_mult=sl_mult, rr_reward=rr_rew)
+    allowed = frozenset({pattern_id})
+
+    for wc in warmup_candles:
+        detector.on_closed_candle(wc, allowed_patterns=allowed)
+
+    if not eval_candles:
+        return BacktestResult(
+            symbol=symbol,
+            timeframe=timeframe,
+            candles_evaluated=0,
+            warmup_used=warmup_used,
+            start_ms=closed[0].open_time_ms,
+            end_ms=closed[-1].close_time_ms,
+            config=cfg,
+            engine_params=params,
+            metrics=compute_metrics([], [cfg.initial_capital], cfg.initial_capital),
+            trades=(),
+            equity_curve=(cfg.initial_capital,),
+        )
+
+    equity = cfg.initial_capital
+    equity_curve: list[float] = [equity]
+    trades: list[SimulatedTrade] = []
+    position: _OpenPosition | None = None
+    pending: ChartistSignal | None = None
+    next_trade_id = 1
+
+    for candle in eval_candles:
+        # 1. Entrada causal al open de la vela siguiente, validada 1:1 por validate_and_size_order
+        if pending is not None and position is None:
+            raw_entry = (
+                candle.open * (1.0 + half_spread)
+                if pending.direction is Side.BUY
+                else candle.open * (1.0 - half_spread)
+            )
+            # Re-anclar SL/TP al precio real de apertura conservando las distancias estructurales
+            sl_dist = abs(pending.entry_price - pending.stop_loss)
+            tp_dist = abs(pending.take_profit - pending.entry_price)
+            if pending.direction is Side.BUY:
+                sl_try = raw_entry - sl_dist
+                tp_try = raw_entry + tp_dist
+            else:
+                sl_try = raw_entry + sl_dist
+                tp_try = raw_entry - tp_dist
+
+            val = validate_and_size_order(
+                equity=equity,
+                free_margin=equity,
+                risk_pct=cfg.risk_per_trade_pct,
+                side=pending.direction,
+                entry_price=raw_entry,
+                stop_loss=sl_try,
+                take_profit=tp_try,
+                rules=rules,
+                spec=spec,
+            )
+            if val.accepted and val.order is not None:
+                so = val.order
+                sess, hr = session_from_ms(candle.open_time_ms)
+                position = _OpenPosition(
+                    trade_id=next_trade_id,
+                    side=pending.direction,
+                    entry_time_ms=candle.open_time_ms,
+                    entry_price=so.entry,
+                    stop_loss=so.sl,
+                    take_profit=so.tp,
+                    quantity=so.qty,
+                    risk_amount=so.risk_usd,
+                    atr=pending.atr,
+                    worst_price=so.entry,
+                    best_price=so.entry,
+                    regime=pending.regime,
+                    session=sess,
+                    hour_utc=hr,
+                )
+                next_trade_id += 1
+            pending = None
+
+        # 2. Gestión intravela conservadora (SL antes que TP)
+        if position is not None:
+            position.bars_held += 1
+            position.update_excursions(candle.high, candle.low)
+            if position.side is Side.BUY:
+                hit_sl = candle.low <= position.stop_loss
+                hit_tp = candle.high >= position.take_profit
+                sl_fill = position.stop_loss * (1.0 - half_spread)
+            else:
+                hit_sl = candle.high >= position.stop_loss
+                hit_tp = candle.low <= position.take_profit
+                sl_fill = position.stop_loss * (1.0 + half_spread)
+
+            if hit_sl:
+                trade = _close_position(
+                    position, symbol, timeframe, candle.close_time_ms, sl_fill, ExitReason.STOP_LOSS, commission_rate
+                )
+                trades.append(trade)
+                equity += trade.net_pnl
+                position = None
+            elif hit_tp:
+                trade = _close_position(
+                    position, symbol, timeframe, candle.close_time_ms, position.take_profit, ExitReason.TAKE_PROFIT, commission_rate
+                )
+                trades.append(trade)
+                equity += trade.net_pnl
+                position = None
+
+        # 3. Evaluación estrictamente al cierre de vela
+        sigs = detector.on_closed_candle(candle, allowed_patterns=allowed)
+        detected = sigs[0] if sigs else None
+
+        if position is not None:
+            if cfg.max_hold_candles > 0 and position.bars_held >= cfg.max_hold_candles:
+                close_fill = (
+                    candle.close * (1.0 - half_spread)
+                    if position.side is Side.BUY
+                    else candle.close * (1.0 + half_spread)
+                )
+                trade = _close_position(
+                    position, symbol, timeframe, candle.close_time_ms, close_fill, ExitReason.TIME_STOP, commission_rate
+                )
+                trades.append(trade)
+                equity += trade.net_pnl
+                position = None
+        elif detected is not None:
+            pending = detected
 
         equity_curve.append(equity)
 
