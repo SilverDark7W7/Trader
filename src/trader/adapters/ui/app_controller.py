@@ -185,6 +185,7 @@ def run_desktop_ui(
         journal=journal_service,
         config=PaperAccountConfig(
             initial_balance=ui_prefs.paper_initial_balance,
+            current_balance=ui_prefs.effective_paper_balance(),
             risk_per_trade_pct=ui_prefs.paper_risk_per_trade_pct,
             auto_execute_signals=settings.paper_trading.auto_execute_signals,
             fee_bps_per_side=ui_prefs.paper_fee_bps_per_side,
@@ -221,6 +222,14 @@ def run_desktop_ui(
         recent_open_trades,
         candles_loader=_cached_candles_after,
     )
+    if paper_closed_offline or ui_prefs.paper_current_balance is None:
+        from dataclasses import replace as _dc_replace
+
+        ui_prefs = _dc_replace(
+            ui_prefs,
+            paper_current_balance=round(paper_trader.balance, 4),
+        ).normalized()
+        save_ui_preferences(ui_prefs, settings.storage.ui_preferences_path)
     manual_closed_offline = position_watcher.track_existing(
         recent_open_trades,
         candles_loader=_cached_candles_after,
@@ -507,8 +516,24 @@ def run_desktop_ui(
 
         threading.Thread(target=_load_catalog_bg, name="trader-catalog", daemon=True).start()
 
+    def _persist_live_paper_balance(balance: float) -> None:
+        from dataclasses import replace as _dc_replace
+
+        rounded = round(max(0.0, float(balance)), 4)
+        cur = prefs_holder[0]
+        if cur.paper_current_balance is not None and abs(cur.paper_current_balance - rounded) < 1e-4:
+            return
+        updated = _dc_replace(cur, paper_current_balance=rounded).normalized()
+        prefs_holder[0] = updated
+        save_ui_preferences(updated, settings.storage.ui_preferences_path)
+
     def refresh_paper_ui(event: object) -> None:
-        if isinstance(event, (PaperPositionUpdated, PaperTradeClosed)):
+        if isinstance(event, PaperTradeClosed):
+            _persist_live_paper_balance(event.balance)
+            dashboard.set_paper_status(paper_trader.enabled, event.balance)
+            journal_widget.refresh()
+            dashboard.set_bias_notice(journal_widget.latest_bias_notice())
+        elif isinstance(event, PaperPositionUpdated):
             dashboard.set_paper_status(paper_trader.enabled, event.balance)
             journal_widget.refresh()
             dashboard.set_bias_notice(journal_widget.latest_bias_notice())
@@ -699,13 +724,14 @@ def run_desktop_ui(
         updated = replace(
             prefs_holder[0],
             paper_initial_balance=balance,
+            paper_current_balance=balance,
             paper_risk_per_trade_pct=risk_pct,
         ).normalized()
         prefs_holder[0] = updated
         save_ui_preferences(updated, settings.storage.ui_preferences_path)
         dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
         vm.status_message.emit(
-            f"Capital Paper actualizado a ${paper_trader.balance:,.2f} (riesgo {risk_pct:.1f}%)."
+            f"Capital Paper fijado/reiniciado en ${paper_trader.balance:,.2f} (riesgo {risk_pct:.1f}%)."
         )
 
     def apply_live_preferences(new_prefs: UiPreferences) -> None:
@@ -714,10 +740,11 @@ def run_desktop_ui(
         sound.enabled = new_prefs.sound_enabled
         position_watcher.auto_close_enabled = new_prefs.auto_close_manual_sl_tp
         learning_service.set_recalibrate_interval(new_prefs.recalibrate_every_n_trades)
+        # NUNCA reiniciar el balance Paper acumulado al editar otros ajustes (solo con 'Aplicar / Reiniciar balance')
         paper_trader.update_account(
             initial_balance=new_prefs.paper_initial_balance,
             risk_per_trade_pct=new_prefs.paper_risk_per_trade_pct,
-            reset_balance=not bool(paper_trader.open_positions),
+            reset_balance=False,
             fee_bps_per_side=new_prefs.paper_fee_bps_per_side,
             spread_bps=new_prefs.paper_spread_bps,
             auto_breakeven_enabled=new_prefs.paper_auto_breakeven_enabled,
@@ -749,9 +776,15 @@ def run_desktop_ui(
         )
 
     def persist_preferences(new_prefs: UiPreferences) -> None:
-        prefs_holder[0] = new_prefs
-        apply_live_preferences(new_prefs)
-        saved_path = save_ui_preferences(new_prefs, settings.storage.ui_preferences_path)
+        from dataclasses import replace as _dc_replace
+
+        synced = _dc_replace(
+            new_prefs,
+            paper_current_balance=round(paper_trader.balance, 4),
+        ).normalized()
+        prefs_holder[0] = synced
+        apply_live_preferences(synced)
+        saved_path = save_ui_preferences(synced, settings.storage.ui_preferences_path)
         vm.status_message.emit(f"Preferencias guardadas en {saved_path.name}.")
 
     def _sync_sl_tp_prefs(
@@ -1016,6 +1049,10 @@ def run_desktop_ui(
     try:
         return int(app.exec())
     finally:
+        try:
+            _persist_live_paper_balance(paper_trader.balance)
+        except Exception:
+            pass
         if open_pos_poller is not None:
             open_pos_poller.stop()
         if hotkeys is not None:

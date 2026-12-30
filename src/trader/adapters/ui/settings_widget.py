@@ -265,14 +265,15 @@ class SettingsWidget(QWidget):
         self._spin_paper_risk.valueChanged.connect(self._emit_live)
         paper_row.addWidget(self._spin_paper_risk)
 
-        self._btn_apply_paper = QPushButton(" Aplicar balance ahora")
+        self._btn_apply_paper = QPushButton(" Aplicar / Reiniciar balance")
         self._btn_apply_paper.setIcon(app_icon("paper", COLOR_GREEN))
         self._btn_apply_paper.setStyleSheet(
             f"background-color: rgba(16, 185, 129, 0.18); color: {COLOR_GREEN}; "
             f"border: 1px solid {COLOR_GREEN}; font-weight: 800; padding: 5px 10px;"
         )
         self._btn_apply_paper.setToolTip(
-            "Fija de inmediato el balance actual de Paper Trading a esta cantidad y la guarda en tus preferencias."
+            "Fija/reinicia el balance actual de Paper Trading a esta cantidad. "
+            "Cerrar la app o cambiar otros ajustes ya conserva automáticamente tu balance acumulado."
         )
         self._btn_apply_paper.clicked.connect(self._on_apply_paper_balance)
         paper_row.addWidget(self._btn_apply_paper)
@@ -712,6 +713,7 @@ class SettingsWidget(QWidget):
             paper_auto_trailing_trigger_r=self._spin_paper_trail_trigger.value(),
             paper_auto_trailing_atr_mult=self._spin_paper_trail_atr.value(),
             paper_initial_balance=self._spin_paper_balance.value(),
+            paper_current_balance=self._base_prefs.paper_current_balance,
             paper_risk_per_trade_pct=self._spin_paper_risk.value(),
         ).normalized()
 
@@ -871,13 +873,19 @@ class SettingsWidget(QWidget):
     def _on_apply_paper_balance(self) -> None:
         bal = self._spin_paper_balance.value()
         risk = self._spin_paper_risk.value()
+        self._base_prefs = replace(
+            self._base_prefs,
+            paper_initial_balance=bal,
+            paper_current_balance=bal,
+            paper_risk_per_trade_pct=risk,
+        ).normalized()
         self.apply_paper_balance_requested.emit(bal, risk)
         self._flash_button(
             self._btn_apply_paper,
             " ✓ ¡Balance aplicado!",
-            " Aplicar balance ahora",
+            " Aplicar / Reiniciar balance",
         )
         self._show_feedback(
-            f"✓ Balance Paper actualizado a ${bal:,.2f} (riesgo {risk:.1f}% por operación).",
+            f"✓ Balance Paper fijado/reiniciado en ${bal:,.2f} (riesgo {risk:.1f}% por operación).",
             color=COLOR_GREEN,
         )

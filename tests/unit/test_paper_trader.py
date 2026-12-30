@@ -88,3 +88,42 @@ def test_paper_trader_alternates_crypto_and_forex_in_same_journal(tmp_path: Path
             (MarketType.CRYPTO, "BTCUSDT"),
             (MarketType.FOREX, "EURUSD"),
         }
+
+
+def test_paper_balance_persists_across_restarts_and_settings_edits(tmp_path: Path) -> None:
+    """El balance Paper acumulado se conserva al reiniciar la app o editar otros ajustes; solo cambia al reiniciar explícitamente."""
+    from trader.config import UiPreferences, load_ui_preferences, save_ui_preferences
+
+    prefs_path = tmp_path / "ui_prefs.json"
+    # Primera vez sin paper_current_balance -> usa paper_initial_balance
+    p0 = UiPreferences(paper_initial_balance=100.0)
+    assert p0.effective_paper_balance() == pytest.approx(100.0)
+
+    # Tras ganar +$5.27 en sesión 1, se guarda paper_current_balance=105.27
+    p1 = UiPreferences(paper_initial_balance=100.0, paper_current_balance=105.27)
+    save_ui_preferences(p1, prefs_path)
+    loaded = load_ui_preferences(prefs_path)
+    assert loaded.paper_initial_balance == pytest.approx(100.0)
+    assert loaded.paper_current_balance == pytest.approx(105.27)
+    assert loaded.effective_paper_balance() == pytest.approx(105.27)
+
+    # Al reabrir la app, PaperTrader arranca en $105.27 (NO en $100.00)
+    with SqliteStorageRepository(tmp_path / "paper_persist.db") as repo:
+        journal = JournalService(repo=repo)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=loaded.paper_initial_balance,
+                current_balance=loaded.effective_paper_balance(),
+                risk_per_trade_pct=1.0,
+            ),
+        )
+        assert paper.balance == pytest.approx(105.27)
+
+        # Editar otros ajustes (ej. riesgo/comisiones) con reset_balance=False JAMÁS resetea el balance acumulado
+        paper.update_account(initial_balance=100.0, risk_per_trade_pct=2.0, reset_balance=False)
+        assert paper.balance == pytest.approx(105.27)
+
+        # Solo reset_balance=True (botón explícito 'Aplicar / Reiniciar balance') fija el nuevo capital
+        paper.update_account(initial_balance=250.0, risk_per_trade_pct=1.5, reset_balance=True)
+        assert paper.balance == pytest.approx(250.0)

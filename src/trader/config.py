@@ -160,6 +160,7 @@ class UiPreferences:
     auto_max_friction_r: float = 0.35
     recalibrate_every_n_trades: int = 25
     paper_initial_balance: float = 10_000.0
+    paper_current_balance: float | None = None
     paper_risk_per_trade_pct: float = 1.0
     paper_fee_bps_per_side: float = 10.0
     paper_spread_bps: float = 2.0
@@ -168,6 +169,12 @@ class UiPreferences:
     paper_auto_trailing_enabled: bool = False
     paper_auto_trailing_trigger_r: float = 1.5
     paper_auto_trailing_atr_mult: float = 1.0
+
+    def effective_paper_balance(self) -> float:
+        """Balance Paper real a restaurar al abrir la app (conserva ganancias/pérdidas acumuladas)."""
+        if self.paper_current_balance is not None:
+            return max(0.0, float(self.paper_current_balance))
+        return max(10.0, float(self.paper_initial_balance))
 
     def active_group_for(self, market_value: str) -> str:
         return (
@@ -239,6 +246,11 @@ class UiPreferences:
             auto_max_friction_r=max(0.05, min(1.0, float(self.auto_max_friction_r))),
             recalibrate_every_n_trades=max(5, min(200, int(self.recalibrate_every_n_trades))),
             paper_initial_balance=max(10.0, min(10_000_000.0, float(self.paper_initial_balance))),
+            paper_current_balance=(
+                None
+                if self.paper_current_balance is None
+                else round(max(0.0, min(10_000_000.0, float(self.paper_current_balance))), 4)
+            ),
             paper_risk_per_trade_pct=max(0.1, min(25.0, float(self.paper_risk_per_trade_pct))),
             paper_fee_bps_per_side=max(0.0, min(50.0, float(self.paper_fee_bps_per_side))),
             paper_spread_bps=max(0.0, min(30.0, float(self.paper_spread_bps))),
@@ -371,6 +383,11 @@ def load_ui_preferences(path: Path) -> UiPreferences:
             ),
             paper_initial_balance=float(
                 raw.get("paper_initial_balance", defaults.paper_initial_balance)
+            ),
+            paper_current_balance=(
+                None
+                if raw.get("paper_current_balance") is None
+                else float(raw["paper_current_balance"])
             ),
             paper_risk_per_trade_pct=float(
                 raw.get("paper_risk_per_trade_pct", defaults.paper_risk_per_trade_pct)

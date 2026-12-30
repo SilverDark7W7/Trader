@@ -30,6 +30,7 @@ from trader.domain.models import Candle, MarketType, Side, TradeRecord
 @dataclass(frozen=True, slots=True)
 class PaperAccountConfig:
     initial_balance: float = 10_000.0
+    current_balance: float | None = None
     risk_per_trade_pct: float = 1.0
     auto_execute_signals: bool = True
     fee_bps_per_side: float = 0.0
@@ -79,7 +80,11 @@ class PaperTrader:
         self.market = market
         self.enabled: bool = True
         self.delegated_to_autopilot: bool = False
-        self.balance: float = self._cfg.initial_balance
+        self.balance: float = (
+            max(0.0, float(self._cfg.current_balance))
+            if self._cfg.current_balance is not None
+            else self._cfg.initial_balance
+        )
         self._open_positions: dict[str, _PaperPosition] = {}
         self._last_ctx_by_symbol: dict[str, StrategyContextUpdated] = {}
 
