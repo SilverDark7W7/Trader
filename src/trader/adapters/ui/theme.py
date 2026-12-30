@@ -84,8 +84,8 @@ INDICATOR_STYLES: dict[str, IndicatorStyle] = {
     "fib_786": IndicatorStyle(
         "fib_786", "Fib 0.786", "#F59E0B", 1.0, "dot", show_in_legend=False
     ),
-    "pivot_high": IndicatorStyle("pivot_high", "Pivote Res.", "#CBD5E1", 1.2, "dot"),
-    "pivot_low": IndicatorStyle("pivot_low", "Pivote Sop.", "#CBD5E1", 1.2, "dot"),
+    "pivot_high": IndicatorStyle("pivot_high", "Resistencia", "#CBD5E1", 1.2, "dot"),
+    "pivot_low": IndicatorStyle("pivot_low", "Soporte", "#CBD5E1", 1.2, "dot"),
 }
 
 
