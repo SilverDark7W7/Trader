@@ -530,13 +530,13 @@ class DashboardWindow(QMainWindow):
         ch_hdr.addWidget(self._lbl_chartist_badge)
         c_lay.addLayout(ch_hdr)
 
-        self._lbl_chartist_validated = QLabel("Validados: 0/6")
+        self._lbl_chartist_validated = QLabel("Validados: 0/10")
         self._lbl_chartist_validated.setWordWrap(True)
         self._lbl_chartist_validated.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_chartist_validated.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 700;")
         c_lay.addWidget(self._lbl_chartist_validated)
 
-        self._lbl_chartist_thought = QLabel("Esperando cierre de vela para evaluar 6 patrones...")
+        self._lbl_chartist_thought = QLabel("Esperando cierre de vela para evaluar 10 patrones...")
         self._lbl_chartist_thought.setWordWrap(True)
         self._lbl_chartist_thought.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._lbl_chartist_thought.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 10px;")
@@ -1476,16 +1476,19 @@ class DashboardWindow(QMainWindow):
             "border-radius: 5px; padding: 1px 5px; font-size: 9px; font-weight: 800;"
         )
 
+        from trader.domain.analysis.chartist import CHARTIST_PATTERN_IDS
+
+        total_pat = len(CHARTIST_PATTERN_IDS)
         n_val = len(th.validated_patterns)
         if n_val > 0:
             short_names = ", ".join(p.split("(")[0].strip() for p in th.validated_patterns[:2])
             if n_val > 2:
                 short_names += f" +{n_val - 2}"
-            self._lbl_chartist_validated.setText(f"Validados ({th.timeframe}): {n_val}/6 · {short_names}")
+            self._lbl_chartist_validated.setText(f"Validados ({th.timeframe}): {n_val}/{total_pat} · {short_names}")
             self._lbl_chartist_validated.setStyleSheet(f"color: {COLOR_GREEN}; font-size: 10px; font-weight: 700;")
             self._lbl_chartist_validated.setToolTip("Patrones VALIDADO_ACTIVO:\n• " + "\n• ".join(th.validated_patterns))
         else:
-            self._lbl_chartist_validated.setText(f"Validados ({th.timeframe}): 0/6 (cuarentena)")
+            self._lbl_chartist_validated.setText(f"Validados ({th.timeframe}): 0/{total_pat} (cuarentena)")
             self._lbl_chartist_validated.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 700;")
             self._lbl_chartist_validated.setToolTip(
                 "Ningún patrón ha superado aún la cuarentena en esta temporalidad. Ejecuta Auto-Estudio o deja aprender en Sombra."

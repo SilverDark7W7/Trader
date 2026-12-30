@@ -553,7 +553,7 @@ class SettingsWidget(QWidget):
         self._chk_chartist_enabled = QCheckBox("Activar Auxiliar Chartista (aprende en Sombra al cierre de vela)")
         self._chk_chartist_enabled.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
         self._chk_chartist_enabled.setToolTip(
-            "Detecta 6 patrones de velas y figuras chartistas al cierre de vela en cuarentena (Modo Sombra) "
+            "Detecta 10 patrones de velas y figuras chartistas al cierre de vela en cuarentena (Modo Sombra) "
             "sin interferir con los Playbooks 4/4."
         )
         self._chk_chartist_enabled.toggled.connect(self._emit_live)

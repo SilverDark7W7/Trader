@@ -536,7 +536,7 @@ def test_chartist_walk_forward_auto_study_with_broker_rules() -> None:
         min_oos_trades=1,
         broker_profile="crypto_futures",
     )
-    assert len(wf.results) == 6
+    assert len(wf.results) == 10
     assert {r.strategy_group_id for r in wf.results} == set(CHARTIST_PATTERN_IDS)
 
 
@@ -586,4 +586,75 @@ def test_chartist_warmup_history_enables_detection_on_very_first_live_candle(tmp
         notices = [e for e in events if isinstance(e, ChartistNotice) and e.pattern_id == "chartist_pinbar"]
         assert len(notices) == 1
         assert shadow.open_count("SOLUSDT") == 1
+
+
+def test_four_additional_chartist_detectors_star_doji_triangle_and_hch() -> None:
+    """Detectores 7–10: Estrella Mañana/Tarde, Doji con confirmación, Triángulo y Hombro-Cabeza-Hombro."""
+    # 7) Estrella de la Mañana (alcista en 3 velas)
+    det7 = ChartistDetectorEngine()
+    for wc in _warmup_candles(20):
+        det7.on_closed_candle(wc)
+    det7.on_closed_candle(_c(20, 100.0, 100.1, 98.5, 98.6))   # bajista fuerte (cuerpo 1.4)
+    det7.on_closed_candle(_c(21, 98.55, 98.7, 98.35, 98.62)) # estrella pequeña (cuerpo 0.07)
+    sigs7 = det7.on_closed_candle(
+        _c(22, 98.65, 99.9, 98.6, 99.8),
+        allowed_patterns=frozenset({"chartist_morning_evening_star"}),
+    )
+    assert len(sigs7) == 1 and sigs7[0].direction is Side.BUY
+
+    # 8) Doji de indecisión con confirmación alcista al cierre
+    det8 = ChartistDetectorEngine()
+    for wc in _warmup_candles(20):
+        det8.on_closed_candle(wc)
+    det8.on_closed_candle(_c(20, 100.0, 100.6, 99.4, 100.05))  # Doji: rango 1.2, cuerpo 0.05 (4%)
+    sigs8 = det8.on_closed_candle(
+        _c(21, 100.1, 101.3, 100.0, 101.2),
+        allowed_patterns=frozenset({"chartist_doji_reversal"}),
+    )
+    assert len(sigs8) == 1 and sigs8[0].direction is Side.BUY
+
+    # 9) Ruptura de Triángulo causal (compresión progresiva de 16 velas + ruptura al cierre)
+    det9 = ChartistDetectorEngine()
+    idx = 0
+    for wc in _warmup_candles(20, base=100.0, step_rng=0.8):
+        det9.on_closed_candle(wc)
+        idx += 1
+    # 1ª mitad (8 velas): rango amplio 98.5 .. 101.5 (span 3.0)
+    for k in range(8):
+        if k % 2 == 0:
+            det9.on_closed_candle(_c(idx, 99.5, 101.5, 99.0, 101.0))
+        else:
+            det9.on_closed_candle(_c(idx, 100.8, 101.0, 98.5, 99.2))
+        idx += 1
+    # 2ª mitad (8 velas): rango comprimido 99.6 .. 100.4 (span 0.8 <= 65% de 3.0)
+    for k in range(8):
+        if k % 2 == 0:
+            det9.on_closed_candle(_c(idx, 99.9, 100.4, 99.7, 100.2))
+        else:
+            det9.on_closed_candle(_c(idx, 100.2, 100.3, 99.6, 99.8))
+        idx += 1
+    sigs9 = det9.on_closed_candle(
+        _c(idx, 100.2, 101.6, 100.1, 101.4),
+        allowed_patterns=frozenset({"chartist_triangle_breakout"}),
+    )
+    assert len(sigs9) == 1 and sigs9[0].direction is Side.BUY
+
+    # 10) Hombro-Cabeza-Hombro bajista causal (3 Swing Highs confirmados + ruptura de cuello)
+    det10 = ChartistDetectorEngine(swing_k=2)
+    idx = 0
+    for wc in _warmup_candles(20, base=100.0, step_rng=0.8):
+        det10.on_closed_candle(wc)
+        idx += 1
+    hch_path = [
+        101.0, 102.5, 104.0, 102.8, 101.5,  # Hombro izq (104.0) + valle 1 (101.5)
+        103.0, 105.0, 106.2, 104.8, 103.0, 101.6,  # Cabeza (106.2) + valle 2 (101.6)
+        102.9, 104.1, 103.0, 102.0, 101.7, 100.5,  # Hombro der (104.1) + ruptura cuello (~101.55)
+    ]
+    found_hch: list[ChartistSignal] = []
+    for pr in hch_path:
+        c = _c(idx, pr - 0.1, pr + 0.2, pr - 0.2, pr)
+        found_hch.extend(det10.on_closed_candle(c, allowed_patterns=frozenset({"chartist_head_shoulders"})))
+        idx += 1
+    assert len(found_hch) == 1 and found_hch[0].direction is Side.SELL
+
 

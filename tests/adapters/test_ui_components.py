@@ -2037,7 +2037,7 @@ def test_chartist_assistant_ui_settings_alerts_and_min_size() -> None:
     )
     dash.refresh_state()
     assert dash._lbl_chartist_badge.text() == "PAPER"
-    assert "2/6" in dash._lbl_chartist_validated.text()
+    assert "2/10" in dash._lbl_chartist_validated.text()
     assert "Doble Techo" in dash._lbl_chartist_thought.text()
 
     vm.on_event(

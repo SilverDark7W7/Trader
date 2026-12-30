@@ -142,7 +142,7 @@ class ChartistAssistantService:
             if thought:
                 txt = thought
             elif seen == 0:
-                txt = f"Escuchando {sym} {timeframe} · esperando cierre de vela para evaluar 6 patrones."
+                txt = f"Escuchando {sym} {timeframe} · esperando cierre de vela para evaluar {len(CHARTIST_PATTERN_IDS)} patrones."
             else:
                 txt = f"Vela #{seen} cerrada ({sym} {timeframe}): sin patrón claro; esperando próximo cierre."
         self._publish(

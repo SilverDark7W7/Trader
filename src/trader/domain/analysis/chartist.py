@@ -23,8 +23,12 @@ CHARTIST_PATTERN_IDS: tuple[str, ...] = (
     "chartist_pinbar",
     "chartist_inside_breakout",
     "chartist_three_drive",
+    "chartist_morning_evening_star",
+    "chartist_doji_reversal",
     "chartist_flag_pennant",
     "chartist_double_top_bottom",
+    "chartist_triangle_breakout",
+    "chartist_head_shoulders",
 )
 
 CHARTIST_PATTERN_NAMES: dict[str, str] = {
@@ -32,8 +36,12 @@ CHARTIST_PATTERN_NAMES: dict[str, str] = {
     "chartist_pinbar": "Pin Bar (Martillo / Shooting Star)",
     "chartist_inside_breakout": "Ruptura Inside Bar",
     "chartist_three_drive": "Tres Soldados / Tres Cuervos",
+    "chartist_morning_evening_star": "Estrella Mañana / Tarde",
+    "chartist_doji_reversal": "Doji con Confirmación",
     "chartist_flag_pennant": "Bandera / Banderín",
     "chartist_double_top_bottom": "Doble Techo / Doble Suelo",
+    "chartist_triangle_breakout": "Ruptura de Triángulo",
+    "chartist_head_shoulders": "Hombro-Cabeza-Hombro",
 }
 
 
@@ -130,7 +138,10 @@ class ChartistDetectorEngine:
         self._last_low_ms: int = -1
         self._fired_double_top_pair: tuple[int, int] | None = None
         self._fired_double_bot_pair: tuple[int, int] | None = None
+        self._fired_hch_top_key: tuple[int, int, int] | None = None
+        self._fired_hch_bot_key: tuple[int, int, int] | None = None
         self._last_flag_ms: int = -1
+        self._last_triangle_ms: int = -1
 
     def on_closed_candle(
         self,
@@ -200,7 +211,17 @@ class ChartistDetectorEngine:
             if sig is not None:
                 signals.append(sig)
 
-        # --- 2 figuras chartistas causales (ventana 15..60 velas, < 40 µs) ---
+        if _want("chartist_morning_evening_star"):
+            sig = self._detect_morning_evening_star(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        if _want("chartist_doji_reversal"):
+            sig = self._detect_doji_reversal(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        # --- 4 figuras chartistas causales (ventana 12..60 velas, < 60 µs al cierre) ---
         if _want("chartist_flag_pennant") and len(self._candles) >= 15:
             sig = self._detect_flag_pennant(candle, atr, tags, regime, mtf_aligned, rel_vol)
             if sig is not None:
@@ -208,6 +229,16 @@ class ChartistDetectorEngine:
 
         if _want("chartist_double_top_bottom") and len(self._candles) >= 15:
             sig = self._detect_double_top_bottom(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        if _want("chartist_triangle_breakout") and len(self._candles) >= 14:
+            sig = self._detect_triangle_breakout(candle, atr, tags, regime, mtf_aligned, rel_vol)
+            if sig is not None:
+                signals.append(sig)
+
+        if _want("chartist_head_shoulders") and len(self._candles) >= 20:
+            sig = self._detect_head_shoulders(candle, atr, tags, regime, mtf_aligned, rel_vol)
             if sig is not None:
                 signals.append(sig)
 
@@ -850,6 +881,391 @@ class ChartistDetectorEngine:
                                 f"Doble Suelo causal ({l1.price:,.4f} / {l2.price:,.4f}): "
                                 f"ruptura de cuello {neckline:,.4f} al cierre."
                             ),
+                        )
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 7: Estrella de la Mañana / Tarde (chartist_morning_evening_star)
+    # ------------------------------------------------------------------
+
+    def _detect_morning_evening_star(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        if len(self._candles) < 3:
+            return None
+        c1, star, c3 = self._candles[-3], self._candles[-2], cur
+        b1, b2, b3 = _candle_body(c1), _candle_body(star), _candle_body(c3)
+        if b1 < 0.70 * atr or b3 < 0.60 * atr:
+            return None
+        # La vela intermedia ("estrella") debe ser de indecisión/cuerpo pequeño
+        if b2 > 0.35 * b1 or b2 > 0.40 * atr:
+            return None
+
+        mid_c1 = (c1.open + c1.close) / 2.0
+        # Estrella de la Mañana (alcista): bajista fuerte -> estrella -> alcista cerrando >= mitad de c1
+        if _is_bear(c1) and _is_bull(c3) and c3.close >= mid_c1 and star.low <= c1.close + 0.25 * atr:
+            struct_sl = min(c1.low, star.low, c3.low) - 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.BUY,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            return ChartistSignal(
+                pattern_id="chartist_morning_evening_star",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.BUY,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=0.73,
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason="Estrella de la Mañana (reversión alcista en 3 velas con indecisión intermedia).",
+            )
+
+        # Estrella de la Tarde (bajista): alcista fuerte -> estrella -> bajista cerrando <= mitad de c1
+        if _is_bull(c1) and _is_bear(c3) and c3.close <= mid_c1 and star.high >= c1.close - 0.25 * atr:
+            struct_sl = max(c1.high, star.high, c3.high) + 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.SELL,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            return ChartistSignal(
+                pattern_id="chartist_morning_evening_star",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.SELL,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=0.73,
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason="Estrella de la Tarde (reversión bajista en 3 velas con indecisión intermedia).",
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 8: Doji / Indecisión con Confirmación (chartist_doji_reversal)
+    # ------------------------------------------------------------------
+
+    def _detect_doji_reversal(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        if len(self._candles) < 3:
+            return None
+        doji = self._candles[-2]
+        d_rng = _candle_range(doji)
+        d_body = _candle_body(doji)
+        c_body = _candle_body(cur)
+        # Doji real: rango visible (>= 0.45× ATR) y cuerpo muy estrecho (<= 15% del rango)
+        if d_rng < 0.45 * atr or d_rng <= 1e-12 or (d_body / d_rng) > 0.15:
+            return None
+        if c_body < 0.50 * atr:
+            return None
+
+        # Confirmación alcista rompiendo el máximo del Doji al cierre
+        if _is_bull(cur) and cur.close > doji.high:
+            struct_sl = min(doji.low, cur.low) - 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.BUY,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            return ChartistSignal(
+                pattern_id="chartist_doji_reversal",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.BUY,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=0.66,
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason="Doji de indecisión resuelto al alza con cierre por encima del máximo previo.",
+            )
+
+        # Confirmación bajista rompiendo el mínimo del Doji al cierre
+        if _is_bear(cur) and cur.close < doji.low:
+            struct_sl = max(doji.high, cur.high) + 0.15 * atr
+            sl, tp = _build_levels(
+                side=Side.SELL,
+                entry=cur.close,
+                atr=atr,
+                structural_sl=struct_sl,
+                sl_atr_mult=self._sl_atr_mult,
+                rr_reward=self._rr_reward,
+            )
+            return ChartistSignal(
+                pattern_id="chartist_doji_reversal",
+                symbol=cur.symbol.upper(),
+                timeframe=cur.timeframe,
+                market=cur.market,
+                direction=Side.SELL,
+                entry_price=cur.close,
+                stop_loss=sl,
+                take_profit=tp,
+                confidence_raw=0.66,
+                context_tags=tags,
+                atr=atr,
+                regime=regime,
+                mtf_aligned=mtf_aligned,
+                relative_volume=rel_vol,
+                timestamp_ms=cur.close_time_ms,
+                reason="Doji de indecisión resuelto a la baja con cierre por debajo del mínimo previo.",
+            )
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 9: Ruptura de Triángulo causal (chartist_triangle_breakout)
+    # ------------------------------------------------------------------
+
+    def _detect_triangle_breakout(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        buf = list(self._candles)
+        n = len(buf)
+        if n < 14:
+            return None
+        bar_ms = max(1, cur.close_time_ms - cur.open_time_ms)
+        if self._last_triangle_ms > 0 and (cur.close_time_ms - self._last_triangle_ms) < 6 * bar_ms:
+            return None
+
+        # Evaluar compresión triangular en ventanas típicas (12, 16 o 20 velas previas)
+        for win_len in (12, 16, 20):
+            if n - 1 < win_len:
+                continue
+            window = buf[n - 1 - win_len : n - 1]
+            half = win_len // 2
+            first_half = window[:half]
+            second_half = window[half:]
+
+            hi1 = max(c.high for c in first_half)
+            lo1 = min(c.low for c in first_half)
+            hi2 = max(c.high for c in second_half)
+            lo2 = min(c.low for c in second_half)
+
+            span1 = hi1 - lo1
+            span2 = hi2 - lo2
+            if span1 < 1.6 * atr or span2 <= 1e-12:
+                continue
+            converges = (span2 <= 0.65 * span1) and (hi2 <= hi1 + 0.15 * atr) and (lo2 >= lo1 - 0.15 * atr)
+            if not converges:
+                continue
+
+            # Ruptura confirmada al cierre fuera de la zona comprimida
+            if _is_bull(cur) and cur.close > hi2 + 0.10 * atr and _candle_body(cur) >= 0.45 * atr:
+                self._last_triangle_ms = cur.close_time_ms
+                struct_sl = lo2 - 0.15 * atr
+                sl, tp = _build_levels(
+                    side=Side.BUY,
+                    entry=cur.close,
+                    atr=atr,
+                    structural_sl=struct_sl,
+                    sl_atr_mult=self._sl_atr_mult,
+                    rr_reward=self._rr_reward,
+                )
+                return ChartistSignal(
+                    pattern_id="chartist_triangle_breakout",
+                    symbol=cur.symbol.upper(),
+                    timeframe=cur.timeframe,
+                    market=cur.market,
+                    direction=Side.BUY,
+                    entry_price=cur.close,
+                    stop_loss=sl,
+                    take_profit=tp,
+                    confidence_raw=0.74,
+                    context_tags=tags,
+                    atr=atr,
+                    regime=regime,
+                    mtf_aligned=mtf_aligned,
+                    relative_volume=rel_vol,
+                    timestamp_ms=cur.close_time_ms,
+                    reason=f"Ruptura alcista de Triángulo (compresión {span2 / span1 * 100:.0f}% en {win_len}v).",
+                )
+
+            if _is_bear(cur) and cur.close < lo2 - 0.10 * atr and _candle_body(cur) >= 0.45 * atr:
+                self._last_triangle_ms = cur.close_time_ms
+                struct_sl = hi2 + 0.15 * atr
+                sl, tp = _build_levels(
+                    side=Side.SELL,
+                    entry=cur.close,
+                    atr=atr,
+                    structural_sl=struct_sl,
+                    sl_atr_mult=self._sl_atr_mult,
+                    rr_reward=self._rr_reward,
+                )
+                return ChartistSignal(
+                    pattern_id="chartist_triangle_breakout",
+                    symbol=cur.symbol.upper(),
+                    timeframe=cur.timeframe,
+                    market=cur.market,
+                    direction=Side.SELL,
+                    entry_price=cur.close,
+                    stop_loss=sl,
+                    take_profit=tp,
+                    confidence_raw=0.74,
+                    context_tags=tags,
+                    atr=atr,
+                    regime=regime,
+                    mtf_aligned=mtf_aligned,
+                    relative_volume=rel_vol,
+                    timestamp_ms=cur.close_time_ms,
+                    reason=f"Ruptura bajista de Triángulo (compresión {span2 / span1 * 100:.0f}% en {win_len}v).",
+                )
+        return None
+
+    # ------------------------------------------------------------------
+    # Detector 10: Hombro-Cabeza-Hombro causal (chartist_head_shoulders)
+    # ------------------------------------------------------------------
+
+    def _detect_head_shoulders(
+        self,
+        cur: Candle,
+        atr: float,
+        tags: tuple[str, ...],
+        regime: str,
+        mtf_aligned: bool | None,
+        rel_vol: float,
+    ) -> ChartistSignal | None:
+        prev = self._candles[-2]
+
+        # HCH bajista: 3 Swing Highs confirmados donde el central (cabeza) es más alto que ambos hombros
+        if len(self._confirmed_highs) >= 3:
+            ls, head, rs = self._confirmed_highs[-3], self._confirmed_highs[-2], self._confirmed_highs[-1]
+            key = (ls.pivot_time_ms, head.pivot_time_ms, rs.pivot_time_ms)
+            if (
+                key != self._fired_hch_top_key
+                and rs.confirmed_at_ms <= cur.close_time_ms
+                and head.price > ls.price + 0.35 * atr
+                and head.price > rs.price + 0.35 * atr
+                and abs(ls.price - rs.price) <= 0.65 * atr
+            ):
+                v1 = [c.low for c in self._candles if ls.pivot_time_ms < c.open_time_ms < head.pivot_time_ms]
+                v2 = [c.low for c in self._candles if head.pivot_time_ms < c.open_time_ms < rs.pivot_time_ms]
+                if v1 and v2:
+                    neckline = (min(v1) + min(v2)) / 2.0
+                    height = head.price - neckline
+                    if height >= 1.4 * atr and cur.close < neckline and prev.close >= neckline - 0.15 * atr:
+                        self._fired_hch_top_key = key
+                        struct_sl = rs.price + 0.15 * atr
+                        sl, tp = _build_levels(
+                            side=Side.SELL,
+                            entry=cur.close,
+                            atr=atr,
+                            structural_sl=struct_sl,
+                            sl_atr_mult=self._sl_atr_mult,
+                            rr_reward=self._rr_reward,
+                        )
+                        return ChartistSignal(
+                            pattern_id="chartist_head_shoulders",
+                            symbol=cur.symbol.upper(),
+                            timeframe=cur.timeframe,
+                            market=cur.market,
+                            direction=Side.SELL,
+                            entry_price=cur.close,
+                            stop_loss=sl,
+                            take_profit=tp,
+                            confidence_raw=0.77,
+                            context_tags=tags,
+                            atr=atr,
+                            regime=regime,
+                            mtf_aligned=mtf_aligned,
+                            relative_volume=rel_vol,
+                            timestamp_ms=cur.close_time_ms,
+                            reason=f"Hombro-Cabeza-Hombro causal: ruptura bajista de cuello {neckline:,.4f}.",
+                        )
+
+        # HCH Invertido alcista: 3 Swing Lows confirmados donde la cabeza es el mínimo más profundo
+        if len(self._confirmed_lows) >= 3:
+            ls, head, rs = self._confirmed_lows[-3], self._confirmed_lows[-2], self._confirmed_lows[-1]
+            key = (ls.pivot_time_ms, head.pivot_time_ms, rs.pivot_time_ms)
+            if (
+                key != self._fired_hch_bot_key
+                and rs.confirmed_at_ms <= cur.close_time_ms
+                and head.price < ls.price - 0.35 * atr
+                and head.price < rs.price - 0.35 * atr
+                and abs(ls.price - rs.price) <= 0.65 * atr
+            ):
+                p1 = [c.high for c in self._candles if ls.pivot_time_ms < c.open_time_ms < head.pivot_time_ms]
+                p2 = [c.high for c in self._candles if head.pivot_time_ms < c.open_time_ms < rs.pivot_time_ms]
+                if p1 and p2:
+                    neckline = (max(p1) + max(p2)) / 2.0
+                    height = neckline - head.price
+                    if height >= 1.4 * atr and cur.close > neckline and prev.close <= neckline + 0.15 * atr:
+                        self._fired_hch_bot_key = key
+                        struct_sl = rs.price - 0.15 * atr
+                        sl, tp = _build_levels(
+                            side=Side.BUY,
+                            entry=cur.close,
+                            atr=atr,
+                            structural_sl=struct_sl,
+                            sl_atr_mult=self._sl_atr_mult,
+                            rr_reward=self._rr_reward,
+                        )
+                        return ChartistSignal(
+                            pattern_id="chartist_head_shoulders",
+                            symbol=cur.symbol.upper(),
+                            timeframe=cur.timeframe,
+                            market=cur.market,
+                            direction=Side.BUY,
+                            entry_price=cur.close,
+                            stop_loss=sl,
+                            take_profit=tp,
+                            confidence_raw=0.77,
+                            context_tags=tags,
+                            atr=atr,
+                            regime=regime,
+                            mtf_aligned=mtf_aligned,
+                            relative_volume=rel_vol,
+                            timestamp_ms=cur.close_time_ms,
+                            reason=f"Hombro-Cabeza-Hombro Invertido causal: ruptura alcista de cuello {neckline:,.4f}.",
                         )
 
         return None
