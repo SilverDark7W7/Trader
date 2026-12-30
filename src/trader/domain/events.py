@@ -239,13 +239,14 @@ class TuningProposalCreated:
 
 @dataclass(frozen=True, slots=True)
 class ChartistNotice:
-    """Aviso del Auxiliar Chartista para la pestaña Alertas (sombra, ascenso, bloqueo o descenso)."""
+    """Aviso del Auxiliar Chartista para la pestaña Alertas (sombra, aviso, ascenso, bloqueo o descenso)."""
 
     symbol: str
     timeframe: str
     pattern_id: str
-    kind: str  # "shadow" | "promoted" | "demoted" | "blocked" | "executed"
+    kind: str  # "shadow" | "advisory" | "promoted" | "demoted" | "blocked" | "executed"
     message: str
+    side: Side | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,8 +257,8 @@ class ChartistThoughtUpdated:
     timeframe: str
     enabled: bool
     allow_execution: bool
-    status_badge: str  # "SOMBRA" | "PAPER" | "OFF"
+    status_badge: str  # "SOMBRA" | "PAPER" | "AVISO" | "OFF"
     validated_patterns: tuple[str, ...]
     thought: str
-    last_kind: str = "idle"  # "idle" | "shadow" | "executed" | "blocked" | "promoted" | "demoted"
+    last_kind: str = "idle"  # "idle" | "shadow" | "advisory" | "executed" | "blocked" | "promoted" | "demoted"
     candles_seen: int = 0

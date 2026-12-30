@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace as _dc_replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -21,11 +22,13 @@ from trader.domain.events import (
 )
 from trader.domain.journal.context import classify_market_session, normalize_origin
 from trader.domain.learning.autopsy import diagnose_trade
+from trader.domain.learning.chartist_lifecycle import ChartistAdvisory
 from trader.domain.learning.drift import evaluate_drift
 from trader.domain.learning.models import (
     BayesianBucket,
     DriftStatus,
     ModelWeights,
+    ScoreReason,
     SignalFeatures,
     SignalScore,
     TradeAutopsy,
@@ -96,6 +99,13 @@ class LearningService:
         self._last_drift: dict[tuple[str, str], DriftStatus] = {}
         self._closed_since_recal: dict[tuple[str, str], int] = {}
         self._active_train_handle: TrainerHandleProtocol | None = None
+        self._chartist_advisory_provider: Callable[[str, str], ChartistAdvisory | None] | None = None
+
+    def set_chartist_advisory_provider(
+        self,
+        provider: Callable[[str, str], ChartistAdvisory | None] | None,
+    ) -> None:
+        self._chartist_advisory_provider = provider
 
     def set_recalibrate_interval(self, n_trades: int) -> None:
         self._recalibrate_every = max(5, int(n_trades))
@@ -181,6 +191,29 @@ class LearningService:
         use_ctx = ctx or self._last_ctx.get(sym)
         features = self.build_features_from_signal(signal, use_ctx)
         score = self._scorer.score(features)
+
+        # Confluencia del Auxiliar Chartista (solo cuando tiene porcentaje alto comprobado)
+        adv_provider = self._chartist_advisory_provider
+        if adv_provider is not None and signal.side is not None:
+            adv = adv_provider(sym, signal.timeframe)
+            if adv is not None and adv.high_confidence:
+                adv_dir = "COMPRA" if adv.direction is Side.BUY else "VENTA"
+                pct = adv.probability_tp * 100.0
+                if adv.direction is signal.side:
+                    ch_reason = ScoreReason(
+                        label=f"Auxiliar Chartista apoya {adv_dir}: {adv.pattern_name} ({pct:.0f}%)",
+                        impact_pct=round(max(2.0, (adv.probability_tp - 0.50) * 25.0), 1),
+                        direction="+",
+                    )
+                else:
+                    ch_reason = ScoreReason(
+                        label=f"Auxiliar Chartista advierte giro {adv_dir}: {adv.pattern_name} ({pct:.0f}%)",
+                        impact_pct=-round(max(2.0, (adv.probability_tp - 0.50) * 25.0), 1),
+                        direction="-",
+                    )
+                merged_reasons = (ch_reason, *score.reasons[:2])
+                score = _dc_replace(score, reasons=merged_reasons)
+
         with self._lock:
             self._last_scores[(sym, signal.timeframe)] = score
         self._publish(

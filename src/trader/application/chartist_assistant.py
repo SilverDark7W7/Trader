@@ -28,13 +28,17 @@ from trader.domain.events import (
 )
 from trader.domain.journal.context import classify_market_session
 from trader.domain.learning.chartist_lifecycle import (
+    ChartistAdvisory,
     ChartistLifecycleConfig,
     ChartistLifecycleState,
     ChartistPatternStatus,
+    DirectionalPatternEdge,
+    evaluate_chartist_advisory,
     evaluate_chartist_lifecycle,
+    evaluate_directional_edge,
 )
 from trader.domain.learning.models import DriftStatus, SignalFeatures
-from trader.domain.models import MarketType
+from trader.domain.models import MarketType, Side
 from trader.ports.storage import StorageRepository
 
 
@@ -80,6 +84,7 @@ class ChartistAssistantService:
         self._pattern_drift: dict[tuple[MarketType, str, str], str] = {}
         self._closed_candles_seen: dict[tuple[str, str], int] = {}
         self._last_active_pair: tuple[str, str, MarketType] | None = None
+        self._active_advisories: dict[tuple[str, str], ChartistAdvisory] = {}
 
     def update_settings(
         self,
@@ -137,7 +142,7 @@ class ChartistAssistantService:
             txt = "Desactivado en Configuración."
             kind_eff = "idle"
         else:
-            badge = "PAPER" if allow_ex else "SOMBRA"
+            badge = "AVISO" if last_kind == "advisory" else ("PAPER" if allow_ex else "SOMBRA")
             kind_eff = last_kind
             if thought:
                 txt = thought
@@ -176,6 +181,86 @@ class ChartistAssistantService:
     ) -> ChartistPatternStatus | None:
         with self._lock:
             return self._statuses.get((market, timeframe, pattern_id))
+
+    def get_active_advisory(
+        self,
+        symbol: str,
+        timeframe: str,
+        *,
+        max_age_candles: int = 2,
+    ) -> ChartistAdvisory | None:
+        """Devuelve en O(1) el aviso chartista de alta confianza vigente para (symbol, timeframe)."""
+        key = (symbol.upper(), timeframe)
+        with self._lock:
+            if not self.enabled:
+                return None
+            adv = self._active_advisories.get(key)
+            if adv is None or not adv.high_confidence:
+                return None
+            cur_seq = self._closed_candles_seen.get(key, 0)
+            age = cur_seq - adv.candle_seq
+            if age < 0 or age > max(0, int(max_age_candles)):
+                return None
+            return adv
+
+    @staticmethod
+    def _compute_market_alignment(
+        sig: ChartistSignal,
+        ctx: StrategyContextUpdated | None,
+    ) -> bool | None:
+        """Determina si la dirección del patrón (COMPRA/VENTA) va a favor del sesgo del mercado."""
+        if ctx is not None and ctx.mtf_direction:
+            mtf_l = ctx.mtf_direction.strip().lower()
+            if mtf_l in ("alcista", "bullish", "up", "buy"):
+                return sig.direction is Side.BUY
+            if mtf_l in ("bajista", "bearish", "down", "sell"):
+                return sig.direction is Side.SELL
+        return sig.mtf_aligned
+
+    def _collect_directional_edge(
+        self,
+        market: MarketType,
+        timeframe: str,
+        pattern_id: str,
+        side: Side,
+    ) -> DirectionalPatternEdge:
+        """Evalúa el historial neto separado para COMPRA vs VENTA de este patrón."""
+        shadows = self._repo.list_shadow_trades(
+            timeframe=timeframe,
+            resolved_only=True,
+            limit=250,
+        )
+        side_rs: list[float] = []
+        for sh in shadows:
+            if sh.strategy_group_id != pattern_id or sh.r_multiple is None or sh.side is not side:
+                continue
+            sh_sym = sh.symbol.upper()
+            is_crypto = sh_sym.endswith(("USDT", "BUSD", "USDC", "FDUSD", "BTC", "ETH")) and len(sh_sym) > 4
+            sh_mkt = MarketType.CRYPTO if is_crypto else MarketType.FOREX
+            if sh_mkt is market:
+                side_rs.append(float(sh.r_multiple))
+
+        today = datetime.now(tz=UTC).date()
+        recent_trades = self._repo.list_trades_range(today - timedelta(days=90), today)
+        for t in recent_trades:
+            if (
+                t.closed_at is not None
+                and t.r_multiple is not None
+                and t.market is market
+                and t.timeframe == timeframe
+                and t.strategy_group_id == pattern_id
+                and t.side is side
+                and t.origin not in ("gym", "self_study", "backtest")
+            ):
+                side_rs.append(float(t.r_multiple))
+
+        with self._lock:
+            cfg = self._lifecycle_cfg
+        return evaluate_directional_edge(
+            side=side,
+            side_net_rs=tuple(side_rs),
+            config=cfg,
+        )
 
     def set_pattern_drift_state(
         self,
@@ -429,10 +514,85 @@ class ChartistAssistantService:
             sig.pattern_id,
             symbol_for_notice=sym,
         )
+        ctx = self._last_ctx.get(sym)
+        market_aligned = self._compute_market_alignment(sig, ctx)
+        side_edge = self._collect_directional_edge(
+            sig.market,
+            sig.timeframe,
+            sig.pattern_id,
+            sig.direction,
+        )
+        with self._lock:
+            candle_seq = self._closed_candles_seen.get((sym, sig.timeframe), 0)
+            cfg = self._lifecycle_cfg
+        advisory = evaluate_chartist_advisory(
+            symbol=sym,
+            timeframe=sig.timeframe,
+            pattern_id=sig.pattern_id,
+            pattern_name=p_name,
+            direction=sig.direction,
+            status=status,
+            side_edge=side_edge,
+            score_probability_tp=score.probability_tp,
+            score_expected_r=score.expected_r,
+            market_aligned=market_aligned,
+            candle_seq=candle_seq,
+            config=cfg,
+        )
+
+        # Si el porcentaje chartista es alto -> registrar aviso activo y avisar claramente al sistema
+        if advisory.high_confidence:
+            adv_key = (sym, sig.timeframe)
+            with self._lock:
+                prev_adv = self._active_advisories.get(adv_key)
+                if (
+                    prev_adv is None
+                    or prev_adv.candle_seq != candle_seq
+                    or advisory.probability_tp >= prev_adv.probability_tp
+                ):
+                    self._active_advisories[adv_key] = advisory
+            self._publish(
+                ChartistNotice(
+                    symbol=sym,
+                    timeframe=sig.timeframe,
+                    pattern_id=sig.pattern_id,
+                    kind="advisory",
+                    message=f"[Auxiliar Chartista] {advisory.summary}",
+                    side=sig.direction,
+                )
+            )
 
         # 2) Si está VALIDADO_ACTIVO y el usuario habilitó ejecución -> proponer SizedOrder al ejecutor central
         if status.state == "VALIDADO_ACTIVO" and self.allow_execution:
-            ctx = self._last_ctx.get(sym)
+            if not side_edge.edge_ok:
+                # Este patrón es rentable globalmente, pero NO en esta dirección (COMPRA vs VENTA)
+                self._shadow.record_rejected(
+                    symbol=sym,
+                    timeframe=sig.timeframe,
+                    strategy_group_id=sig.pattern_id,
+                    side=sig.direction,
+                    entry_price=so.entry,
+                    stop_loss=so.sl,
+                    take_profit=so.tp,
+                    probability_tp=score.probability_tp,
+                    rejection_reason=f"[Auxiliar Chartista] {side_edge.reason}",
+                    regime=sig.regime,
+                    session=session,
+                    mtf_aligned=market_aligned,
+                    opened_at=ts_dt,
+                )
+                self._publish(
+                    ChartistNotice(
+                        symbol=sym,
+                        timeframe=sig.timeframe,
+                        pattern_id=sig.pattern_id,
+                        kind="blocked",
+                        message=f"[Auxiliar Chartista] {sig.pattern_id} ({dir_txt}) omitido: {side_edge.reason}",
+                        side=sig.direction,
+                    )
+                )
+                return "blocked", f"{p_name} ({dir_txt}) → Sombra ({side_edge.reason})"
+
             executed, exec_reason = self._autopilot.propose_external_order(
                 symbol=sym,
                 timeframe=sig.timeframe,
@@ -445,7 +605,7 @@ class ChartistAssistantService:
                 timestamp_ms=sig.timestamp_ms,
                 regime=sig.regime,
                 mtf_trend=ctx.mtf_direction if ctx is not None else "",
-                mtf_aligned=sig.mtf_aligned,
+                mtf_aligned=market_aligned,
                 indicators_snapshot={"atr": sig.atr, "volume_ratio": sig.relative_volume},
             )
             if executed:
@@ -456,9 +616,10 @@ class ChartistAssistantService:
                         pattern_id=sig.pattern_id,
                         kind="executed",
                         message=(
-                            f"[Auxiliar Chartista] {sig.pattern_id} ({sig.direction.value.upper()}) "
+                            f"[Auxiliar Chartista] {sig.pattern_id} ({dir_txt}) "
                             f"ejecutado en Paper · qty={so.qty:g}, margen=${so.required_margin_usd:.2f}."
                         ),
+                        side=sig.direction,
                     )
                 )
                 return "executed", f"{p_name} ({dir_txt}) → Ejecutada en Paper (margen ${so.required_margin_usd:.2f})."
@@ -476,7 +637,7 @@ class ChartistAssistantService:
                 rejection_reason=f"[Auxiliar Chartista] {exec_reason}",
                 regime=sig.regime,
                 session=session,
-                mtf_aligned=sig.mtf_aligned,
+                mtf_aligned=market_aligned,
                 opened_at=ts_dt,
             )
             self._publish(
@@ -486,6 +647,7 @@ class ChartistAssistantService:
                     pattern_id=sig.pattern_id,
                     kind="blocked",
                     message=f"[Auxiliar Chartista] {sig.pattern_id} enviado a Sombra: {exec_reason}",
+                    side=sig.direction,
                 )
             )
             return "blocked", f"{p_name} ({dir_txt}) → Sombra ({exec_reason})."
@@ -503,9 +665,14 @@ class ChartistAssistantService:
             rejection_reason=f"[Auxiliar Chartista] {status.state}: {sig.reason}",
             regime=sig.regime,
             session=session,
-            mtf_aligned=sig.mtf_aligned,
+            mtf_aligned=market_aligned,
             opened_at=ts_dt,
         )
+        if advisory.high_confidence:
+            return (
+                "advisory",
+                f"AVISO {dir_txt} ({advisory.probability_tp * 100:.0f}%): {p_name} · {advisory.net_expectancy_r:+.2f}R",
+            )
         self._publish(
             ChartistNotice(
                 symbol=sym,
@@ -513,12 +680,18 @@ class ChartistAssistantService:
                 pattern_id=sig.pattern_id,
                 kind="shadow",
                 message=(
-                    f"[Auxiliar Chartista] {sig.pattern_id} {sig.direction.value.upper()} en Sombra "
+                    f"[Auxiliar Chartista] {sig.pattern_id} {dir_txt} en Sombra "
                     f"({status.state}) · {sig.reason}"
                 ),
+                side=sig.direction,
             )
         )
-        return "shadow", f"{p_name} ({dir_txt}) → En Sombra ({status.state}, n={status.sample_size})."
+        mkt_note = (
+            "a favor"
+            if market_aligned is True
+            else ("contra MTF" if market_aligned is False else "neutral")
+        )
+        return "shadow", f"{p_name} ({dir_txt} · {mkt_note}) → Sombra ({advisory.probability_tp * 100:.0f}%)."
 
     def handle(self, event: object) -> None:
         """Escucha eventos del EventBus con 0 µs en ticks intravela (solo velas cerradas)."""
@@ -579,9 +752,13 @@ class ChartistAssistantService:
             det = self._detector_for(c.symbol, c.timeframe)
             signals = det.on_closed_candle(c, regime=regime, mtf_aligned=mtf_aligned)
             if signals:
-                last_k, last_txt = "shadow", ""
+                prio = {"shadow": 1, "blocked": 2, "advisory": 3, "executed": 4}
+                best_k, best_txt, best_p = "shadow", "", 0
                 for sig in signals:
-                    last_k, last_txt = self._process_signal(sig)
-                self.publish_thought(c.symbol, c.timeframe, c.market, thought=last_txt, last_kind=last_k)
+                    k, txt = self._process_signal(sig)
+                    p_val = prio.get(k, 0)
+                    if p_val >= best_p:
+                        best_k, best_txt, best_p = k, txt, p_val
+                self.publish_thought(c.symbol, c.timeframe, c.market, thought=best_txt, last_kind=best_k)
             else:
                 self.publish_thought(c.symbol, c.timeframe, c.market, last_kind="idle")

@@ -709,7 +709,7 @@ class MarketViewModel(QObject):
         if isinstance(event, ChartistNotice):
             stage = (
                 SignalStage.CONFIRMED
-                if event.kind in ("promoted", "executed")
+                if event.kind in ("promoted", "executed", "advisory")
                 else (SignalStage.PREPARING if event.kind == "shadow" else SignalStage.NEUTRAL)
             )
             self._add_alert(
@@ -718,9 +718,9 @@ class MarketViewModel(QObject):
                 f"[Auxiliar Chartista] {event.pattern_id}",
                 event.message,
                 stage,
-                None,
+                event.side,
             )
-            if event.kind in ("promoted", "demoted", "executed"):
+            if event.kind in ("promoted", "demoted", "executed", "advisory"):
                 self.status_message.emit(event.message)
             self.state_changed.emit()
             return

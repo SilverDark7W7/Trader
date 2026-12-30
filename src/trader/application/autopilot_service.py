@@ -16,6 +16,7 @@ from trader.domain.events import (
     AutoPilotSignalSkipped,
     AutoPilotStateChanged,
     AutoPilotSwitchProgress,
+    ChartistNotice,
     DriftStatusUpdated,
     PaperTradeClosed,
     SignalConfirmed,
@@ -30,8 +31,9 @@ from trader.domain.learning.autopilot import (
     evaluate_safety_brake,
     select_playbook_for_regime,
 )
+from trader.domain.learning.chartist_lifecycle import ChartistAdvisory
 from trader.domain.learning.models import AutoPilotConfig, DriftStatus, SignalScore
-from trader.domain.models import MarketType
+from trader.domain.models import MarketType, Side
 from trader.domain.strategies.recommender import GroupMetadata
 from trader.ports.storage import StorageRepository
 
@@ -78,6 +80,13 @@ class AutoPilotService:
         self._last_ctx: dict[str, StrategyContextUpdated] = {}
         self._last_active_symbol: str = ""
         self._last_drift: dict[tuple[str, str], DriftStatus] = {}
+        self._chartist_advisory_provider: Callable[[str, str], ChartistAdvisory | None] | None = None
+
+    def set_chartist_advisory_provider(
+        self,
+        provider: Callable[[str, str], ChartistAdvisory | None] | None,
+    ) -> None:
+        self._chartist_advisory_provider = provider
 
     @property
     def enabled(self) -> bool:
@@ -529,6 +538,54 @@ class AutoPilotService:
                 return
 
             if decision.allow_entry and decision.action == "EXECUTE_PAPER":
+                # Consultar aviso de alta confianza del Auxiliar Chartista (O(1), nunca bloquea 4/4)
+                eff_risk_mult = decision.risk_multiplier
+                adv_note = ""
+                adv_provider = self._chartist_advisory_provider
+                if adv_provider is not None:
+                    adv = adv_provider(sym, sig.timeframe)
+                    if adv is not None and adv.high_confidence:
+                        adv_dir = "COMPRA" if adv.direction is Side.BUY else "VENTA"
+                        if adv.direction is sig.side:
+                            adv_note = (
+                                f" · Confluencia Auxiliar Chartista ({adv.pattern_name} "
+                                f"{adv_dir} {adv.probability_tp * 100:.0f}%)"
+                            )
+                            self._publish(
+                                ChartistNotice(
+                                    symbol=sym,
+                                    timeframe=sig.timeframe,
+                                    pattern_id=adv.pattern_id,
+                                    kind="advisory",
+                                    message=(
+                                        f"[Auxiliar Chartista] Confirma {adv_dir} del sistema principal: "
+                                        f"{adv.pattern_name} ({adv.probability_tp * 100:.0f}%, "
+                                        f"E[R] {adv.net_expectancy_r:+.2f}R)."
+                                    ),
+                                    side=sig.side,
+                                )
+                            )
+                        else:
+                            eff_risk_mult = min(eff_risk_mult, 0.75)
+                            adv_note = (
+                                f" · ⚠ Auxiliar Chartista advierte {adv_dir} ({adv.pattern_name} "
+                                f"{adv.probability_tp * 100:.0f}%, riesgo reducido a {eff_risk_mult:.2f}×)"
+                            )
+                            self._publish(
+                                ChartistNotice(
+                                    symbol=sym,
+                                    timeframe=sig.timeframe,
+                                    pattern_id=adv.pattern_id,
+                                    kind="advisory",
+                                    message=(
+                                        f"[Auxiliar Chartista] ⚠ Advierte señal contraria ({adv_dir} "
+                                        f"{adv.pattern_name} {adv.probability_tp * 100:.0f}%) frente a "
+                                        f"entrada {sig.side.value.upper()} del sistema; riesgo cauteloso {eff_risk_mult:.2f}×."
+                                    ),
+                                    side=adv.direction,
+                                )
+                            )
+
                 opened = self._paper.open_autopilot_trade(
                     symbol=sym,
                     timeframe=sig.timeframe,
@@ -536,7 +593,7 @@ class AutoPilotService:
                     entry_price=sig.price,
                     stop_loss=decision.stop_loss,
                     take_profit=decision.take_profit,
-                    risk_multiplier=decision.risk_multiplier,
+                    risk_multiplier=eff_risk_mult,
                     indicators_snapshot=dict(sig.indicators),
                     strategy_group_id=gid,
                     regime=ctx.regime if ctx is not None else "",
@@ -579,7 +636,9 @@ class AutoPilotService:
                 with self._lock:
                     self._state.idle_symbol = sym
                     self._state.idle_closed_candles = 0
-                self._on_note(f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}")
+                self._on_note(
+                    f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}{adv_note}"
+                )
                 # La operación recién abierta queda vigilada en 2º plano (OpenPositionsPricePoller):
                 # si todavía queda cupo global libre, buscar de inmediato otro par libre operable.
                 open_after = frozenset(self._paper.open_positions.keys())

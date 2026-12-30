@@ -1468,7 +1468,11 @@ class DashboardWindow(QMainWindow):
         b_col = (
             TEXT_MUTED
             if th.status_badge == "OFF"
-            else (COLOR_GREEN if th.status_badge == "PAPER" else ACCENT_CYAN)
+            else (
+                COLOR_GREEN
+                if th.status_badge in ("PAPER", "AVISO")
+                else ACCENT_CYAN
+            )
         )
         self._lbl_chartist_badge.setText(th.status_badge)
         self._lbl_chartist_badge.setStyleSheet(
@@ -1496,7 +1500,7 @@ class DashboardWindow(QMainWindow):
 
         t_col = (
             COLOR_GREEN
-            if th.last_kind in ("executed", "promoted")
+            if th.last_kind in ("executed", "promoted", "advisory")
             else (COLOR_AMBER if th.last_kind in ("blocked", "demoted") else (ACCENT_CYAN if th.last_kind == "shadow" else TEXT_PRIMARY))
         )
         self._lbl_chartist_thought.setText(th.thought)

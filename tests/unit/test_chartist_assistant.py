@@ -658,3 +658,266 @@ def test_four_additional_chartist_detectors_star_doji_triangle_and_hch() -> None
     assert len(found_hch) == 1 and found_hch[0].direction is Side.SELL
 
 
+def test_directional_edge_blocks_losing_side_and_allows_winning_side(tmp_path: Path) -> None:
+    """Separa aprendizaje COMPRA vs VENTA: un patrón ganador en COMPRA y perdedor en VENTA bloquea VENTA."""
+    from trader.domain.learning.chartist_lifecycle import evaluate_directional_edge
+
+    edge_buy = evaluate_directional_edge(
+        side=Side.BUY,
+        side_net_rs=(1.5, 1.5, 1.5, -1.0, 1.5, 1.5, 1.5, -1.0, 1.5, 1.5),
+    )
+    edge_sell = evaluate_directional_edge(
+        side=Side.SELL,
+        side_net_rs=(-1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 0.5),
+    )
+    assert edge_buy.edge_ok is True
+    assert edge_sell.edge_ok is False
+
+    # Integración en ChartistAssistantService: patrón globalmente VALIDADO pero perdedor en SELL -> bloquea SELL
+    with SqliteStorageRepository(tmp_path / "ch_dir.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=1_000.0,
+                risk_per_trade_pct=1.0,
+                broker_profile="crypto_futures_1x",
+                max_leverage=1.0,
+                allow_short=True,
+                min_notional_usd=5.0,
+            ),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "ch_dir.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            config=AutoPilotConfig(allow_playbook_switch=False, min_probability=0.52),
+            publish=events.append,
+        )
+        auto.set_enabled(True)
+        ch = ChartistAssistantService(
+            paper_trader=paper,
+            autopilot=auto,
+            learning=learning,
+            shadow_tracker=shadow,
+            repo=repo,
+            publish=events.append,
+            enabled=True,
+            allow_execution=True,
+        )
+
+        # Intercalar cronológicamente 20 BUY ganadores (+1.8R) y 10 SELL perdedores (-1.0R)
+        # Globalmente: 30 cierres, WR=67%, E[R]=+0.87R y ventana reciente positiva -> VALIDADO_ACTIVO
+        # Pero lado SELL separado: n=10, E[R]=-1.00R -> side_edge_ok=False!
+        base_dt = datetime.now(tz=UTC) - timedelta(hours=5)
+        for cycle in range(10):
+            for k in range(2):
+                ts = base_dt + timedelta(minutes=(cycle * 3 + k) * 5)
+                repo.save_shadow_trade(
+                    ShadowTrade(
+                        shadow_id=f"dir-buy-{cycle}-{k}",
+                        symbol="SOLUSDT",
+                        timeframe="15m",
+                        strategy_group_id="chartist_engulfing",
+                        side=Side.BUY,
+                        entry_price=100.0,
+                        stop_loss=99.0,
+                        take_profit=102.0,
+                        probability_tp=0.65,
+                        rejection_reason="test",
+                        opened_at=ts,
+                        resolved_at=ts,
+                        hit_level="TP",
+                        r_multiple=1.8,
+                    )
+                )
+            ts_s = base_dt + timedelta(minutes=(cycle * 3 + 2) * 5)
+            repo.save_shadow_trade(
+                ShadowTrade(
+                    shadow_id=f"dir-sell-{cycle}",
+                    symbol="SOLUSDT",
+                    timeframe="15m",
+                    strategy_group_id="chartist_engulfing",
+                    side=Side.SELL,
+                    entry_price=100.0,
+                    stop_loss=101.0,
+                    take_profit=98.0,
+                    probability_tp=0.40,
+                    rejection_reason="test",
+                    opened_at=ts_s,
+                    resolved_at=ts_s,
+                    hit_level="SL",
+                    r_multiple=-1.0,
+                )
+            )
+
+        ch.warmup_history("SOLUSDT", "15m", _warmup_candles(25))
+        # Disparar Envolvente BAJISTA (SELL) -> debe bloquear ejecución en Paper por lado débil
+        ch.handle(CandleUpdated(_c(25, 99.6, 100.3, 99.5, 100.2, timeframe="15m"), 25 * 900_000))
+        ch.handle(CandleUpdated(_c(26, 100.3, 100.4, 98.8, 99.0, timeframe="15m"), 26 * 900_000))
+        assert "SOLUSDT" not in paper.open_positions
+        blocked_sell = [
+            e for e in events
+            if isinstance(e, ChartistNotice) and e.kind == "blocked" and "VENTA" in e.message
+        ]
+        assert blocked_sell
+
+
+def test_high_confidence_chartist_advisory_notifies_learning_and_autopilot(tmp_path: Path) -> None:
+    """Cuando el Auxiliar tiene porcentaje alto (>=60%), avisa a Criterio IA y AutoPilot (apoyo o cautela)."""
+    from trader.domain.events import SignalConfirmed, StrategyContextUpdated
+    from trader.domain.models import SignalSnapshot, SignalStage
+
+    with SqliteStorageRepository(tmp_path / "ch_adv.db") as repo:
+        events: list[object] = []
+        journal = JournalService(repo=repo, publish=events.append)
+        paper = PaperTrader(
+            journal=journal,
+            config=PaperAccountConfig(
+                initial_balance=1_000.0,
+                risk_per_trade_pct=1.0,
+                broker_profile="crypto_futures_1x",
+                max_leverage=1.0,
+                allow_short=True,
+                min_notional_usd=5.0,
+            ),
+            market=MarketType.CRYPTO,
+            publish=events.append,
+        )
+        scorer = BayesianLogisticScorer()
+        learning = LearningService(repo=repo, scorer=scorer, db_path=tmp_path / "ch_adv.db", publish=events.append)
+        shadow = ShadowTracker(repo=repo, publish=events.append)
+        auto = AutoPilotService(
+            paper_trader=paper,
+            learning=learning,
+            shadow_tracker=shadow,
+            journal=journal,
+            repo=repo,
+            config=AutoPilotConfig(allow_playbook_switch=False, min_probability=0.52),
+            publish=events.append,
+        )
+        auto.set_enabled(True)
+        ch = ChartistAssistantService(
+            paper_trader=paper,
+            autopilot=auto,
+            learning=learning,
+            shadow_tracker=shadow,
+            repo=repo,
+            publish=events.append,
+            enabled=True,
+            allow_execution=False,  # Incluso sin ejecución propia, avisa al sistema cuando P(TP) es alta!
+        )
+        learning.set_chartist_advisory_provider(ch.get_active_advisory)
+        auto.set_chartist_advisory_provider(ch.get_active_advisory)
+
+        # Sembrar 24 cierres BUY con alta tasa de acierto (75% WR, +1.2R promedio)
+        now = datetime.now(tz=UTC)
+        for i in range(24):
+            win = i < 18
+            repo.save_shadow_trade(
+                ShadowTrade(
+                    shadow_id=f"adv-buy-{i}",
+                    symbol="SOLUSDT",
+                    timeframe="15m",
+                    strategy_group_id="chartist_pinbar",
+                    side=Side.BUY,
+                    entry_price=100.0,
+                    stop_loss=99.0,
+                    take_profit=102.0,
+                    probability_tp=0.72,
+                    rejection_reason="test",
+                    opened_at=now,
+                    resolved_at=now,
+                    hit_level="TP" if win else "SL",
+                    r_multiple=1.8 if win else -1.0,
+                )
+            )
+            scorer.update_bayesian_observation(
+                symbol="SOLUSDT",
+                timeframe="15m",
+                strategy_group_id="chartist_pinbar",
+                regime="trending",
+                mtf_aligned=True,
+                session="NY",
+                r_multiple=1.8 if win else -1.0,
+                market=MarketType.CRYPTO,
+            )
+
+        ctx = StrategyContextUpdated(
+            symbol="SOLUSDT",
+            timeframe="15m",
+            group_id="impulso_rapido",
+            regime="trending",
+            regime_reason="ADX saludable",
+            mtf_timeframe="1h",
+            mtf_direction="alcista",
+            mtf_aligned=True,
+            recommendation_status="recomendado",
+            recommendation_reason="ok",
+            recommended_group_id="impulso_rapido",
+            mentor_message="ok",
+            is_candle_closed=True,
+        )
+        ch.handle(ctx)
+        ch.warmup_history("SOLUSDT", "15m", _warmup_candles(25))
+
+        # Martillo alcista en vela cerrada -> genera aviso de ALTA CONFIANZA
+        hammer = _c(25, 100.0, 100.05, 98.0, 99.85, timeframe="15m")
+        ch.handle(CandleUpdated(hammer, hammer.close_time_ms))
+        adv = ch.get_active_advisory("SOLUSDT", "15m")
+        assert adv is not None
+        assert adv.high_confidence is True
+        assert adv.direction is Side.BUY
+        assert adv.market_aligned is True
+        assert any(isinstance(e, ChartistNotice) and e.kind == "advisory" for e in events)
+
+        # Señal 4/4 alineada (BUY) del sistema principal -> Criterio IA muestra apoyo del Auxiliar
+        sig_buy = SignalSnapshot(
+            symbol="SOLUSDT",
+            timeframe="15m",
+            stage=SignalStage.CONFIRMED,
+            side=Side.BUY,
+            confluences=4,
+            max_confluences=4,
+            price=99.85,
+            reason="4/4 BUY",
+            indicators={"atr": 0.8, "adx": 28.0, "volume_ratio": 1.8},
+            timestamp_ms=hammer.close_time_ms,
+        )
+        score_buy = learning.score_confirmed_signal(sig_buy, ctx)
+        assert any("Auxiliar Chartista apoya COMPRA" in r.label for r in score_buy.reasons)
+
+        # Señal 4/4 contraria (SELL) -> Criterio IA advierte giro contrario y AutoPilot NO bloquea pero reduce riesgo
+        sig_sell = SignalSnapshot(
+            symbol="SOLUSDT",
+            timeframe="15m",
+            stage=SignalStage.CONFIRMED,
+            side=Side.SELL,
+            confluences=4,
+            max_confluences=4,
+            price=99.85,
+            reason="4/4 SELL",
+            indicators={"atr": 0.8, "adx": 28.0, "volume_ratio": 1.8},
+            timestamp_ms=hammer.close_time_ms,
+        )
+        score_sell = learning.score_confirmed_signal(sig_sell, ctx)
+        assert any("Auxiliar Chartista advierte giro COMPRA" in r.label for r in score_sell.reasons)
+
+        auto.handle(ctx)
+        auto.handle(SignalConfirmed(signal=sig_sell))
+        assert "SOLUSDT" in paper.open_positions
+        assert any(
+            isinstance(e, ChartistNotice) and e.kind == "advisory" and "riesgo cauteloso" in e.message
+            for e in events
+        )
+
+
+

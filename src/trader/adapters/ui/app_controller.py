@@ -381,6 +381,8 @@ def run_desktop_ui(
         allow_execution=ui_prefs.chartist_assistant_allow_execution,
         min_probability=ui_prefs.auto_min_probability,
     )
+    learning_service.set_chartist_advisory_provider(chartist_assistant.get_active_advisory)
+    autopilot.set_chartist_advisory_provider(chartist_assistant.get_active_advisory)
     bus.subscribe(object, chartist_assistant.handle)
 
     overlay = OverlayWindow(vm)

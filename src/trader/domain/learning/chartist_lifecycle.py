@@ -5,9 +5,41 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from trader.domain.models import MarketType
+from trader.domain.models import MarketType, Side
 
 ChartistLifecycleState = Literal["SHADOW_ONLY", "VALIDADO_ACTIVO"]
+
+
+@dataclass(frozen=True, slots=True)
+class DirectionalPatternEdge:
+    """Desempeño direccional separado (COMPRA vs VENTA) de un patrón chartista."""
+
+    side: Side
+    sample_size: int
+    win_rate: float
+    net_expectancy_r: float
+    edge_ok: bool
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChartistAdvisory:
+    """Aviso claro del Auxiliar Chartista hacia el sistema principal (solo influye si high_confidence=True)."""
+
+    symbol: str
+    timeframe: str
+    pattern_id: str
+    pattern_name: str
+    direction: Side
+    probability_tp: float
+    net_expectancy_r: float
+    sample_size: int
+    lifecycle_state: ChartistLifecycleState
+    side_edge_ok: bool
+    market_aligned: bool | None
+    high_confidence: bool
+    candle_seq: int
+    summary: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +51,8 @@ class ChartistLifecycleConfig:
     min_probability_tp: float = 0.52
     rolling_demote_window: int = 10
     min_recent_for_demote: int = 5
+    min_directional_samples: int = 8
+    high_confidence_prob_floor: float = 0.60
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,4 +195,138 @@ def evaluate_chartist_lifecycle(
         drift_state=drift_u,
         reason=f"Cuarentena Sombra ({', '.join(missing) or 'calibrando'}).",
         changed_from=None,
+    )
+
+
+def evaluate_directional_edge(
+    *,
+    side: Side,
+    side_net_rs: tuple[float, ...],
+    config: ChartistLifecycleConfig | None = None,
+) -> DirectionalPatternEdge:
+    """Evalúa si un patrón tiene ventaja neta real específicamente en COMPRA o en VENTA."""
+    cfg = config or ChartistLifecycleConfig()
+    n = len(side_net_rs)
+    dir_lbl = "COMPRA" if side is Side.BUY else "VENTA"
+    if n == 0:
+        return DirectionalPatternEdge(
+            side=side,
+            sample_size=0,
+            win_rate=0.50,
+            net_expectancy_r=0.0,
+            edge_ok=True,
+            reason=f"Sin muestra separada para {dir_lbl} aún.",
+        )
+    wins = sum(1 for r in side_net_rs if r > 0.0)
+    wr = wins / n
+    mean_r = sum(side_net_rs) / n
+    if n < cfg.min_directional_samples:
+        return DirectionalPatternEdge(
+            side=side,
+            sample_size=n,
+            win_rate=wr,
+            net_expectancy_r=mean_r,
+            edge_ok=True,
+            reason=f"Muestra {dir_lbl} en calibración ({n}/{cfg.min_directional_samples}).",
+        )
+    if mean_r <= 0.0:
+        return DirectionalPatternEdge(
+            side=side,
+            sample_size=n,
+            win_rate=wr,
+            net_expectancy_r=mean_r,
+            edge_ok=False,
+            reason=(
+                f"Lado {dir_lbl} con E[R] neto negativo ({mean_r:+.2f}R, WR {wr * 100:.0f}% en n={n})."
+            ),
+        )
+    return DirectionalPatternEdge(
+        side=side,
+        sample_size=n,
+        win_rate=wr,
+        net_expectancy_r=mean_r,
+        edge_ok=True,
+        reason=f"Lado {dir_lbl} favorable ({mean_r:+.2f}R, WR {wr * 100:.0f}% en n={n}).",
+    )
+
+
+def evaluate_chartist_advisory(
+    *,
+    symbol: str,
+    timeframe: str,
+    pattern_id: str,
+    pattern_name: str,
+    direction: Side,
+    status: ChartistPatternStatus,
+    side_edge: DirectionalPatternEdge,
+    score_probability_tp: float,
+    score_expected_r: float,
+    market_aligned: bool | None,
+    candle_seq: int,
+    config: ChartistLifecycleConfig | None = None,
+) -> ChartistAdvisory:
+    """Decide si el Auxiliar tiene porcentaje alto suficiente para avisar claramente al sistema principal."""
+    cfg = config or ChartistLifecycleConfig()
+    dir_lbl = "COMPRA" if direction is Side.BUY else "VENTA"
+
+    # Combinar probabilidad histórica del lado (si hay muestra) con el score actual en contexto
+    if side_edge.sample_size >= cfg.min_directional_samples:
+        eff_prob = 0.55 * side_edge.win_rate + 0.45 * float(score_probability_tp)
+        eff_net_r = 0.60 * side_edge.net_expectancy_r + 0.40 * float(score_expected_r)
+        eff_n = max(status.sample_size, side_edge.sample_size)
+    else:
+        eff_prob = 0.50 * status.probability_tp + 0.50 * float(score_probability_tp)
+        eff_net_r = (
+            0.55 * status.net_expectancy_r + 0.45 * float(score_expected_r)
+            if status.sample_size > 0
+            else float(score_expected_r)
+        )
+        eff_n = status.sample_size
+
+    prob_threshold = max(cfg.high_confidence_prob_floor, cfg.min_probability_tp + 0.05)
+    has_evidence = status.state == "VALIDADO_ACTIVO" or eff_n >= 15
+    high_conf = (
+        has_evidence
+        and side_edge.edge_ok
+        and status.drift_state != "DRIFT_DETECTED"
+        and eff_prob >= prob_threshold
+        and eff_net_r > cfg.min_net_expectancy_r
+    )
+
+    if market_aligned is True:
+        mkt_txt = "a favor del mercado"
+    elif market_aligned is False:
+        mkt_txt = "contra el sesgo del mercado"
+    else:
+        mkt_txt = "mercado neutral"
+
+    if high_conf:
+        summary = (
+            f"AVISO ALTA CONFIANZA · {pattern_name} ({dir_lbl} · {eff_prob * 100:.0f}% · "
+            f"{eff_net_r:+.2f}R, n={eff_n}) — {mkt_txt}."
+        )
+    elif not side_edge.edge_ok:
+        summary = (
+            f"{pattern_name} ({dir_lbl}) descartado por lado débil: {side_edge.reason}"
+        )
+    else:
+        summary = (
+            f"{pattern_name} ({dir_lbl} · {eff_prob * 100:.0f}%) en observación ({mkt_txt})."
+        )
+
+    return ChartistAdvisory(
+        symbol=symbol.upper(),
+        timeframe=timeframe,
+        pattern_id=pattern_id,
+        pattern_name=pattern_name,
+        direction=direction,
+        probability_tp=round(max(0.0, min(1.0, eff_prob)), 4),
+        net_expectancy_r=round(eff_net_r, 4),
+        sample_size=eff_n,
+        lifecycle_state=status.state,
+        side_edge_ok=side_edge.edge_ok,
+        market_aligned=market_aligned,
+        high_confidence=high_conf,
+        candle_seq=candle_seq,
+        summary=summary,
     )
