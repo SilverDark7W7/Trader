@@ -188,7 +188,7 @@ class AutoPilotConfig:
     max_consecutive_losses: int = 3
     allow_playbook_switch: bool = True
     hysteresis_candles: int = 2
-    max_open_positions: int = 3
+    max_open_positions: int = 2
     allow_asset_rotation: bool = True
     asset_idle_candles: int = 4
     max_same_side_positions: int = 2

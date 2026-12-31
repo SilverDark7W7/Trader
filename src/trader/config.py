@@ -155,7 +155,7 @@ class UiPreferences:
     auto_allow_asset_rotation: bool = True
     auto_asset_idle_candles: int = 4
     auto_asset_pool: str = "all"
-    max_auto_open_positions: int = 3
+    max_auto_open_positions: int = 2
     auto_max_same_side_positions: int = 2
     auto_sl_cooldown_candles: int = 3
     auto_max_friction_r: float = 0.35
@@ -163,9 +163,9 @@ class UiPreferences:
     recalibrate_every_n_trades: int = 25
     paper_initial_balance: float = 10_000.0
     paper_current_balance: float | None = None
-    paper_risk_per_trade_pct: float = 1.0
-    paper_broker_profile: str = "crypto_futures_1x"
-    paper_max_leverage: float = 1.0
+    paper_risk_per_trade_pct: float = 2.0
+    paper_broker_profile: str = "crypto_futures"
+    paper_max_leverage: float = 5.0
     paper_allow_short: bool = True
     paper_min_notional_usd: float = 5.0
     paper_min_sl_pct: float = 0.15

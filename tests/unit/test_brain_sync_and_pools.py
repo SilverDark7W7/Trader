@@ -571,6 +571,7 @@ def test_overlapping_shadows_collapse_in_pool_trainer_and_live_learning(tmp_path
             symbol="BTCUSDT",
             timeframe="15m",
             min_total_samples=20,
+            min_oos_samples=6,
             timeout_s=20.0,
             market=MarketType.CRYPTO,
         )

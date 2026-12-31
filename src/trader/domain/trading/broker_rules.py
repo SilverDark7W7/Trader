@@ -250,6 +250,30 @@ def round_sl_to_tick(
     return _quantize_to_step(price, tick_size, rounding)
 
 
+def round_sl_tp_conservative(
+    side: Side,
+    entry: float,
+    stop_loss: float,
+    take_profit: float,
+    tick_size: float,
+) -> tuple[float, float, float]:
+    """Redondeo conservador 1:1 de broker respecto a `tick_size`:
+
+    - BUY : `SL` redondeado hacia abajo (ROUND_FLOOR, nunca acorta protección) y `TP` hacia abajo (facilita llenado).
+    - SELL: `SL` redondeado hacia arriba (ROUND_CEILING, nunca acorta protección) y `TP` hacia arriba (facilita llenado).
+    """
+    if tick_size <= 0.0:
+        return float(entry), float(stop_loss), float(take_profit)
+    entry_r = _round_to_tick(entry, tick_size)
+    if side is Side.BUY:
+        sl_r = _quantize_to_step(stop_loss, tick_size, ROUND_FLOOR)
+        tp_r = _quantize_to_step(take_profit, tick_size, ROUND_FLOOR)
+    else:
+        sl_r = _quantize_to_step(stop_loss, tick_size, ROUND_CEILING)
+        tp_r = _quantize_to_step(take_profit, tick_size, ROUND_CEILING)
+    return entry_r, sl_r, tp_r
+
+
 def validate_and_size_order(
     *,
     equity: float,
@@ -305,9 +329,13 @@ def validate_and_size_order(
             reject_code="sl_too_tight",
         )
 
-    entry_r = _round_to_tick(entry_price, spec.tick_size)
-    sl_r = _round_to_tick(stop_loss, spec.tick_size)
-    tp_r = _round_to_tick(take_profit, spec.tick_size)
+    entry_r, sl_r, tp_r = round_sl_tp_conservative(
+        side,
+        entry_price,
+        stop_loss,
+        take_profit,
+        spec.tick_size,
+    )
     d_entry = _to_dec(entry_r)
     d_sl = _to_dec(sl_r)
     d_sl_dist = abs(d_entry - d_sl)

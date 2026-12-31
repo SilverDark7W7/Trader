@@ -23,6 +23,7 @@ from trader.domain.events import (
     StrategyContextUpdated,
 )
 from trader.domain.journal.context import classify_market_session
+from trader.domain.journal.levels import compute_structural_sl_tp
 from trader.domain.journal.risk_advisor import recommend_trade_levels
 from trader.domain.learning.autopilot import (
     AutoPilotState,
@@ -486,7 +487,7 @@ class AutoPilotService:
                 sym, sig.timeframe
             )
 
-            # Calcular SL/TP usando recommend_trade_levels + HistoricalRiskHint (MAE/MFE de Fase 3)
+            # Calcular SL/TP estructurales + fricción neta + obstáculos + exactitud de tick_size
             ind = sig.indicators
             atr = float(ind.get("atr", 0.0))
             atr_pct = (atr / sig.price) * 100.0 if (sig.price > 0.0 and atr > 0.0) else 0.0
@@ -508,6 +509,82 @@ class AutoPilotService:
                 timeframe=sig.timeframe,
                 historical_hint=hist_hint,
             )
+            sl_chosen = rec.sl_price
+            tp_chosen = rec.tp_price
+            level_note = ""
+            if atr > 0.0:
+                broker_rules = getattr(self._paper, "broker_rules", None)
+                spec_tick = 0.0
+                if hasattr(self._paper, "spec_for"):
+                    try:
+                        spec_tick = float(self._paper.spec_for(sym, self._paper.market, sig.price).tick_size)
+                    except Exception:
+                        spec_tick = 0.0
+                eff_fee = (
+                    float(getattr(broker_rules, "fee_bps_per_side", cfg.fee_bps_per_side))
+                    if self._paper.market is MarketType.CRYPTO
+                    else 0.0
+                )
+                eff_spread = float(getattr(broker_rules, "spread_bps", cfg.spread_bps))
+                eff_min_sl = float(getattr(broker_rules, "min_sl_pct", 0.15))
+                piv_sl = ind.get("last_pivot_low") if sig.side is Side.BUY else ind.get("last_pivot_high")
+                piv_obs = ind.get("last_pivot_high") if sig.side is Side.BUY else ind.get("last_pivot_low")
+                c_ext = ind.get("candle_low") if sig.side is Side.BUY else ind.get("candle_high")
+                bb_ext = ind.get("bb_lower") if sig.side is Side.BUY else ind.get("bb_upper")
+                bb_mid_v = ind.get("bb_mid")
+                struct = compute_structural_sl_tp(
+                    side=sig.side,
+                    entry_price=sig.price,
+                    atr=atr,
+                    strategy_group_id=gid,
+                    regime=ctx.regime if ctx is not None else "unknown",
+                    structural_sl_anchor=float(piv_sl) if piv_sl else None,
+                    candle_extreme=float(c_ext) if c_ext else None,
+                    bb_mid=float(bb_mid_v) if bb_mid_v else None,
+                    bb_extreme=float(bb_ext) if bb_ext else None,
+                    obstacle_price=float(piv_obs) if piv_obs else None,
+                    min_sl_pct=eff_min_sl,
+                    fee_bps_per_side=eff_fee,
+                    spread_bps=eff_spread,
+                    tick_size=spec_tick,
+                    target_net_rr=rec.rr_reward if hist_hint is not None else None,
+                    fallback_sl_atr_mult=rec.sl_atr_mult,
+                    enforce_obstacle_rejection=True,
+                )
+                if not struct.accepted:
+                    skip_msg = struct.note or f"AUTO NIVELES · Entrada rechazada en {sym}"
+                    ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
+                    self._shadow.record_rejected(
+                        symbol=sym,
+                        timeframe=sig.timeframe,
+                        strategy_group_id=gid,
+                        side=sig.side,
+                        entry_price=sig.price,
+                        stop_loss=rec.sl_price,
+                        take_profit=rec.tp_price,
+                        probability_tp=score.probability_tp,
+                        rejection_reason=skip_msg,
+                        regime=ctx.regime if ctx is not None else "",
+                        session=classify_market_session(ts_dt),
+                        mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
+                        opened_at=ts_dt,
+                    )
+                    self._publish(
+                        AutoPilotSignalSkipped(
+                            symbol=sym,
+                            timeframe=sig.timeframe,
+                            reason=skip_msg,
+                            open_count=len(self._paper.open_positions),
+                            max_open=max(1, int(cfg.max_open_positions)),
+                            category="levels",
+                        )
+                    )
+                    self._on_note(skip_msg)
+                    return
+                sl_chosen = struct.stop_loss
+                tp_chosen = struct.take_profit
+                level_note = f" · {struct.note}"
+
             open_map = self._paper.open_positions
             open_total = len(open_map)
             same_side_total = sum(
@@ -519,8 +596,8 @@ class AutoPilotService:
                 cd_rem = self._state.sl_cooldown_by_symbol.get(sym, 0)
             decision = evaluate_autopilot_entry(
                 score=score,
-                stop_loss=rec.sl_price,
-                take_profit=rec.tp_price,
+                stop_loss=sl_chosen,
+                take_profit=tp_chosen,
                 config=cfg,
                 drift=drift,
                 consecutive_losses=consec,
@@ -639,7 +716,7 @@ class AutoPilotService:
                     self._state.idle_symbol = sym
                     self._state.idle_closed_candles = 0
                 self._on_note(
-                    f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}{adv_note}"
+                    f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}{level_note}{adv_note}"
                 )
                 # La operación recién abierta queda vigilada en 2º plano (OpenPositionsPricePoller):
                 # si todavía queda cupo global libre, buscar de inmediato otro par libre operable.

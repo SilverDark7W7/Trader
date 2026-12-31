@@ -186,10 +186,10 @@ def test_bayesian_logistic_scorer_warmup_o1_update_reasons_and_speed() -> None:
 def test_walk_forward_trainer_accepts_improvement_rejects_degradation_and_runs_in_spawn(
     tmp_path: Path,
 ) -> None:
-    # Construir 40 muestras sintéticas claramente separables (mtf_aligned + adx alto + NY -> gana)
+    # Construir 70 muestras sintéticas claramente separables (permite >= 20 OOS con split 70/30)
     samples: list[TrainingSample] = []
     t0 = datetime(2026, 11, 1, 10, 0, tzinfo=UTC)
-    for i in range(40):
+    for i in range(70):
         good = (i % 2 == 0)
         feat = SignalFeatures(
             symbol="BTCUSDT",
@@ -218,9 +218,14 @@ def test_walk_forward_trainer_accepts_improvement_rejects_degradation_and_runs_i
             )
         )
 
+    # Candado estricto: con menos de 20 OOS (ej. 30 totales -> 9 OOS) debe RECHAZAR por defecto
+    out_small = train_walk_forward_logistic(samples[:30], symbol="BTCUSDT", timeframe="15m")
+    assert out_small.accepted is False
+
     out1 = train_walk_forward_logistic(samples, symbol="BTCUSDT", timeframe="15m")
     assert out1.accepted is True
     assert out1.weights is not None
+    assert out1.weights.oos_samples >= 20
     assert out1.weights.brier_oos < 0.15
     assert out1.weights.expectancy_r_oos > 1.0
 
@@ -229,8 +234,8 @@ def test_walk_forward_trainer_accepts_improvement_rejects_degradation_and_runs_i
         TrainingSample(
             timestamp_iso=s.timestamp_iso,
             features=s.features,
-            won_tp=(1 - s.won_tp) if idx < 28 else s.won_tp,
-            r_multiple=(-1.0 if s.won_tp else 2.0) if idx < 28 else s.r_multiple,
+            won_tp=(1 - s.won_tp) if idx < 49 else s.won_tp,
+            r_multiple=(-1.0 if s.won_tp else 2.0) if idx < 49 else s.r_multiple,
         )
         for idx, s in enumerate(samples)
     ]
@@ -243,10 +248,10 @@ def test_walk_forward_trainer_accepts_improvement_rejects_degradation_and_runs_i
     assert out_rej.accepted is False
     assert out_rej.weights == out1.weights
 
-    # Prueba real de subproceso spawn leyendo SQLite en mode=ro (0 llamadas a red)
+    # Prueba real de subproceso spawn leyendo SQLite en mode=ro (0 llamadas a red, >= 20 OOS)
     db_path = tmp_path / "phase4_train.db"
     with SqliteStorageRepository(db_path) as repo:
-        for i in range(30):
+        for i in range(68):
             good = (i % 2 == 0)
             repo.save_trade(
                 _make_closed_trade(
@@ -264,7 +269,9 @@ def test_walk_forward_trainer_accepts_improvement_rejects_degradation_and_runs_i
         outcome = runner.run_sync(db_path=db_path, symbol="BTCUSDT", timeframe="15m", min_total_samples=20)
         assert outcome.accepted is True
         assert outcome.weights is not None
-        assert outcome.weights.oos_samples >= 6
+        assert outcome.weights.oos_samples >= 20
+        assert outcome.weights.brier_oos < 0.25
+        assert outcome.weights.expectancy_r_oos > 0.0
         repo.save_scorer_weights(outcome.weights)
         loaded = repo.load_scorer_weights("BTCUSDT", "15m")
         assert loaded is not None and loaded.version == 1
@@ -1670,6 +1677,7 @@ def test_bloque1_mejora4_hierarchical_bayesian_pooling_isolation_and_spawn_pool_
             symbol="AVAXUSDT",
             timeframe="15m",
             min_total_samples=20,
+            min_oos_samples=6,
             timeout_s=20.0,
             market=MarketType.CRYPTO,
         )

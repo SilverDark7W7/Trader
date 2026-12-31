@@ -112,13 +112,17 @@ def train_walk_forward_logistic(
     timeframe: str,
     previous_weights: ModelWeights | None = None,
     min_total_samples: int = 20,
+    min_oos_samples: int = 20,
     train_ratio: float = 0.70,
     now: datetime | None = None,
 ) -> TrainingOutcome:
     """Calibra pesos Walk-Forward (70% entrenamiento / 30% examen OOS) en Python puro.
 
-    Solo acepta los pesos nuevos si igualan o mejoran al modelo anterior en OOS
-    (menor/igual Brier Score o mejor expectativa en R sin degradar calibración).
+    Candado estricto de calidad OOS:
+    - Exige `oos_samples >= min_oos_samples` (default 20),
+    - `brier_oos < 0.25` y `brier_oos <= brier_baseline` (mejor que clasificador constante),
+    - `expectancy_r_oos > 0.0` neto tras comisiones,
+    - Y si existen pesos previos, no degrada Brier ni expectativa frente a ellos.
     """
     sym = symbol.upper()
     ts = now or datetime.now(tz=UTC)
@@ -137,29 +141,31 @@ def train_walk_forward_logistic(
             id_fn=lambda s: s.sample_id or s.timestamp_iso,
         )
     ordered = sorted(filtered_samples, key=lambda s: s.timestamp_iso)
-    if len(ordered) < min_total_samples:
+    req_oos = max(5, int(min_oos_samples))
+    req_total = max(int(min_total_samples), req_oos + 12)
+    if len(ordered) < req_total:
         return TrainingOutcome(
             symbol=sym,
             timeframe=timeframe,
             accepted=False,
             reason=(
-                f"Muestra insuficiente para recalibrar ({len(ordered)}/{min_total_samples} "
-                f"operaciones cerradas en {sym} {timeframe})."
+                f"Muestra insuficiente para recalibrar ({len(ordered)}/{req_total} "
+                f"eventos físicos cerrados en {sym} {timeframe}; mín. {req_oos} OOS)."
             ),
             weights=previous_weights,
             previous_brier_oos=previous_weights.brier_oos if previous_weights else None,
             previous_expectancy_r_oos=previous_weights.expectancy_r_oos if previous_weights else None,
         )
 
-    split_idx = max(12, min(len(ordered) - 6, int(round(len(ordered) * train_ratio))))
+    split_idx = max(12, min(len(ordered) - req_oos, int(round(len(ordered) * train_ratio))))
     train_set = ordered[:split_idx]
     oos_set = ordered[split_idx:]
-    if len(oos_set) < 5:
+    if len(oos_set) < req_oos:
         return TrainingOutcome(
             symbol=sym,
             timeframe=timeframe,
             accepted=False,
-            reason="Muy pocas observaciones fuera de muestra (OOS < 5).",
+            reason=f"Muy pocas observaciones fuera de muestra (OOS {len(oos_set)}/{req_oos}).",
             weights=previous_weights,
             previous_brier_oos=previous_weights.brier_oos if previous_weights else None,
             previous_expectancy_r_oos=previous_weights.expectancy_r_oos if previous_weights else None,
@@ -186,6 +192,26 @@ def train_walk_forward_logistic(
 
     w_new, b_new = _fit_logistic_l2(x_train, y_train)
     brier_oos, exp_r_oos = _evaluate_oos(x_oos, oos_set, w_new, b_new)
+
+    # Brier de referencia del clasificador constante entrenado en train (sin look-ahead)
+    p_base = sum(y_train) / max(1, len(y_train))
+    brier_baseline = sum((p_base - float(s.won_tp)) ** 2 for s in oos_set) / len(oos_set)
+
+    # Candado estricto de aceptación: Brier < 0.25, Brier <= baseline y E[R] OOS > 0.0 neto
+    if brier_oos >= 0.25 or brier_oos > brier_baseline + 1e-9 or exp_r_oos <= 0.0:
+        return TrainingOutcome(
+            symbol=sym,
+            timeframe=timeframe,
+            accepted=False,
+            reason=(
+                f"Pesos descartados por candado OOS ({len(oos_set)} ops): "
+                f"Brier {brier_oos:.4f} (base {brier_baseline:.4f}, máx < 0.25) · "
+                f"E[R] {exp_r_oos:+.2f}R (mín > 0.00R)."
+            ),
+            weights=previous_weights,
+            previous_brier_oos=previous_weights.brier_oos if previous_weights else None,
+            previous_expectancy_r_oos=previous_weights.expectancy_r_oos if previous_weights else None,
+        )
 
     prev_brier: float | None = None
     prev_exp_r: float | None = None
@@ -219,18 +245,6 @@ def train_walk_forward_logistic(
                 weights=previous_weights,
                 previous_brier_oos=round(prev_brier, 4),
                 previous_expectancy_r_oos=round(prev_exp_r, 4),
-            )
-    else:
-        # Sin modelo previo: verificar que no sea peor que un clasificador constante trivial (Brier > 0.30)
-        if brier_oos > 0.32 and exp_r_oos < -0.15:
-            return TrainingOutcome(
-                symbol=sym,
-                timeframe=timeframe,
-                accepted=False,
-                reason=(
-                    f"Calibración inicial descartada en OOS (Brier {brier_oos:.4f}, E[R] {exp_r_oos:+.2f}R)."
-                ),
-                weights=None,
             )
 
     new_version = (previous_weights.version + 1) if previous_weights is not None else 1
@@ -451,7 +465,7 @@ def _load_training_samples_readonly(
             )
 
         samples = _query_samples(by_market_pool=False)
-        if len(samples) < min_total_samples:
+        if len(samples) < max(min_total_samples, 32):
             pool_samples = _query_samples(by_market_pool=True)
             if len(pool_samples) > len(samples):
                 samples = pool_samples
@@ -501,6 +515,7 @@ def _trainer_subprocess_entry(
     timeframe: str,
     min_total_samples: int,
     market_value: str | None = None,
+    min_oos_samples: int = 20,
 ) -> None:
     """Punto de entrada picklable en subproceso spawn aislado (0 Qt, 0 red, SQLite mode=ro)."""
     _lower_process_priority()
@@ -511,7 +526,7 @@ def _trainer_subprocess_entry(
             symbol,
             timeframe,
             market_value=market_value,
-            min_total_samples=min_total_samples,
+            min_total_samples=max(int(min_total_samples), int(min_oos_samples) + 12),
         )
         scope_txt = f"pool {(market_value or _infer_market_value(symbol, None)).upper()} {timeframe}" if used_pool else f"{symbol} {timeframe}"
         out_queue.put(
@@ -527,6 +542,7 @@ def _trainer_subprocess_entry(
             timeframe=timeframe,
             previous_weights=prev_weights,
             min_total_samples=min_total_samples,
+            min_oos_samples=min_oos_samples,
         )
         if used_pool and outcome.accepted:
             outcome = TrainingOutcome(
@@ -608,6 +624,7 @@ class SpawnTrainerRunner:
         symbol: str,
         timeframe: str,
         min_total_samples: int = 20,
+        min_oos_samples: int = 20,
         market: MarketType | None = None,
     ) -> SpawnTrainerHandle:
         ctx = mp.get_context("spawn")
@@ -616,7 +633,15 @@ class SpawnTrainerRunner:
         proc = ctx.Process(
             target=_trainer_subprocess_entry,
             name=f"trader-train-{symbol.upper()}-{timeframe}",
-            args=(out_q, str(db_path), symbol.upper(), timeframe, int(min_total_samples), mkt_val),
+            args=(
+                out_q,
+                str(db_path),
+                symbol.upper(),
+                timeframe,
+                int(min_total_samples),
+                mkt_val,
+                int(min_oos_samples),
+            ),
             daemon=True,
         )
         proc.start()
@@ -629,6 +654,7 @@ class SpawnTrainerRunner:
         symbol: str,
         timeframe: str,
         min_total_samples: int = 20,
+        min_oos_samples: int = 20,
         timeout_s: float = 30.0,
         market: MarketType | None = None,
     ) -> TrainingOutcome:
@@ -637,6 +663,7 @@ class SpawnTrainerRunner:
             symbol=symbol,
             timeframe=timeframe,
             min_total_samples=min_total_samples,
+            min_oos_samples=min_oos_samples,
             market=market,
         )
         deadline = datetime.now(tz=UTC).timestamp() + timeout_s

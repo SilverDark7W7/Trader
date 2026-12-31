@@ -15,7 +15,12 @@ from dataclasses import dataclass
 
 from trader.domain.engine.indicators import IncrementalATR, IncrementalEMA
 from trader.domain.engine.swing_detector import SwingDetector, SwingPivot
-from trader.domain.journal.levels import compute_sl_from_atr, compute_tp_from_rr, validate_sl_tp
+from trader.domain.journal.levels import (
+    compute_sl_from_atr,
+    compute_structural_sl_tp,
+    compute_tp_from_rr,
+    validate_sl_tp,
+)
 from trader.domain.models import Candle, MarketType, Side
 
 CHARTIST_PATTERN_IDS: tuple[str, ...] = (
@@ -95,21 +100,35 @@ def _build_levels(
     structural_sl: float | None,
     sl_atr_mult: float = 1.5,
     rr_reward: float = 2.0,
+    market: MarketType = MarketType.CRYPTO,
+    obstacle_price: float | None = None,
 ) -> tuple[float, float]:
-    """Calcula SL/TP respetando estructura del patrón dentro de límites sanos de ATR."""
+    """Calcula SL/TP estructurales compensando fricción y ajustando ante obstáculos mayores."""
+    fee_bps = 5.0 if market is MarketType.CRYPTO else 0.0
+    spread_bps = 2.0 if market is MarketType.CRYPTO else 1.5
+    min_sl_pct = 0.15 if market is MarketType.CRYPTO else 0.05
+    res = compute_structural_sl_tp(
+        side=side,
+        entry_price=entry,
+        atr=atr,
+        strategy_group_id="chartist_pattern",
+        structural_sl_anchor=structural_sl,
+        anchor_includes_buffer=True,
+        obstacle_price=obstacle_price,
+        min_sl_pct=min_sl_pct,
+        fee_bps_per_side=fee_bps,
+        spread_bps=spread_bps,
+        tick_size=0.0,
+        target_net_rr=rr_reward,
+        fallback_sl_atr_mult=sl_atr_mult,
+        min_sl_atr=0.85,
+        max_sl_atr=2.60,
+        enforce_obstacle_rejection=False,
+    )
+    if res.accepted and validate_sl_tp(side, entry, res.stop_loss, res.take_profit).valid:
+        return res.stop_loss, res.take_profit
     fallback_sl = compute_sl_from_atr(side, entry, atr, sl_atr_mult)
-    sl = fallback_sl
-    if structural_sl is not None and atr > 0.0:
-        dist = abs(entry - structural_sl)
-        # Mantener SL estructural dentro de [0.8× ATR, 2.5× ATR] para evitar extremos irreales
-        if (0.8 * atr) <= dist <= (2.5 * atr):
-            if (side is Side.BUY and structural_sl < entry) or (side is Side.SELL and structural_sl > entry):
-                sl = structural_sl
-    tp = compute_tp_from_rr(side, entry, sl, 1.0, rr_reward)
-    if not validate_sl_tp(side, entry, sl, tp).valid:
-        sl = fallback_sl
-        tp = compute_tp_from_rr(side, entry, sl, 1.0, rr_reward)
-    return sl, tp
+    return fallback_sl, compute_tp_from_rr(side, entry, fallback_sl, 1.0, rr_reward)
 
 
 class ChartistDetectorEngine:
@@ -127,6 +146,8 @@ class ChartistDetectorEngine:
         self._ema50 = IncrementalEMA(50)
         self._ema200 = IncrementalEMA(200)
         self._swing = SwingDetector(window_k=swing_k, min_atr_impulse=1.2)
+        # Pivotes causales mayores (k=3, >= 2.0 ATR) para ajuste de TP ante obstáculos sin sobre-filtrar
+        self._major_swing = SwingDetector(window_k=3, min_atr_impulse=2.0)
         self._sl_atr_mult = float(sl_atr_mult)
         self._rr_reward = float(rr_reward)
 
@@ -134,8 +155,12 @@ class ChartistDetectorEngine:
         self._volumes: deque[float] = deque(maxlen=25)
         self._confirmed_highs: deque[SwingPivot] = deque(maxlen=12)
         self._confirmed_lows: deque[SwingPivot] = deque(maxlen=12)
+        self._major_highs: deque[SwingPivot] = deque(maxlen=6)
+        self._major_lows: deque[SwingPivot] = deque(maxlen=6)
         self._last_high_ms: int = -1
         self._last_low_ms: int = -1
+        self._last_major_high_ms: int = -1
+        self._last_major_low_ms: int = -1
         self._fired_double_top_pair: tuple[int, int] | None = None
         self._fired_double_bot_pair: tuple[int, int] | None = None
         self._fired_hch_top_key: tuple[int, int, int] | None = None
@@ -179,6 +204,20 @@ class ChartistDetectorEngine:
         if self._swing.last_low is not None and self._swing.last_low.pivot_time_ms != self._last_low_ms:
             self._last_low_ms = self._swing.last_low.pivot_time_ms
             self._confirmed_lows.append(self._swing.last_low)
+
+        self._major_swing.update(candle, atr)
+        if (
+            self._major_swing.last_high is not None
+            and self._major_swing.last_high.pivot_time_ms != self._last_major_high_ms
+        ):
+            self._last_major_high_ms = self._major_swing.last_high.pivot_time_ms
+            self._major_highs.append(self._major_swing.last_high)
+        if (
+            self._major_swing.last_low is not None
+            and self._major_swing.last_low.pivot_time_ms != self._last_major_low_ms
+        ):
+            self._last_major_low_ms = self._major_swing.last_low.pivot_time_ms
+            self._major_lows.append(self._major_swing.last_low)
 
         self._candles.append(candle)
         if atr is None or atr <= 1e-12 or len(self._candles) < 3:
@@ -242,7 +281,58 @@ class ChartistDetectorEngine:
             if sig is not None:
                 signals.append(sig)
 
+        if signals and atr > 0.0:
+            refined: list[ChartistSignal] = []
+            for sig in signals:
+                obs = self._nearest_major_obstacle(sig.direction, sig.entry_price, atr)
+                if obs is not None:
+                    res = compute_structural_sl_tp(
+                        side=sig.direction,
+                        entry_price=sig.entry_price,
+                        atr=atr,
+                        strategy_group_id=sig.pattern_id,
+                        structural_sl_anchor=sig.stop_loss,
+                        anchor_includes_buffer=True,
+                        obstacle_price=obs,
+                        min_sl_pct=0.15 if sig.market is MarketType.CRYPTO else 0.05,
+                        fee_bps_per_side=5.0 if sig.market is MarketType.CRYPTO else 0.0,
+                        spread_bps=2.0 if sig.market is MarketType.CRYPTO else 1.5,
+                        target_net_rr=self._rr_reward,
+                        fallback_sl_atr_mult=self._sl_atr_mult,
+                        enforce_obstacle_rejection=False,
+                    )
+                    if res.accepted and res.tp_adjusted_for_obstacle:
+                        sig = ChartistSignal(
+                            pattern_id=sig.pattern_id,
+                            symbol=sig.symbol,
+                            timeframe=sig.timeframe,
+                            market=sig.market,
+                            direction=sig.direction,
+                            entry_price=sig.entry_price,
+                            stop_loss=res.stop_loss,
+                            take_profit=res.take_profit,
+                            confidence_raw=sig.confidence_raw,
+                            context_tags=sig.context_tags,
+                            atr=sig.atr,
+                            regime=sig.regime,
+                            mtf_aligned=sig.mtf_aligned,
+                            relative_volume=sig.relative_volume,
+                            timestamp_ms=sig.timestamp_ms,
+                            reason=f"{sig.reason} · {res.note}",
+                        )
+                refined.append(sig)
+            return refined
+
         return signals
+
+    def _nearest_major_obstacle(self, side: Side, entry: float, atr: float) -> float | None:
+        """Devuelve el pivote mayor causal más cercano del lado del TP (solo muros significativos)."""
+        max_dist = atr * 5.0
+        if side is Side.BUY:
+            cands = [p.price for p in self._major_highs if entry < p.price <= entry + max_dist]
+            return min(cands) if cands else None
+        cands = [p.price for p in self._major_lows if (entry - max_dist) <= p.price < entry]
+        return max(cands) if cands else None
 
     @staticmethod
     def _build_context_tags(

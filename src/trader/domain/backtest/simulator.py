@@ -16,7 +16,8 @@ from trader.domain.engine.rules import EngineParams
 from trader.domain.engine.signal_engine import SignalEngine
 from trader.domain.events import SignalConfirmed, StrategyContextUpdated
 from trader.domain.journal.context import compute_excursions, session_from_ms
-from trader.domain.models import Candle, Side, SignalSnapshot
+from trader.domain.journal.levels import compute_structural_sl_tp
+from trader.domain.models import Candle, MarketType, Side, SignalSnapshot
 
 
 @dataclass(slots=True)
@@ -504,24 +505,57 @@ def run_group_backtest(
                 stop_loss = entry_fill - sl_offset if side is Side.BUY else entry_fill + sl_offset
                 take_profit = entry_fill + tp_offset if side is Side.BUY else entry_fill - tp_offset
             else:
-                raw_sl = pending_signal.indicators.get("stop_suggest")
-                raw_tp = pending_signal.indicators.get("target_suggest")
-                if raw_sl is not None and raw_tp is not None:
-                    sl_offset = abs(pending_signal.price - raw_sl)
-                    tp_offset = abs(raw_tp - pending_signal.price)
-                    stop_loss = entry_fill - sl_offset if side is Side.BUY else entry_fill + sl_offset
-                    take_profit = entry_fill + tp_offset if side is Side.BUY else entry_fill - tp_offset
+                ind_s = pending_signal.indicators
+                if atr > 0.0 and group_id:
+                    mkt_b = closed[0].market
+                    piv_sl = ind_s.get("last_pivot_low") if side is Side.BUY else ind_s.get("last_pivot_high")
+                    piv_obs = ind_s.get("last_pivot_high") if side is Side.BUY else ind_s.get("last_pivot_low")
+                    c_ext = ind_s.get("candle_low") if side is Side.BUY else ind_s.get("candle_high")
+                    bb_ext = ind_s.get("bb_lower") if side is Side.BUY else ind_s.get("bb_upper")
+                    bb_mid_v = ind_s.get("bb_mid")
+                    eff_fee_b = cfg.commission_bps if mkt_b is MarketType.CRYPTO else 0.0
+                    struct_bt = compute_structural_sl_tp(
+                        side=side,
+                        entry_price=entry_fill,
+                        atr=atr,
+                        strategy_group_id=group_id,
+                        regime=pending_regime,
+                        structural_sl_anchor=float(piv_sl) if piv_sl else None,
+                        candle_extreme=float(c_ext) if c_ext else None,
+                        bb_mid=float(bb_mid_v) if bb_mid_v else None,
+                        bb_extreme=float(bb_ext) if bb_ext else None,
+                        obstacle_price=float(piv_obs) if piv_obs else None,
+                        min_sl_pct=0.15 if mkt_b is MarketType.CRYPTO else 0.05,
+                        fee_bps_per_side=eff_fee_b,
+                        spread_bps=cfg.spread_bps,
+                        tick_size=0.0,
+                        fallback_sl_atr_mult=params.atr_stop_multiplier,
+                        enforce_obstacle_rejection=True,
+                    )
+                    if not struct_bt.accepted:
+                        pending_signal = None
+                        continue
+                    stop_loss = struct_bt.stop_loss
+                    take_profit = struct_bt.take_profit
                 else:
-                    stop_loss = (
-                        entry_fill - atr * params.atr_stop_multiplier
-                        if side is Side.BUY
-                        else entry_fill + atr * params.atr_stop_multiplier
-                    )
-                    take_profit = (
-                        entry_fill + atr * params.atr_target_multiplier
-                        if side is Side.BUY
-                        else entry_fill - atr * params.atr_target_multiplier
-                    )
+                    raw_sl = ind_s.get("stop_suggest")
+                    raw_tp = ind_s.get("target_suggest")
+                    if raw_sl is not None and raw_tp is not None:
+                        sl_offset = abs(pending_signal.price - raw_sl)
+                        tp_offset = abs(raw_tp - pending_signal.price)
+                        stop_loss = entry_fill - sl_offset if side is Side.BUY else entry_fill + sl_offset
+                        take_profit = entry_fill + tp_offset if side is Side.BUY else entry_fill - tp_offset
+                    else:
+                        stop_loss = (
+                            entry_fill - atr * params.atr_stop_multiplier
+                            if side is Side.BUY
+                            else entry_fill + atr * params.atr_stop_multiplier
+                        )
+                        take_profit = (
+                            entry_fill + atr * params.atr_target_multiplier
+                            if side is Side.BUY
+                            else entry_fill - atr * params.atr_target_multiplier
+                        )
 
             sl_dist = abs(entry_fill - stop_loss)
             risk_amount = equity * (cfg.risk_per_trade_pct / 100.0)

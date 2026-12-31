@@ -396,3 +396,134 @@ def test_sized_order_exchange_info_parser_tick_snapped_autobe_and_sqlite_fee_per
         assert stored is not None
         assert stored.estimated_fee_usd == pytest.approx(1.20, abs=0.01)
 
+
+def test_capital_defaults_2pct_5x_2pos_and_structural_sl_tp_with_obstacles() -> None:
+    """Verifica defaults (2%/5x/2 pos), 2 posiciones simultáneas en $100 y SL/TP estructural conservador."""
+    from trader.config import UiPreferences
+    from trader.domain.journal.levels import compute_structural_sl_tp
+    from trader.domain.trading.broker_rules import (
+        BROKER_PROFILES,
+        BrokerAccountRules,
+        InstrumentSpec,
+        validate_and_size_order,
+    )
+
+    # 1) Defaults exactos de gestión de capital
+    prefs = UiPreferences()
+    assert prefs.paper_risk_per_trade_pct == pytest.approx(2.0)
+    assert prefs.max_auto_open_positions == 2
+    assert prefs.auto_max_same_side_positions == 2
+    assert prefs.paper_broker_profile == "crypto_futures"
+    assert prefs.paper_max_leverage == pytest.approx(5.0)
+    prof = BROKER_PROFILES["crypto_futures"]
+    assert prof.max_leverage == pytest.approx(5.0)
+
+    # 2) En $100 con 2% riesgo y 5x caben 2 posiciones independientes completas en 15m (SL ~1%)
+    rules = BrokerAccountRules(
+        max_leverage=prof.max_leverage,
+        allow_short=prof.allow_short,
+        min_notional_usd=prof.min_notional_usd,
+        min_sl_pct=prof.min_sl_pct,
+        profile=prof.id,
+        fee_bps_per_side=prof.fee_bps_per_side,
+        spread_bps=prof.spread_bps,
+    )
+    spec = InstrumentSpec("SOLUSDT", MarketType.CRYPTO, tick_size=0.01, step_size=0.01, min_qty=0.01, min_notional_usd=5.0)
+    o1 = validate_and_size_order(
+        equity=100.0,
+        free_margin=100.0,
+        risk_pct=2.0,
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_loss=99.0,
+        take_profit=102.2,
+        rules=rules,
+        spec=spec,
+    )
+    assert o1.accepted and o1.order is not None
+    assert o1.order.notional_usd == pytest.approx(200.0)
+    assert o1.order.required_margin_usd == pytest.approx(40.0)
+    assert o1.order.risk_usd == pytest.approx(2.0)
+
+    # 2ª posición independiente con el margen libre restante ($60 * 5x = $300 >= $200)
+    o2 = validate_and_size_order(
+        equity=100.0,
+        free_margin=100.0 - o1.order.required_margin_usd,
+        risk_pct=2.0,
+        side=Side.SELL,
+        entry_price=100.0,
+        stop_loss=101.0,
+        take_profit=97.8,
+        rules=rules,
+        spec=spec,
+    )
+    assert o2.accepted and o2.order is not None
+    assert o2.order.required_margin_usd == pytest.approx(40.0)
+    assert o2.order.risk_usd == pytest.approx(2.0)
+
+    # 3) SL/TP estructural: pivote + 0.25 ATR, compensación de fricción a 2.0R netos y redondeo conservador
+    res = compute_structural_sl_tp(
+        side=Side.BUY,
+        entry_price=100.0,
+        atr=1.0,
+        strategy_group_id="impulso_rapido",
+        structural_sl_anchor=99.0,  # + 0.25 ATR => 98.75 (sl_dist = 1.25, dentro de [0.85, 2.60])
+        fee_bps_per_side=5.0,
+        spread_bps=2.0,
+        tick_size=0.05,
+    )
+    assert res.accepted is True
+    assert res.stop_loss == pytest.approx(98.75)
+    assert res.stop_loss < 100.0 < res.take_profit
+    # TP compensa fricción (friction_r ~ 0.096R), así que el TP bruto supera 102.50 y net_rr ~ 2.0R
+    assert res.take_profit > 102.50
+    assert res.net_rr >= 1.95
+    assert "SL estructural swing" in res.note
+
+    # 4) Obstáculo entre 1.5R y 2.0R netos -> ajusta TP ligeramente antes del muro
+    res_snap = compute_structural_sl_tp(
+        side=Side.BUY,
+        entry_price=100.0,
+        atr=1.0,
+        strategy_group_id="impulso_rapido",
+        structural_sl_anchor=99.0,  # sl_dist = 1.25
+        obstacle_price=102.50,  # adj_tp = 102.35 => gross ~ 1.88R, net ~ 1.78R (en [1.5, 2.0))
+        fee_bps_per_side=5.0,
+        spread_bps=2.0,
+        tick_size=0.05,
+    )
+    assert res_snap.accepted is True
+    assert res_snap.tp_adjusted_for_obstacle is True
+    assert res_snap.take_profit <= 102.35
+    assert 1.50 <= res_snap.net_rr < 2.0
+
+    # 5) Obstáculo demasiado cerca (< 1.35R netos) -> rechaza con AUTO NIVELES
+    res_blk = compute_structural_sl_tp(
+        side=Side.BUY,
+        entry_price=100.0,
+        atr=1.0,
+        strategy_group_id="impulso_rapido",
+        structural_sl_anchor=99.0,
+        obstacle_price=101.40,  # adj_tp = 101.25 => ~0.9R netos < 1.35R
+        fee_bps_per_side=5.0,
+        spread_bps=2.0,
+        tick_size=0.05,
+    )
+    assert res_blk.accepted is False
+    assert res_blk.reject_code == "obstacle_too_close"
+
+    # 6) Redondeo conservador en SELL: SL redondea hacia arriba (CEILING) y TP hacia arriba (CEILING)
+    res_sell = compute_structural_sl_tp(
+        side=Side.SELL,
+        entry_price=100.0,
+        atr=1.0,
+        strategy_group_id="impulso_rapido",
+        structural_sl_anchor=101.01,  # + 0.25 => 101.26 -> CEILING a tick 0.05 => 101.30
+        fee_bps_per_side=5.0,
+        spread_bps=2.0,
+        tick_size=0.05,
+    )
+    assert res_sell.accepted is True
+    assert res_sell.take_profit < 100.0 < res_sell.stop_loss
+    assert res_sell.stop_loss == pytest.approx(101.30)
+

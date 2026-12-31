@@ -113,9 +113,21 @@ class StrategyComposer:
             "body_atr_ratio": msnap.body_atr_ratio or 0.0,
             "range_atr_ratio": msnap.range_atr_ratio or 0.0,
             "vwap": msnap.vwap or 0.0,
+            "candle_low": msnap.candle.low,
+            "candle_high": msnap.candle.high,
             "buy_score": float(ev.confluences if ev.side is Side.BUY else 0),
             "sell_score": float(ev.confluences if ev.side is Side.SELL else 0),
         }
+        if msnap.last_pivot_low is not None:
+            indicators["last_pivot_low"] = msnap.last_pivot_low
+        if msnap.last_pivot_high is not None:
+            indicators["last_pivot_high"] = msnap.last_pivot_high
+        if msnap.bb_lower is not None:
+            indicators["bb_lower"] = msnap.bb_lower
+        if msnap.bb_upper is not None:
+            indicators["bb_upper"] = msnap.bb_upper
+        if msnap.bb_mid is not None:
+            indicators["bb_mid"] = msnap.bb_mid
         if ev.stop_loss is not None:
             indicators["stop_suggest"] = ev.stop_loss
         if ev.take_profit is not None:
