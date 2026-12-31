@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+import time
 
 from trader.domain.engine.indicators import (
     IncrementalADX,
@@ -14,6 +15,8 @@ from trader.domain.engine.indicators import (
     IncrementalRSI,
     IncrementalVWAP,
     RollingMean,
+    RollingMedian,
+    project_intrabar_volume,
 )
 from trader.domain.engine.ring_buffer import CandleSeries, UpdateKind
 from trader.domain.engine.swing_detector import FibLevels, SwingDetector
@@ -65,7 +68,9 @@ class MarketSnapshot:
     atr: float | None = None
     atr_pct: float | None = None
     volume_avg: float | None = None
+    volume_median: float | None = None
     volume_ratio: float | None = None
+    projected_volume_ratio: float | None = None
     body_atr_ratio: float | None = None
     range_atr_ratio: float | None = None
     adx: float | None = None
@@ -128,6 +133,7 @@ class IndicatorHub:
         self._prev_rsi: float | None = None
         self._atr_14: IncrementalATR | None = None
         self._volume_20: RollingMean | None = None
+        self._volume_median_20: RollingMedian | None = None
         self._adx_14: IncrementalADX | None = None
         self._bollinger: IncrementalBollinger | None = None
         self._keltner: IncrementalKeltner | None = None
@@ -161,8 +167,11 @@ class IndicatorHub:
             self._rsi_14 = IncrementalRSI(self._rsi_period)
         elif key == "atr_14" and self._atr_14 is None:
             self._atr_14 = IncrementalATR(self._atr_period)
-        elif key == "volume_20" and self._volume_20 is None:
-            self._volume_20 = RollingMean(self._volume_period)
+        elif key == "volume_20":
+            if self._volume_20 is None:
+                self._volume_20 = RollingMean(self._volume_period)
+            if self._volume_median_20 is None:
+                self._volume_median_20 = RollingMedian(self._volume_period)
         elif key == "adx_14" and self._adx_14 is None:
             self._adx_14 = IncrementalADX(14)
         elif key == "bollinger" and self._bollinger is None:
@@ -200,6 +209,8 @@ class IndicatorHub:
         elif key == "volume_20" and self._volume_20 is not None:
             for c in closed:
                 self._volume_20.update(c.volume)
+                if self._volume_median_20 is not None:
+                    self._volume_median_20.update(c.volume)
         elif key == "adx_14" and self._adx_14 is not None:
             for c in closed:
                 self._adx_14.update(c.high, c.low, c.close)
@@ -255,6 +266,8 @@ class IndicatorHub:
             self.update_counts["atr_14"] += 1
         if "volume_20" in active and self._volume_20 is not None:
             self._volume_20.update(candle.volume)
+            if self._volume_median_20 is not None:
+                self._volume_median_20.update(candle.volume)
             self.update_counts["volume_20"] += 1
         if "adx_14" in active and self._adx_14 is not None:
             self._adx_14.update(candle.high, candle.low, candle.close)
@@ -289,6 +302,7 @@ class IndicatorHub:
         candle: Candle,
         *,
         mtf: MtfContext | None = None,
+        now_ms: int | None = None,
     ) -> MarketSnapshot | None:
         """Actualiza O(1) en cierre real o calcula preview() intravela sin mutar estado."""
         kind = self._series.update(candle)
@@ -308,6 +322,7 @@ class IndicatorHub:
             prev_rsi = self._prev_rsi if "rsi_14" in active else None
             atr = self._atr_14.value if ("atr_14" in active and self._atr_14) else None
             vol_avg = self._volume_20.value if ("volume_20" in active and self._volume_20) else None
+            vol_med = self._volume_median_20.value if ("volume_20" in active and self._volume_median_20) else None
             adx = self._adx_14.value if ("adx_14" in active and self._adx_14) else None
             pdi = self._adx_14.plus_di if ("adx_14" in active and self._adx_14) else None
             mdi = self._adx_14.minus_di if ("adx_14" in active and self._adx_14) else None
@@ -327,6 +342,7 @@ class IndicatorHub:
                 else None
             )
             vol_avg = self._volume_20.value if ("volume_20" in active and self._volume_20) else None
+            vol_med = self._volume_median_20.value if ("volume_20" in active and self._volume_median_20) else None
             if "adx_14" in active and self._adx_14 is not None:
                 adx, pdi, mdi = self._adx_14.preview(candle.high, candle.low, candle.close)
             else:
@@ -358,7 +374,20 @@ class IndicatorHub:
         )
 
         atr_pct = (atr / candle.close) * 100.0 if (atr is not None and candle.close > 0.0) else None
-        vol_ratio = (candle.volume / vol_avg) if (vol_avg is not None and vol_avg > 0.0) else None
+        # Mediana rodante de 20 velas cerradas como divisor oficial (inmune a picos de 1 sola vela)
+        vol_base = vol_med if (vol_med is not None and vol_med > 0.0) else vol_avg
+        vol_ratio = (candle.volume / vol_base) if (vol_base is not None and vol_base > 0.0) else None
+        if is_closed or vol_base is None or vol_base <= 0.0:
+            proj_vol_ratio = vol_ratio
+        else:
+            ref_now = int(now_ms) if now_ms is not None else int(time.time() * 1000.0)
+            proj_vol = project_intrabar_volume(
+                candle.volume,
+                candle.open_time_ms,
+                candle.close_time_ms,
+                ref_now,
+            )
+            proj_vol_ratio = proj_vol / vol_base
         body_atr = abs(candle.close - candle.open) / atr if (atr is not None and atr > 0.0) else None
         range_atr = (candle.high - candle.low) / atr if (atr is not None and atr > 0.0) else None
         has_real_volume = candle.market is MarketType.CRYPTO
@@ -376,7 +405,9 @@ class IndicatorHub:
             atr=atr,
             atr_pct=atr_pct,
             volume_avg=vol_avg,
+            volume_median=vol_med,
             volume_ratio=vol_ratio,
+            projected_volume_ratio=proj_vol_ratio,
             body_atr_ratio=body_atr,
             range_atr_ratio=range_atr,
             adx=adx,

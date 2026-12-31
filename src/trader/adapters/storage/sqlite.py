@@ -135,7 +135,8 @@ CREATE TABLE IF NOT EXISTS shadow_trades (
     r_multiple REAL,
     regime TEXT NOT NULL DEFAULT '',
     session TEXT NOT NULL DEFAULT '',
-    mtf_aligned INTEGER
+    mtf_aligned INTEGER,
+    indicators_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_shadow_lookup
@@ -240,6 +241,14 @@ class SqliteStorageRepository(SqliteCandleCache):
                 "CREATE INDEX IF NOT EXISTS idx_trades_origin_sym "
                 "ON trades (origin, symbol, timeframe)"
             )
+            sh_existing = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(shadow_trades)").fetchall()
+            }
+            if sh_existing and "indicators_json" not in sh_existing:
+                conn.execute(
+                    "ALTER TABLE shadow_trades ADD COLUMN indicators_json TEXT NOT NULL DEFAULT '{}'"
+                )
 
         self._writer.execute_sync(_migrate)
 
@@ -737,6 +746,7 @@ class SqliteStorageRepository(SqliteCandleCache):
             shadow.regime,
             shadow.session,
             None if shadow.mtf_aligned is None else (1 if shadow.mtf_aligned else 0),
+            orjson.dumps(shadow.indicators_snapshot or {}).decode("utf-8"),
         )
 
         def _write(conn: sqlite3.Connection) -> None:
@@ -746,8 +756,8 @@ class SqliteStorageRepository(SqliteCandleCache):
                     shadow_id, symbol, timeframe, strategy_group_id, side,
                     entry_price, stop_loss, take_profit, probability_tp,
                     rejection_reason, opened_at, resolved_at, hit_level,
-                    r_multiple, regime, session, mtf_aligned
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    r_multiple, regime, session, mtf_aligned, indicators_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 params,
             )
@@ -781,7 +791,7 @@ class SqliteStorageRepository(SqliteCandleCache):
                 SELECT shadow_id, symbol, timeframe, strategy_group_id, side,
                        entry_price, stop_loss, take_profit, probability_tp,
                        rejection_reason, opened_at, resolved_at, hit_level,
-                       r_multiple, regime, session, mtf_aligned
+                       r_multiple, regime, session, mtf_aligned, indicators_json
                 FROM shadow_trades
                 {where_sql}
                 ORDER BY opened_at ASC
@@ -808,6 +818,7 @@ class SqliteStorageRepository(SqliteCandleCache):
                 regime=str(r[14] or ""),
                 session=str(r[15] or ""),
                 mtf_aligned=None if r[16] is None else bool(int(r[16])),
+                indicators_snapshot=orjson.loads(str(r[17])) if r[17] else {},
             )
             for r in rows
         ]

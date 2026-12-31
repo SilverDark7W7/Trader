@@ -8,7 +8,7 @@ from trader.domain.engine.indicators import (
     IncrementalATR,
     IncrementalEMA,
     IncrementalRSI,
-    RollingMean,
+    RollingMedian,
 )
 from trader.domain.engine.ring_buffer import CandleSeries, UpdateKind
 from trader.domain.engine.rules import (
@@ -71,7 +71,7 @@ class SignalEngine:
         self._ema_slow = IncrementalEMA(self.params.ema_slow)
         self._rsi = IncrementalRSI(self.params.rsi_period)
         self._atr = IncrementalATR(self.params.atr_period)
-        self._volume = RollingMean(self.params.volume_period)
+        self._volume = RollingMedian(self.params.volume_period)
 
         self._cooldown: dict[Side, int] = {Side.BUY: 0, Side.SELL: 0}
         self._last_emitted: tuple[SignalStage, Side | None] = (SignalStage.NEUTRAL, None)

@@ -526,6 +526,7 @@ class BrainSyncService:
             "regime": sh.regime,
             "session": sh.session,
             "mtf_aligned": sh.mtf_aligned,
+            "indicators_snapshot": dict(sh.indicators_snapshot or {}),
         }
 
     @staticmethod
@@ -554,6 +555,11 @@ class BrainSyncService:
                 regime=str(d.get("regime", "")),
                 session=str(d.get("session", "")),
                 mtf_aligned=None if d.get("mtf_aligned") is None else bool(d["mtf_aligned"]),
+                indicators_snapshot={
+                    str(k): float(v)
+                    for k, v in (d.get("indicators_snapshot") or {}).items()
+                    if isinstance(v, (int, float))
+                },
             )
         except (KeyError, ValueError, TypeError):
             return None

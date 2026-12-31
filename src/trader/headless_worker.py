@@ -19,6 +19,7 @@ from pathlib import Path
 from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.feeds.binance import wall_clock_ms
 from trader.adapters.feeds.factory import create_market_feed
+from trader.adapters.feeds.futures_context import BinanceFuturesContextProvider
 from trader.adapters.feeds.instrument_specs import BinanceInstrumentSpecProvider
 from trader.adapters.feeds.open_positions_poller import OpenPositionsPricePoller
 from trader.adapters.feeds.opportunity_scanner import scan_best_asset_opportunity
@@ -305,6 +306,13 @@ def run_headless_worker(
         default_error_tags=settings.journal.default_error_tags,
         anti_tilt_consecutive_losses=settings.journal.anti_tilt_consecutive_losses,
     )
+    futures_provider = BinanceFuturesContextProvider(
+        enabled=ui_prefs.auto_futures_context_enabled,
+    )
+    if market is MarketType.CRYPTO and ui_prefs.auto_futures_context_enabled:
+        futures_provider.track_symbol(active_symbol)
+        futures_provider.start()
+
     scorer = BayesianLogisticScorer()
     trainer = SpawnTrainerRunner()
     learning = LearningService(
@@ -315,6 +323,7 @@ def run_headless_worker(
         publish=bus.publish,
         recalibrate_every_n_trades=ui_prefs.recalibrate_every_n_trades,
         market=market,
+        futures_context=futures_provider,
     )
     learning.load_pair_state(active_symbol, timeframe)
     bus.subscribe(object, learning.handle)
@@ -456,10 +465,13 @@ def run_headless_worker(
             fee_bps_per_side=ui_prefs.paper_fee_bps_per_side,
             spread_bps=ui_prefs.paper_spread_bps,
             block_counter_mtf_trending=ui_prefs.auto_block_counter_mtf_trending,
+            futures_context_enabled=ui_prefs.auto_futures_context_enabled,
+            block_extreme_funding_crowding=ui_prefs.auto_block_extreme_funding_crowding,
         ),
         publish=bus.publish,
         on_switch_group=_on_switch_group,
         on_request_asset_scan=_request_asset_scan,
+        futures_context=futures_provider,
     )
     bus.subscribe(object, autopilot.handle)
 
@@ -673,6 +685,7 @@ def run_headless_worker(
         run_async(_run_loop())
     finally:
         _maybe_auto_export(force=True)
+        futures_provider.stop()
         poller.stop()
         repo.close()
         print("[WORKER] Detenido limpiamente y cerebro respaldado.", flush=True)

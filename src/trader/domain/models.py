@@ -169,3 +169,40 @@ class DailyReview:
     top_errors: tuple[tuple[str, int], ...] = ()
     reflection: str = ""
     improvement_action: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class FuturesContextSnapshot:
+    """Instantánea de liquidez real en Futuros de Cripto (Funding, Open Interest y Taker Flow)."""
+
+    symbol: str
+    funding_rate: float | None = None
+    open_interest: float | None = None
+    oi_change_pct: float | None = None
+    taker_buy_ratio: float | None = None
+    updated_at: datetime | None = None
+
+    @property
+    def funding_rate_bps(self) -> float:
+        """Tasa de funding en puntos básicos (ej. 0.0001 => +1.0 bps)."""
+        return float(self.funding_rate) * 10_000.0 if self.funding_rate is not None else 0.0
+
+    def funding_crowding_bps_for(self, side: Side) -> float:
+        """Funding orientado al sentido de entrada: positivo = mercado crowded en tu mismo lado (riesgo)."""
+        bps = self.funding_rate_bps
+        return bps if side is Side.BUY else -bps
+
+    def is_extreme_crowding_against(self, side: Side, *, threshold_bps: float = 8.0) -> bool:
+        """True únicamente en extremos severos de crowding en el mismo sentido (>= 8 bps BUY / <= -8 bps SELL)."""
+        if self.funding_rate is None:
+            return False
+        bps = self.funding_rate_bps
+        thr = max(1.0, float(threshold_bps))
+        return (bps >= thr) if side is Side.BUY else (bps <= -thr)
+
+    def taker_imbalance_for(self, side: Side) -> float:
+        """Flujo agresivo en [-1, +1] alineado con la señal: positivo si los takers apoyan la entrada."""
+        if self.taker_buy_ratio is None:
+            return 0.0
+        raw = max(-1.0, min(1.0, (float(self.taker_buy_ratio) - 0.5) * 2.0))
+        return raw if side is Side.BUY else -raw

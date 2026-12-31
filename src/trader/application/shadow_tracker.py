@@ -178,6 +178,7 @@ class ShadowTracker:
         session: str = "",
         mtf_aligned: bool | None = None,
         opened_at: datetime | None = None,
+        indicators_snapshot: dict[str, float] | None = None,
     ) -> ShadowTrade:
         """Registra una señal rechazada y la deja vigilada en memoria del hilo de datos."""
         sym = symbol.upper()
@@ -196,6 +197,7 @@ class ShadowTracker:
             regime=regime,
             session=session,
             mtf_aligned=mtf_aligned,
+            indicators_snapshot=dict(indicators_snapshot) if indicators_snapshot else {},
         )
         with self._lock:
             bucket = self._open_shadows.setdefault(sym, [])

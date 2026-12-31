@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 
@@ -37,6 +37,13 @@ class SignalFeatures:
     has_real_volume: bool = True
     rr_ratio: float = 2.0
     historical_win_rate: float = 0.50
+    # Percepción Avanzada: Futuros de Cripto (Mejora 1) + Acción del Precio (Mejora 2)
+    funding_rate_bps: float = 0.0
+    oi_change_pct: float = 0.0
+    taker_imbalance: float = 0.0
+    ema_extension_atr: float = 0.0
+    wick_rejection_ratio: float = 0.0
+    sr_clearance_atr: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +155,7 @@ class ShadowTrade:
     regime: str = ""
     session: str = ""
     mtf_aligned: bool | None = None
+    indicators_snapshot: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +205,9 @@ class AutoPilotConfig:
     fee_bps_per_side: float = 5.0
     spread_bps: float = 2.0
     block_counter_mtf_trending: bool = True
+    futures_context_enabled: bool = True
+    block_extreme_funding_crowding: bool = True
+    extreme_funding_bps_threshold: float = 8.0
 
 
 @dataclass(frozen=True, slots=True)

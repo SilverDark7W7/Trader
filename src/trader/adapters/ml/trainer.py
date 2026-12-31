@@ -215,11 +215,14 @@ def train_walk_forward_logistic(
 
     prev_brier: float | None = None
     prev_exp_r: float | None = None
-    if previous_weights is not None and len(previous_weights.weights) == d:
+    if previous_weights is not None and 1 <= len(previous_weights.weights) <= d:
+        n_prev = len(previous_weights.weights)
+        padded_w = list(previous_weights.weights) + [0.0] * (d - n_prev)
+        padded_m = list(previous_weights.means) + [0.0] * (d - len(previous_weights.means))
+        padded_s = list(previous_weights.stds) + [1.0] * (d - len(previous_weights.stds))
         x_oos_prev = [
             [
-                (r[j] - previous_weights.means[j])
-                / (previous_weights.stds[j] if previous_weights.stds[j] > 1e-9 else 1.0)
+                (r[j] - padded_m[j]) / (padded_s[j] if padded_s[j] > 1e-9 else 1.0)
                 for j in range(d)
             ]
             for r in raw_oos
@@ -227,7 +230,7 @@ def train_walk_forward_logistic(
         prev_brier, prev_exp_r = _evaluate_oos(
             x_oos_prev,
             oos_set,
-            previous_weights.weights,
+            padded_w,
             previous_weights.bias,
         )
         # Rechazar pesos nuevos si empeoran tanto Brier como expectativa OOS frente al anterior
@@ -370,6 +373,12 @@ def _load_training_samples_readonly(
                     has_real_volume=bool(int(r[16])) if r[16] is not None else True,
                     rr_ratio=rr,
                     historical_win_rate=0.50,
+                    funding_rate_bps=float(ind.get("funding_rate_bps", 0.0)),
+                    oi_change_pct=float(ind.get("oi_change_pct", 0.0)),
+                    taker_imbalance=float(ind.get("taker_imbalance", 0.0)),
+                    ema_extension_atr=float(ind.get("ema_extension_atr", 0.0)),
+                    wick_rejection_ratio=float(ind.get("wick_rejection_ratio", 0.0)),
+                    sr_clearance_atr=float(ind.get("sr_clearance_atr", 0.0)),
                 )
                 out.append(
                     TrainingSample(
@@ -388,12 +397,18 @@ def _load_training_samples_readonly(
                 for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             }
             if "shadow_trades" in tables_local:
+                sh_cols = {
+                    str(c[1])
+                    for c in conn.execute("PRAGMA table_info(shadow_trades)").fetchall()
+                }
+                has_sh_ind = "indicators_json" in sh_cols
+                ind_sel = ", indicators_json" if has_sh_ind else ", '{}'"
                 if by_market_pool:
                     srows = conn.execute(
-                        """
+                        f"""
                         SELECT symbol, timeframe, strategy_group_id, side, opened_at,
                                entry_price, stop_loss, take_profit, r_multiple, regime,
-                               session, mtf_aligned, resolved_at, shadow_id
+                               session, mtf_aligned, resolved_at, shadow_id{ind_sel}
                         FROM shadow_trades
                         WHERE timeframe = ? AND resolved_at IS NOT NULL
                           AND r_multiple IS NOT NULL
@@ -403,10 +418,10 @@ def _load_training_samples_readonly(
                     ).fetchall()
                 else:
                     srows = conn.execute(
-                        """
+                        f"""
                         SELECT symbol, timeframe, strategy_group_id, side, opened_at,
                                entry_price, stop_loss, take_profit, r_multiple, regime,
-                               session, mtf_aligned, resolved_at, shadow_id
+                               session, mtf_aligned, resolved_at, shadow_id{ind_sel}
                         FROM shadow_trades
                         WHERE symbol = ? AND timeframe = ? AND resolved_at IS NOT NULL
                           AND r_multiple IS NOT NULL
@@ -421,6 +436,7 @@ def _load_training_samples_readonly(
                     r_mult = float(r[8])
                     if abs(r_mult) > 10.0:
                         continue
+                    sh_ind = orjson.loads(str(r[14])) if r[14] else {}
                     entry, sl, tp = float(r[5]), float(r[6]), float(r[7])
                     risk = abs(entry - sl)
                     rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
@@ -436,7 +452,14 @@ def _load_training_samples_readonly(
                         regime=str(r[9] or "unknown"),
                         session=str(r[10] or "FUERA_SESION"),
                         mtf_aligned=None if r[11] is None else bool(int(r[11])),
+                        relative_volume=float(sh_ind.get("volume_ratio", 1.0)),
                         rr_ratio=rr,
+                        funding_rate_bps=float(sh_ind.get("funding_rate_bps", 0.0)),
+                        oi_change_pct=float(sh_ind.get("oi_change_pct", 0.0)),
+                        taker_imbalance=float(sh_ind.get("taker_imbalance", 0.0)),
+                        ema_extension_atr=float(sh_ind.get("ema_extension_atr", 0.0)),
+                        wick_rejection_ratio=float(sh_ind.get("wick_rejection_ratio", 0.0)),
+                        sr_clearance_atr=float(sh_ind.get("sr_clearance_atr", 0.0)),
                     )
                     out.append(
                         TrainingSample(

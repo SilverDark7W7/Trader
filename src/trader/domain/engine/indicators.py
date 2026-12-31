@@ -41,6 +41,128 @@ class RollingMean:
         return self.value
 
 
+class RollingMedian:
+    """Mediana rodante en Python puro (ventana corta ej. 20 velas, < 2 µs al cierre, O(1) en lectura)."""
+
+    def __init__(self, period: int = 20) -> None:
+        if period < 1:
+            raise ValueError("period debe ser >= 1.")
+        self.period = period
+        self._values: deque[float] = deque(maxlen=period)
+        self._median: float | None = None
+
+    @property
+    def ready(self) -> bool:
+        return len(self._values) == self.period
+
+    @property
+    def value(self) -> float | None:
+        return self._median if self.ready else None
+
+    @staticmethod
+    def _median_of(vals: list[float]) -> float:
+        s = sorted(vals)
+        n = len(s)
+        mid = n // 2
+        if n % 2 == 1:
+            return s[mid]
+        return 0.5 * (s[mid - 1] + s[mid])
+
+    def preview(self, x: float) -> float | None:
+        n = len(self._values)
+        if n < self.period - 1:
+            return None
+        if n == self.period:
+            buf = list(self._values)[1:]
+            buf.append(x)
+        else:
+            buf = list(self._values)
+            buf.append(x)
+        return self._median_of(buf)
+
+    def update(self, x: float) -> float | None:
+        self._values.append(x)
+        if len(self._values) == self.period:
+            self._median = self._median_of(list(self._values))
+            return self._median
+        return None
+
+
+def project_intrabar_volume(
+    current_volume: float,
+    open_time_ms: int,
+    close_time_ms: int,
+    now_ms: int,
+    *,
+    min_elapsed_fraction: float = 0.15,
+) -> float:
+    """Proyección visual de ritmo de volumen SOLO para vela abierta (jamás usada al cierre oficial)."""
+    vol = max(0.0, float(current_volume))
+    span = close_time_ms - open_time_ms
+    if span <= 0 or vol <= 0.0:
+        return vol
+    elapsed = max(0.0, min(float(span), float(now_ms - open_time_ms)))
+    frac = max(float(min_elapsed_fraction), min(1.0, elapsed / float(span)))
+    return vol / frac
+
+
+def compute_price_action_features(
+    *,
+    is_buy: bool,
+    open_price: float,
+    high: float,
+    low: float,
+    close: float,
+    atr: float,
+    ref_ema: float | None = None,
+    obstacle_price: float | None = None,
+    max_clearance_atr: float = 5.0,
+) -> tuple[float, float, float]:
+    """Calcula 3 features causales de acción del precio en O(1) (< 1 µs):
+
+    Returns:
+        `(ema_extension_atr, wick_rejection_ratio, sr_clearance_atr)`
+        - `ema_extension_atr`: distancia con signo a EMA/VWAP en ATR orientada al lado del trade
+          (positivo alto => entrar persiguiendo tarde una vela ya estirada).
+        - `wick_rejection_ratio`: mecha en contra de la señal / rango total en [0.0, 1.0].
+        - `sr_clearance_atr`: distancia libre en ATR hasta el próximo muro causal (tope `max_clearance_atr`).
+    """
+    safe_atr = max(0.0, float(atr))
+    # 1) Extensión respecto a EMA 20 / VWAP en múltiplos de ATR (orientada al lado del trade)
+    if ref_ema is not None and ref_ema > 0.0 and safe_atr > 1e-12:
+        raw_ext = (float(close) - float(ref_ema)) / safe_atr
+        ema_ext = raw_ext if is_buy else -raw_ext
+        ema_ext = max(-8.0, min(8.0, ema_ext))
+    else:
+        ema_ext = 0.0
+
+    # 2) Proporción de mecha de rechazo en contra de la dirección de la señal en [0.0, 1.0]
+    rng = max(0.0, float(high) - float(low))
+    if rng > 1e-12:
+        if is_buy:
+            contra_wick = max(0.0, float(high) - max(float(open_price), float(close)))
+        else:
+            contra_wick = max(0.0, min(float(open_price), float(close)) - float(low))
+        wick_ratio = max(0.0, min(1.0, contra_wick / rng))
+    else:
+        wick_ratio = 0.0
+
+    # 3) Distancia libre hasta el próximo obstáculo estructural causal (resistencia BUY / soporte SELL)
+    cap = max(1.0, float(max_clearance_atr))
+    if obstacle_price is not None and obstacle_price > 0.0 and safe_atr > 1e-12:
+        obs = float(obstacle_price)
+        if is_buy and obs > close:
+            clearance = min(cap, (obs - close) / safe_atr)
+        elif (not is_buy) and obs < close:
+            clearance = min(cap, (close - obs) / safe_atr)
+        else:
+            clearance = cap
+    else:
+        clearance = cap
+
+    return round(ema_ext, 4), round(wick_ratio, 4), round(clearance, 4)
+
+
 class IncrementalEMA:
     """Media móvil exponencial O(1) con semilla SMA de los primeros N valores."""
 

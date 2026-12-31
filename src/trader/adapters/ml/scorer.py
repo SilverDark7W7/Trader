@@ -53,6 +53,13 @@ FEATURE_NAMES: tuple[str, ...] = (
     "relative_volume",
     "rr_ratio",
     "historical_win_rate",
+    # Percepción Avanzada: Futuros de Cripto (Mejora 1) + Acción del Precio (Mejora 2)
+    "funding_rate_bps",
+    "oi_change_pct",
+    "taker_imbalance",
+    "ema_extension_atr",
+    "wick_rejection_ratio",
+    "sr_clearance_atr",
 )
 
 
@@ -75,7 +82,7 @@ def _mtf_key(mtf_aligned: bool | None) -> str:
 
 
 def extract_feature_vector(features: SignalFeatures) -> tuple[float, ...]:
-    """Convierte SignalFeatures en un vector numérico determinístico de 10 dimensiones."""
+    """Convierte SignalFeatures en un vector numérico determinístico de 16 dimensiones."""
     reg = (features.regime or "").strip().lower()
     sess = (features.session or "").strip().upper()
     mtf_val = 1.0 if features.mtf_aligned is True else (-1.0 if features.mtf_aligned is False else 0.0)
@@ -90,6 +97,12 @@ def extract_feature_vector(features: SignalFeatures) -> tuple[float, ...]:
         max(0.0, min(6.0, float(features.relative_volume))),
         max(0.25, min(6.0, float(features.rr_ratio))),
         max(0.05, min(0.95, float(features.historical_win_rate))),
+        max(-50.0, min(50.0, float(features.funding_rate_bps))),
+        max(-25.0, min(25.0, float(features.oi_change_pct))),
+        max(-1.0, min(1.0, float(features.taker_imbalance))),
+        max(-8.0, min(8.0, float(features.ema_extension_atr))),
+        max(0.0, min(1.0, float(features.wick_rejection_ratio))),
+        max(0.0, min(5.0, float(features.sr_clearance_atr))),
     )
 
 
@@ -144,6 +157,43 @@ def _human_feature_label(name: str, features: SignalFeatures, positive: bool) ->
             f"Historial Bayesiano favorable ({features.historical_win_rate * 100:.0f}%)"
             if positive
             else f"Historial Bayesiano débil ({features.historical_win_rate * 100:.0f}%)"
+        )
+    if name == "funding_rate_bps":
+        return (
+            f"Funding saludable ({features.funding_rate_bps:+.1f} bps)"
+            if positive
+            else f"Alerta: Funding muy crowded contra entrada ({features.funding_rate_bps:+.1f} bps)"
+        )
+    if name == "oi_change_pct":
+        return (
+            f"OI subiendo {features.oi_change_pct:+.1f}% con impulso"
+            if positive
+            else f"Open Interest sin respaldo ({features.oi_change_pct:+.1f}%)"
+        )
+    if name == "taker_imbalance":
+        side_txt = features.side.value.upper()
+        return (
+            f"Flujo Taker apoya {side_txt} ({features.taker_imbalance:+.2f})"
+            if positive
+            else f"Flujo Taker en contra de {side_txt} ({features.taker_imbalance:+.2f})"
+        )
+    if name == "ema_extension_atr":
+        return (
+            f"Entrada cerca de media ({features.ema_extension_atr:+.2f}× ATR)"
+            if positive
+            else f"Precio estirado respecto a EMA ({features.ema_extension_atr:+.2f}× ATR)"
+        )
+    if name == "wick_rejection_ratio":
+        return (
+            f"Cierre limpio sin mecha de rechazo ({features.wick_rejection_ratio:.2f})"
+            if positive
+            else f"Mecha de rechazo en contra ({features.wick_rejection_ratio:.2f})"
+        )
+    if name == "sr_clearance_atr":
+        return (
+            f"Camino estructural despejado ({features.sr_clearance_atr:.1f}× ATR)"
+            if positive
+            else f"Obstáculo estructural cercano ({features.sr_clearance_atr:.1f}× ATR)"
         )
     return name
 
@@ -480,7 +530,7 @@ class BayesianLogisticScorer:
             weights is not None
             and weights.symbol.upper() in (features.symbol.upper(), pool_sym)
             and weights.timeframe == features.timeframe
-            and len(weights.weights) == len(FEATURE_NAMES)
+            and 1 <= len(weights.weights) <= len(FEATURE_NAMES)
         )
 
         # Enriquecer historical_win_rate con la estimación Bayesiana actual
@@ -503,6 +553,12 @@ class BayesianLogisticScorer:
             has_real_volume=features.has_real_volume,
             rr_ratio=rr,
             historical_win_rate=bayes_p,
+            funding_rate_bps=features.funding_rate_bps,
+            oi_change_pct=features.oi_change_pct,
+            taker_imbalance=features.taker_imbalance,
+            ema_extension_atr=features.ema_extension_atr,
+            wick_rejection_ratio=features.wick_rejection_ratio,
+            sr_clearance_atr=features.sr_clearance_atr,
         )
 
         total_samples = max(
@@ -531,9 +587,14 @@ class BayesianLogisticScorer:
             base_logit = weights.bias
             z = base_logit
             contribs: list[tuple[float, str]] = []
+            # Compatibilidad retroactiva: si los pesos guardados tienen menos dimensiones, completar con 0.0
+            n_w = len(weights.weights)
             for idx, name in enumerate(FEATURE_NAMES):
-                std = weights.stds[idx] if weights.stds[idx] > 1e-9 else 1.0
-                x_norm = (vec[idx] - weights.means[idx]) / std
+                if idx >= n_w:
+                    continue
+                std = weights.stds[idx] if idx < len(weights.stds) and weights.stds[idx] > 1e-9 else 1.0
+                mean_v = weights.means[idx] if idx < len(weights.means) else 0.0
+                x_norm = (vec[idx] - mean_v) / std
                 c_logit = weights.weights[idx] * x_norm
                 z += c_logit
                 contribs.append((c_logit, name))
@@ -623,6 +684,54 @@ class BayesianLogisticScorer:
     @staticmethod
     def _heuristic_reasons(features: SignalFeatures, prob: float) -> tuple[ScoreReason, ...]:
         out: list[ScoreReason] = []
+        side_txt = features.side.value.upper()
+        # Razones explicables de Futuros de Cripto cuando hay señal clara
+        crowding_bps = (
+            features.funding_rate_bps
+            if features.side.value == "buy"
+            else -features.funding_rate_bps
+        )
+        if crowding_bps >= 5.0:
+            out.append(
+                ScoreReason(
+                    f"Alerta: Funding muy crowded contra entrada ({features.funding_rate_bps:+.1f} bps)",
+                    -7.0,
+                    "-",
+                )
+            )
+        if abs(features.taker_imbalance) >= 0.15:
+            if features.taker_imbalance > 0:
+                out.append(
+                    ScoreReason(
+                        f"Flujo Taker apoya {side_txt} ({features.taker_imbalance:+.2f})",
+                        5.0,
+                        "+",
+                    )
+                )
+            else:
+                out.append(
+                    ScoreReason(
+                        f"Flujo Taker en contra de {side_txt} ({features.taker_imbalance:+.2f})",
+                        -5.0,
+                        "-",
+                    )
+                )
+        if features.oi_change_pct >= 1.0:
+            out.append(
+                ScoreReason(
+                    f"OI subiendo {features.oi_change_pct:+.1f}% con impulso",
+                    4.0,
+                    "+",
+                )
+            )
+        if features.wick_rejection_ratio >= 0.45:
+            out.append(
+                ScoreReason(
+                    f"Mecha de rechazo en contra ({features.wick_rejection_ratio:.2f})",
+                    -5.0,
+                    "-",
+                )
+            )
         if features.mtf_aligned is True:
             out.append(ScoreReason("A favor de la temporalidad superior (MTF)", 6.0, "+"))
         elif features.mtf_aligned is False:

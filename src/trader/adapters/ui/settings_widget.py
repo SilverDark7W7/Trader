@@ -547,6 +547,26 @@ class SettingsWidget(QWidget):
         corr_row.addStretch(1)
         sec_auto_lay.addLayout(corr_row)
 
+        # Fila 5b: Percepción Avanzada — Contexto de Futuros de Cripto (Funding / OI / Taker)
+        fut_row = QHBoxLayout()
+        fut_row.setSpacing(10)
+        self._chk_auto_futures_ctx = QCheckBox("Contexto Futuros Cripto (Funding · OI · Taker)")
+        self._chk_auto_futures_ctx.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_auto_futures_ctx.setToolTip(
+            "Lee en segundo plano (sin API key ni latencia) Funding Rate, Open Interest y flujo Taker de Binance Futures."
+        )
+        self._chk_auto_futures_ctx.toggled.connect(self._emit_live)
+        fut_row.addWidget(self._chk_auto_futures_ctx)
+
+        self._chk_auto_block_funding = QCheckBox("Bloquear Funding extremo en contra (≥ 8 bps)")
+        self._chk_auto_block_funding.setToolTip(
+            "Solo bloquea extremos severos de sobre-apalancamiento en el mismo sentido (ej. ≥ +8 bps en BUY), enviando a Sombra."
+        )
+        self._chk_auto_block_funding.toggled.connect(self._emit_live)
+        fut_row.addWidget(self._chk_auto_block_funding)
+        fut_row.addStretch(1)
+        sec_auto_lay.addLayout(fut_row)
+
         # Fila 6: Gestión autónoma en Paper (Auto-Breakeven neto + Auto-Trailing opcional)
         mgmt_row = QHBoxLayout()
         mgmt_row.setSpacing(10)
@@ -852,6 +872,8 @@ class SettingsWidget(QWidget):
             self._spin_auto_max_same_side.setValue(clean.auto_max_same_side_positions)
             self._spin_auto_sl_cooldown.setValue(clean.auto_sl_cooldown_candles)
             self._chk_auto_block_counter_mtf.setChecked(clean.auto_block_counter_mtf_trending)
+            self._chk_auto_futures_ctx.setChecked(clean.auto_futures_context_enabled)
+            self._chk_auto_block_funding.setChecked(clean.auto_block_extreme_funding_crowding)
             self._chk_paper_auto_be.setChecked(clean.paper_auto_breakeven_enabled)
             self._spin_paper_be_trigger.setValue(clean.paper_auto_breakeven_trigger_r)
             self._chk_paper_auto_trailing.setChecked(clean.paper_auto_trailing_enabled)
@@ -900,6 +922,8 @@ class SettingsWidget(QWidget):
             auto_max_same_side_positions=self._spin_auto_max_same_side.value(),
             auto_sl_cooldown_candles=self._spin_auto_sl_cooldown.value(),
             auto_block_counter_mtf_trending=self._chk_auto_block_counter_mtf.isChecked(),
+            auto_futures_context_enabled=self._chk_auto_futures_ctx.isChecked(),
+            auto_block_extreme_funding_crowding=self._chk_auto_block_funding.isChecked(),
             auto_max_friction_r=self._spin_auto_max_friction.value(),
             paper_fee_bps_per_side=self._spin_paper_fee_bps.value(),
             paper_spread_bps=self._spin_paper_spread_bps.value(),

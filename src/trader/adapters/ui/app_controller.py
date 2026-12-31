@@ -16,6 +16,7 @@ from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
 from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.feeds.factory import create_market_feed
+from trader.adapters.feeds.futures_context import BinanceFuturesContextProvider
 from trader.adapters.feeds.instrument_specs import BinanceInstrumentSpecProvider
 from trader.adapters.feeds.open_positions_poller import OpenPositionsPricePoller
 from trader.adapters.feeds.opportunity_scanner import (
@@ -182,6 +183,13 @@ def run_desktop_ui(
     )
     # Fase 4: Membrana Adaptativa (Scorer CPU + LearningService suscrito antes de re-hidratación
     # para que cierres offline de Paper/Sombra actualicen autopsias, Bayes y Drift al arranque)
+    futures_provider = BinanceFuturesContextProvider(
+        enabled=ui_prefs.auto_futures_context_enabled,
+    )
+    if enable_feed and ui_prefs.auto_futures_context_enabled:
+        futures_provider.track_symbol(active_symbol)
+        futures_provider.start()
+
     scorer = BayesianLogisticScorer()
     trainer_runner = SpawnTrainerRunner()
     learning_service = LearningService(
@@ -192,6 +200,7 @@ def run_desktop_ui(
         publish=bus.publish,
         recalibrate_every_n_trades=ui_prefs.recalibrate_every_n_trades,
         market=market,
+        futures_context=futures_provider,
     )
     learning_service.load_pair_state(active_symbol, active_tf)
     bus.subscribe(object, learning_service.handle)
@@ -370,11 +379,14 @@ def run_desktop_ui(
             fee_bps_per_side=ui_prefs.paper_fee_bps_per_side,
             spread_bps=ui_prefs.paper_spread_bps,
             block_counter_mtf_trending=ui_prefs.auto_block_counter_mtf_trending,
+            futures_context_enabled=ui_prefs.auto_futures_context_enabled,
+            block_extreme_funding_crowding=ui_prefs.auto_block_extreme_funding_crowding,
         ),
         publish=bus.publish,
         on_switch_group=history_bridge.push_group_switch,
         on_request_asset_scan=_request_asset_scan_bg,
         on_note=vm.status_message.emit,
+        futures_context=futures_provider,
     )
     # Orden importante: LearningService puntúa 4/4 primero, luego ShadowTracker vigila sombras y AutoPilot decide
     bus.subscribe(object, shadow_tracker.handle)
@@ -689,6 +701,8 @@ def run_desktop_ui(
         valid_gid, reason_msg = resolve_valid_group(new_market, desired_gid, vm.active_timeframe)
         dashboard.set_active_group(valid_gid)
         vm.set_active(new_symbol, vm.active_timeframe)
+        if enable_feed and new_market is MarketType.CRYPTO:
+            futures_provider.track_symbol(new_symbol)
         learning_service.load_pair_state(new_symbol, vm.active_timeframe)
         backtest_widget.refresh_learning_panel()
         if not from_autopilot:
@@ -843,8 +857,14 @@ def run_desktop_ui(
                 fee_bps_per_side=new_prefs.paper_fee_bps_per_side,
                 spread_bps=new_prefs.paper_spread_bps,
                 block_counter_mtf_trending=new_prefs.auto_block_counter_mtf_trending,
+                futures_context_enabled=new_prefs.auto_futures_context_enabled,
+                block_extreme_funding_crowding=new_prefs.auto_block_extreme_funding_crowding,
             )
         )
+        futures_provider.enabled = new_prefs.auto_futures_context_enabled
+        if enable_feed and new_prefs.auto_futures_context_enabled:
+            futures_provider.track_symbol(vm.active_symbol)
+            futures_provider.start()
         chartist_assistant.update_settings(
             enabled=new_prefs.chartist_assistant_enabled,
             allow_execution=new_prefs.chartist_assistant_allow_execution,

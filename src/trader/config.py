@@ -160,6 +160,8 @@ class UiPreferences:
     auto_sl_cooldown_candles: int = 3
     auto_max_friction_r: float = 0.35
     auto_block_counter_mtf_trending: bool = True
+    auto_futures_context_enabled: bool = True
+    auto_block_extreme_funding_crowding: bool = True
     recalibrate_every_n_trades: int = 25
     paper_initial_balance: float = 10_000.0
     paper_current_balance: float | None = None
@@ -260,6 +262,8 @@ class UiPreferences:
             auto_sl_cooldown_candles=max(0, min(20, int(self.auto_sl_cooldown_candles))),
             auto_max_friction_r=max(0.05, min(1.0, float(self.auto_max_friction_r))),
             auto_block_counter_mtf_trending=bool(self.auto_block_counter_mtf_trending),
+            auto_futures_context_enabled=bool(self.auto_futures_context_enabled),
+            auto_block_extreme_funding_crowding=bool(self.auto_block_extreme_funding_crowding),
             recalibrate_every_n_trades=max(5, min(200, int(self.recalibrate_every_n_trades))),
             paper_initial_balance=max(10.0, min(10_000_000.0, float(self.paper_initial_balance))),
             paper_current_balance=(
@@ -408,6 +412,18 @@ def load_ui_preferences(path: Path) -> UiPreferences:
                 raw.get(
                     "auto_block_counter_mtf_trending",
                     defaults.auto_block_counter_mtf_trending,
+                )
+            ),
+            auto_futures_context_enabled=bool(
+                raw.get(
+                    "auto_futures_context_enabled",
+                    defaults.auto_futures_context_enabled,
+                )
+            ),
+            auto_block_extreme_funding_crowding=bool(
+                raw.get(
+                    "auto_block_extreme_funding_crowding",
+                    defaults.auto_block_extreme_funding_crowding,
                 )
             ),
             recalibrate_every_n_trades=int(

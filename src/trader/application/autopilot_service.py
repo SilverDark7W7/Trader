@@ -36,6 +36,7 @@ from trader.domain.learning.chartist_lifecycle import ChartistAdvisory
 from trader.domain.learning.models import AutoPilotConfig, DriftStatus, SignalScore
 from trader.domain.models import MarketType, Side
 from trader.domain.strategies.recommender import GroupMetadata
+from trader.ports.futures import FuturesContextPort
 from trader.ports.storage import StorageRepository
 
 
@@ -63,6 +64,7 @@ class AutoPilotService:
         on_switch_group: Callable[[str], None] | None = None,
         on_request_asset_scan: Callable[[str, str, MarketType, frozenset[str]], None] | None = None,
         on_note: Callable[[str], None] | None = None,
+        futures_context: FuturesContextPort | None = None,
     ) -> None:
         self._paper = paper_trader
         self._learning = learning
@@ -75,6 +77,7 @@ class AutoPilotService:
         self._on_switch_group = on_switch_group
         self._on_request_asset_scan = on_request_asset_scan
         self._on_note = on_note or (lambda _msg: None)
+        self._futures_context = futures_context
 
         self._lock = threading.RLock()
         self._state = AutoPilotState(enabled=False)
@@ -220,6 +223,8 @@ class AutoPilotService:
             self._state.pending_regime = ""
             self._state.pending_regime_streak = 0
             self._state.sync_playbook_on_symbol = new_symbol.upper()
+        if self._futures_context is not None:
+            self._futures_context.track_symbol(new_symbol.upper())
         self._publish(
             AutoPilotAssetSwitched(
                 previous_symbol=previous_symbol.upper(),
@@ -594,6 +599,23 @@ class AutoPilotService:
             )
             with self._lock:
                 cd_rem = self._state.sl_cooldown_by_symbol.get(sym, 0)
+            enriched_ind = dict(sig.indicators)
+            funding_bps = float(enriched_ind.get("funding_rate_bps", 0.0))
+            if (
+                cfg.futures_context_enabled
+                and self._paper.market is MarketType.CRYPTO
+                and self._futures_context is not None
+            ):
+                fut_snap = self._futures_context.get_cached_context(sym)
+                if fut_snap is not None:
+                    if fut_snap.funding_rate is not None:
+                        funding_bps = fut_snap.funding_rate_bps
+                        enriched_ind["funding_rate_bps"] = round(funding_bps, 4)
+                    if fut_snap.oi_change_pct is not None:
+                        enriched_ind["oi_change_pct"] = round(float(fut_snap.oi_change_pct), 4)
+                    if fut_snap.taker_buy_ratio is not None:
+                        enriched_ind["taker_imbalance"] = round(fut_snap.taker_imbalance_for(sig.side), 4)
+
             decision = evaluate_autopilot_entry(
                 score=score,
                 stop_loss=sl_chosen,
@@ -611,6 +633,7 @@ class AutoPilotService:
                 timeframe=sig.timeframe,
                 regime=ctx.regime if ctx is not None else "",
                 mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
+                funding_rate_bps=funding_bps,
             )
             if decision.action == "BRAKED":
                 self._trigger_brake(decision.reason)
@@ -673,7 +696,7 @@ class AutoPilotService:
                     stop_loss=decision.stop_loss,
                     take_profit=decision.take_profit,
                     risk_multiplier=eff_risk_mult,
-                    indicators_snapshot=dict(sig.indicators),
+                    indicators_snapshot=enriched_ind,
                     strategy_group_id=gid,
                     regime=ctx.regime if ctx is not None else "",
                     mtf_trend=ctx.mtf_direction if ctx is not None else "",
@@ -741,6 +764,8 @@ class AutoPilotService:
                 skip_msg = f"AUTO COOLDOWN · {decision.reason}"
             elif cat == "mtf":
                 skip_msg = f"AUTO MTF · {decision.reason}"
+            elif cat == "futures":
+                skip_msg = f"AUTO FUTUROS · {decision.reason}"
             else:
                 skip_msg = f"Modo Sombra ({sym} {sig.timeframe}): {decision.reason}"
             ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
@@ -758,8 +783,9 @@ class AutoPilotService:
                 session=classify_market_session(ts_dt),
                 mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
                 opened_at=ts_dt,
+                indicators_snapshot=enriched_ind,
             )
-            if cat in ("cap", "friction", "correlation", "cooldown", "mtf"):
+            if cat in ("cap", "friction", "correlation", "cooldown", "mtf", "futures"):
                 self._publish(
                     AutoPilotSignalSkipped(
                         symbol=sym,
@@ -829,6 +855,23 @@ class AutoPilotService:
             if t_op.market is self._paper.market and t_op.side is side
         )
 
+        ext_ind = dict(indicators_snapshot or {})
+        ext_funding_bps = float(ext_ind.get("funding_rate_bps", 0.0))
+        if (
+            cfg.futures_context_enabled
+            and self._paper.market is MarketType.CRYPTO
+            and self._futures_context is not None
+        ):
+            fut_ext = self._futures_context.get_cached_context(sym)
+            if fut_ext is not None:
+                if fut_ext.funding_rate is not None:
+                    ext_funding_bps = fut_ext.funding_rate_bps
+                    ext_ind["funding_rate_bps"] = round(ext_funding_bps, 4)
+                if fut_ext.oi_change_pct is not None:
+                    ext_ind["oi_change_pct"] = round(float(fut_ext.oi_change_pct), 4)
+                if fut_ext.taker_buy_ratio is not None:
+                    ext_ind["taker_imbalance"] = round(fut_ext.taker_imbalance_for(side), 4)
+
         decision = evaluate_autopilot_entry(
             score=score,
             stop_loss=stop_loss,
@@ -846,6 +889,7 @@ class AutoPilotService:
             timeframe=timeframe,
             regime=regime,
             mtf_aligned=mtf_aligned,
+            funding_rate_bps=ext_funding_bps,
         )
         if decision.action == "BRAKED":
             self._trigger_brake(decision.reason)
@@ -862,7 +906,7 @@ class AutoPilotService:
             stop_loss=decision.stop_loss,
             take_profit=decision.take_profit,
             risk_multiplier=decision.risk_multiplier,
-            indicators_snapshot=dict(indicators_snapshot or {}),
+            indicators_snapshot=ext_ind,
             strategy_group_id=pattern_id,
             regime=regime,
             mtf_trend=mtf_trend,

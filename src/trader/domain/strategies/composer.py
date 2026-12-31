@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from trader.domain.engine.hub import IndicatorHub, MarketSnapshot, MtfContext
+from trader.domain.engine.indicators import compute_price_action_features
 from trader.domain.engine.rules import EngineParams
 from trader.domain.events import (
     SignalCleared,
@@ -109,7 +110,13 @@ class StrategyComposer:
             "adx": msnap.adx or 0.0,
             "volume": msnap.candle.volume,
             "volume_avg": msnap.volume_avg or 0.0,
+            "volume_median": msnap.volume_median or 0.0,
             "volume_ratio": msnap.volume_ratio or 0.0,
+            "projected_volume_ratio": (
+                msnap.projected_volume_ratio
+                if msnap.projected_volume_ratio is not None
+                else (msnap.volume_ratio or 0.0)
+            ),
             "body_atr_ratio": msnap.body_atr_ratio or 0.0,
             "range_atr_ratio": msnap.range_atr_ratio or 0.0,
             "vwap": msnap.vwap or 0.0,
@@ -118,6 +125,28 @@ class StrategyComposer:
             "buy_score": float(ev.confluences if ev.side is Side.BUY else 0),
             "sell_score": float(ev.confluences if ev.side is Side.SELL else 0),
         }
+        pa_side = side or ev.side
+        if pa_side is not None and (msnap.atr or 0.0) > 0.0:
+            is_buy_pa = pa_side is Side.BUY
+            ref_ema_pa = (
+                msnap.vwap
+                if (self._playbook.group_id == "flujo_intradia_vwap" and (msnap.vwap or 0.0) > 0.0)
+                else msnap.ema_fast
+            )
+            obs_pa = msnap.last_pivot_high if is_buy_pa else msnap.last_pivot_low
+            ema_ext, wick_rej, sr_clr = compute_price_action_features(
+                is_buy=is_buy_pa,
+                open_price=msnap.candle.open,
+                high=msnap.candle.high,
+                low=msnap.candle.low,
+                close=msnap.candle.close,
+                atr=msnap.atr or 0.0,
+                ref_ema=ref_ema_pa,
+                obstacle_price=obs_pa,
+            )
+            indicators["ema_extension_atr"] = ema_ext
+            indicators["wick_rejection_ratio"] = wick_rej
+            indicators["sr_clearance_atr"] = sr_clr
         if msnap.last_pivot_low is not None:
             indicators["last_pivot_low"] = msnap.last_pivot_low
         if msnap.last_pivot_high is not None:

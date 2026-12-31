@@ -73,6 +73,7 @@ def evaluate_autopilot_entry(
     timeframe: str = "",
     regime: str = "",
     mtf_aligned: bool | None = None,
+    funding_rate_bps: float = 0.0,
 ) -> AutoPilotDecision:
     """Decide si una señal 4/4 se ejecuta en PaperTrader o se envía a Modo Sombra."""
     braked, brake_reason = evaluate_safety_brake(
@@ -149,6 +150,34 @@ def evaluate_autopilot_entry(
             risk_multiplier=0.0,
             skip_category="mtf",
         )
+
+    # 3c) Filtro Anti-Crowding Extremo de Futuros (solo extremos severos >= 8 bps en el mismo lado)
+    if (
+        config.futures_context_enabled
+        and config.block_extreme_funding_crowding
+        and market is MarketType.CRYPTO
+        and side_label
+    ):
+        thr = max(1.0, float(config.extreme_funding_bps_threshold))
+        side_u = side_label.strip().upper()
+        crowded = (
+            (side_u == "BUY" and funding_rate_bps >= thr)
+            or (side_u == "SELL" and funding_rate_bps <= -thr)
+        )
+        if crowded:
+            ctx_lbl = f"{symbol.upper()} {timeframe}".strip() or "señal"
+            return AutoPilotDecision(
+                allow_entry=False,
+                action="SEND_TO_SHADOW",
+                reason=(
+                    f"{ctx_lbl}: Funding extremo en contra "
+                    f"({funding_rate_bps:+.1f} bps para {side_u}, máx. ±{thr:.1f} bps)"
+                ),
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                risk_multiplier=0.0,
+                skip_category="futures",
+            )
 
     # 4) Filtro Anti-Fricción O(1): descontar comisiones ida/vuelta + spread en R
     friction_r = 0.0

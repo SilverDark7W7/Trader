@@ -38,6 +38,7 @@ from trader.domain.learning.models import (
 from trader.domain.learning.overlap import collapse_shadow_trades, intervals_overlap
 from trader.domain.learning.proposals import generate_tuning_proposals
 from trader.domain.models import MarketType, Side, SignalSnapshot, TradeRecord
+from trader.ports.futures import FuturesContextPort
 from trader.ports.scorer import SignalScorer
 from trader.ports.storage import StorageRepository
 
@@ -85,6 +86,7 @@ class LearningService:
         publish: Callable[[object], None] | None = None,
         recalibrate_every_n_trades: int = 25,
         market: MarketType = MarketType.CRYPTO,
+        futures_context: FuturesContextPort | None = None,
     ) -> None:
         self._repo = repo
         self._scorer = scorer
@@ -93,6 +95,7 @@ class LearningService:
         self._publish = publish or (lambda _evt: None)
         self._recalibrate_every = max(5, int(recalibrate_every_n_trades))
         self.market = market
+        self._futures_context = futures_context
 
         self._lock = threading.RLock()
         self._last_ctx: dict[str, StrategyContextUpdated] = {}
@@ -161,12 +164,26 @@ class LearningService:
         rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
         atr_pct = float(ind.get("atr_pct", (atr / entry) * 100.0 if entry > 0 else 0.0))
         ts_dt = datetime.fromtimestamp(signal.timestamp_ms / 1000.0, tz=UTC)
+        sig_side = signal.side or Side.BUY
+        funding_bps = float(ind.get("funding_rate_bps", 0.0))
+        oi_chg = float(ind.get("oi_change_pct", 0.0))
+        taker_imb = float(ind.get("taker_imbalance", 0.0))
+        if self.market is MarketType.CRYPTO and self._futures_context is not None:
+            fut = self._futures_context.get_cached_context(signal.symbol)
+            if fut is not None:
+                if fut.funding_rate is not None:
+                    funding_bps = fut.funding_rate_bps
+                if fut.oi_change_pct is not None:
+                    oi_chg = float(fut.oi_change_pct)
+                if fut.taker_buy_ratio is not None:
+                    taker_imb = fut.taker_imbalance_for(sig_side)
+
         return SignalFeatures(
             symbol=signal.symbol.upper(),
             timeframe=signal.timeframe,
             market=self.market,
             strategy_group_id=ctx.group_id if ctx is not None else "impulso_rapido",
-            side=signal.side or Side.BUY,
+            side=sig_side,
             entry_price=entry,
             stop_loss=sl,
             take_profit=tp,
@@ -180,6 +197,12 @@ class LearningService:
             has_real_volume=(self.market is MarketType.CRYPTO),
             rr_ratio=rr,
             historical_win_rate=0.50,
+            funding_rate_bps=round(funding_bps, 4),
+            oi_change_pct=round(oi_chg, 4),
+            taker_imbalance=round(taker_imb, 4),
+            ema_extension_atr=float(ind.get("ema_extension_atr", 0.0)),
+            wick_rejection_ratio=float(ind.get("wick_rejection_ratio", 0.0)),
+            sr_clearance_atr=float(ind.get("sr_clearance_atr", 0.0)),
         )
 
     def score_confirmed_signal(

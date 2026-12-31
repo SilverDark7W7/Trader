@@ -117,12 +117,19 @@ class ImpulsoRapidoPlaybook:
             else (self._p.rsi_sell_min < rsi <= self._p.rsi_sell_max)
         )
 
-        # Volumen real en Cripto vs sustituto automático cuerpo/rango vs ATR en Forex
+        # Volumen real en Cripto (vs mediana 20v; proyección solo visual en vela abierta, 0 repaint al cierre)
         if snapshot.has_real_volume:
             vol_ratio = snapshot.volume_ratio or 0.0
             vol_ok = vol_ratio >= self._p.volume_multiplier
-            vol_note = f"Volumen real Cripto: {vol_ratio:.2f}× (req ≥ {self._p.volume_multiplier:.1f}×)"
-            vol_missing = f"volumen real ({vol_ratio:.2f}× vs {self._p.volume_multiplier:.1f}× requerido; riesgo de movimiento sin fuerza)"
+            if not snapshot.is_closed and snapshot.projected_volume_ratio is not None:
+                proj_r = snapshot.projected_volume_ratio
+                vol_note = (
+                    f"Volumen real: {vol_ratio:.2f}× · proy. ~{proj_r:.2f}× mediana 20v "
+                    f"(req ≥ {self._p.volume_multiplier:.1f}× al cierre)"
+                )
+            else:
+                vol_note = f"Volumen real Cripto: {vol_ratio:.2f}× mediana 20v (req ≥ {self._p.volume_multiplier:.1f}×)"
+            vol_missing = f"volumen real ({vol_ratio:.2f}× vs {self._p.volume_multiplier:.1f}× mediana requerido; riesgo de movimiento sin fuerza)"
         else:
             body_r = snapshot.body_atr_ratio or 0.0
             range_r = snapshot.range_atr_ratio or 0.0
