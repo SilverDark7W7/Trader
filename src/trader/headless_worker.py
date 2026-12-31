@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
@@ -53,9 +54,51 @@ from trader.domain.events import (
 from trader.domain.latency import LatencyTracker
 from trader.domain.learning.models import AutoPilotConfig
 from trader.domain.learning.scanner import CRYPTO_ASSET_POOLS
-from trader.domain.models import Candle, MarketType
+from trader.domain.models import Candle, MarketType, Side
 from trader.domain.strategies.recommender import GroupMetadata
 from trader.runtime import run_async
+
+
+# Colores ANSI limpios para Termux y terminales Linux/Windows (sin librerías externas)
+_USE_COLOR = sys.stdout.isatty()
+_RESET = "\033[0m" if _USE_COLOR else ""
+_BOLD = "\033[1m" if _USE_COLOR else ""
+_DIM = "\033[2m" if _USE_COLOR else ""
+_CYAN = "\033[96m" if _USE_COLOR else ""
+_GREEN = "\033[92m" if _USE_COLOR else ""
+_RED = "\033[91m" if _USE_COLOR else ""
+_AMBER = "\033[93m" if _USE_COLOR else ""
+_BLUE = "\033[94m" if _USE_COLOR else ""
+
+_GROUP_LABELS: dict[str, str] = {
+    "impulso_rapido": "Impulso Rápido",
+    "tendencia_institucional": "Tendencia Inst.",
+    "cazador_rangos": "Cazador Rangos",
+    "ruptura_volatilidad": "Ruptura Volat.",
+    "flujo_intradia_vwap": "Flujo VWAP",
+}
+
+_POOL_LABELS: dict[str, str] = {
+    "all": "Todas (8)",
+    "group_a": "Grupo A (Líderes)",
+    "group_b": "Grupo B (Altcoins)",
+}
+
+
+def _c(text: str, color: str) -> str:
+    return f"{color}{text}{_RESET}" if _USE_COLOR else text
+
+
+def _short_price(val: float) -> str:
+    if val >= 1000:
+        return f"{val:,.2f}"
+    if val >= 1:
+        return f"{val:.4f}".rstrip("0").rstrip(".")
+    return f"{val:.5f}".rstrip("0").rstrip(".")
+
+
+def _short_group(gid: str) -> str:
+    return _GROUP_LABELS.get(gid, gid)
 
 
 def _default_android_or_data_dir(settings: Settings) -> Path:
@@ -109,52 +152,96 @@ def run_headless_worker(
     init_bal = float(balance) if balance is not None else ui_prefs.effective_paper_balance()
     use_risk = float(risk_pct) if risk_pct is not None else ui_prefs.paper_risk_per_trade_pct
 
-    print(
-        f"[WORKER] Trader Headless 24/7 · {market.value.upper()} {active_symbol} {timeframe} "
-        f"| Pool: {pool_clean} | Paper: ${init_bal:,.2f} (riesgo {use_risk:.1f}%)",
-        flush=True,
-    )
-
     bus = InMemoryEventBus()
     repo = SqliteStorageRepository(settings.storage.db_path)
     signal_logger = JsonlSignalLogger(settings.storage.signals_log_path)
     brain_sync = BrainSyncService(repo)
     bus.subscribe(object, signal_logger)
 
+    paper_ref: list[PaperTrader | None] = [None]
+    shadow_ref: list[ShadowTracker | None] = [None]
+    chartist_ref: list[ChartistAssistantService | None] = [None]
+    current_gid = [ui_prefs.active_group_for(market.value)]
+    last_prep_print: dict[tuple[str, str], float] = {}
+
     def _print_event(ev: object) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
+        ts_short = ts[:5]
         if isinstance(ev, FeedStatusChanged):
-            print(f"[{ts}] [FEED] {ev.status.value.upper()} {ev.detail}", flush=True)
+            st_u = ev.status.value.upper()
+            if st_u == "CONNECTED":
+                print(
+                    _c(f"● {ts_short} CONECTADO · {ev.detail}", _GREEN + _BOLD),
+                    flush=True,
+                )
+            elif st_u == "CONNECTING":
+                print(_c(f"◌ {ts_short} Conectando · {ev.detail}...", _DIM), flush=True)
+            elif st_u == "STOPPED":
+                print(_c(f"■ {ts_short} {ev.detail}", _DIM), flush=True)
+            else:
+                print(_c(f"▲ {ts_short} FEED {st_u} · {ev.detail}", _AMBER), flush=True)
         elif isinstance(ev, CandleUpdated) and ev.candle.is_closed:
             c = ev.candle
-            p_bal = paper.balance if paper_ref[0] is not None else init_bal
-            p_open = len(paper.open_positions) if paper_ref[0] is not None else 0
+            p_bal = paper_ref[0].balance if paper_ref[0] is not None else init_bal
+            p_open = len(paper_ref[0].open_positions) if paper_ref[0] is not None else 0
             sh_open = shadow_ref[0].open_count() if shadow_ref[0] is not None else 0
+            ch_val = (
+                len(chartist_ref[0]._validated_names_for(c.market, c.timeframe))
+                if chartist_ref[0] is not None
+                else 0
+            )
             print(
-                f"[{ts}] [VELA] {c.symbol} {c.timeframe} cierre={c.close:g} | "
-                f"Playbook: {current_gid[0]} | Paper: ${p_bal:,.2f} ({p_open} abiertas, {sh_open} sombras)",
+                "\n"
+                + _c(f"── {ts_short} · {c.symbol} {c.timeframe} ──────────────────", _CYAN)
+                + f"\n  Precio:   {_c(_short_price(c.close), _BOLD)}  |  {_short_group(current_gid[0])}"
+                + f"\n  Paper:    {_c(f'${p_bal:,.2f}', _GREEN)}  |  Abiertas: {p_open}  |  Sombras: {sh_open}"
+                + f"\n  Auxiliar: {ch_val}/10 validados · vigilando",
                 flush=True,
             )
         elif isinstance(ev, SignalPreparing):
             s = ev.signal
-            side_t = "COMPRA" if (s.side and s.side.value == "buy") else "VENTA"
+            side_t = "COMPRA" if s.side is Side.BUY else "VENTA"
+            now_m = time.monotonic()
+            pkey = (s.symbol.upper(), side_t)
+            # Evitar spam en pantalla si 3/4 parpadea varios segundos seguidos
+            if (now_m - last_prep_print.get(pkey, 0.0)) < 60.0:
+                return
+            last_prep_print[pkey] = now_m
+            side_col = _GREEN if s.side is Side.BUY else _RED
             print(
-                f"[{ts}] [CASI LISTO {s.confluences}/{s.max_confluences}] "
-                f"{s.symbol} {s.timeframe} {side_t} @ {s.price:g} ({s.reason})",
+                "\n"
+                + _c(f"⚡ {ts_short} CASI LISTO ({s.confluences}/{s.max_confluences}) · ", _AMBER + _BOLD)
+                + _c(side_t, side_col + _BOLD)
+                + f"\n   {s.symbol} {s.timeframe} @ {_short_price(s.price)}"
+                + f"\n   {_c(s.reason, _DIM)}",
                 flush=True,
             )
         elif isinstance(ev, SignalConfirmed):
             s = ev.signal
-            side_t = "COMPRA" if (s.side and s.side.value == "buy") else "VENTA"
-            print(f"[{ts}] [4/4] {s.symbol} {s.timeframe} {side_t} @ {s.price:g}", flush=True)
-        elif isinstance(ev, PaperTradeClosed):
-            tr = ev.trade
+            is_buy = s.side is Side.BUY
+            side_t = "COMPRA" if is_buy else "VENTA"
+            ico = "🟢" if is_buy else "🔴"
+            col = _GREEN if is_buy else _RED
             print(
-                f"[{ts}] [PAPER CERRADO] {tr.symbol} {tr.side.value.upper()} "
-                f"{(tr.r_multiple or 0.0):+.2f}R | Balance: ${ev.balance:,.2f}",
+                "\n"
+                + _c(f"{ico} {ts_short} SEÑAL 4/4 CONFIRMADA · {side_t}", col + _BOLD)
+                + f"\n   {s.symbol} {s.timeframe} @ {_short_price(s.price)}"
+                + f"\n   {_c(s.reason, _DIM)}",
                 flush=True,
             )
-            # Persistir balance acumulado
+        elif isinstance(ev, PaperTradeClosed):
+            tr = ev.trade
+            r_v = tr.r_multiple or 0.0
+            win = r_v > 0.0
+            ico = "✅" if win else "❌"
+            col = _GREEN if win else _RED
+            side_t = "COMPRA" if tr.side is Side.BUY else "VENTA"
+            print(
+                "\n"
+                + _c(f"{ico} {ts_short} PAPER CERRADO · {tr.symbol} {side_t}", col + _BOLD)
+                + f"\n   Resultado: {_c(f'{r_v:+.2f}R', col + _BOLD)}  |  Balance: {_c(f'${ev.balance:,.2f}', _BOLD)}",
+                flush=True,
+            )
             from dataclasses import replace as _dc_replace
 
             cur_p = load_ui_preferences(settings.storage.ui_preferences_path)
@@ -163,28 +250,54 @@ def run_headless_worker(
                 settings.storage.ui_preferences_path,
             )
         elif isinstance(ev, AutoPilotGroupSwitched):
-            print(f"[{ts}] [AUTO CAMBIO] {ev.new_group_name} — {ev.reason}", flush=True)
-        elif isinstance(ev, AutoPilotAssetSwitched):
-            print(f"[{ts}] [AUTO PAR] {ev.previous_symbol} → {ev.new_symbol} — {ev.reason}", flush=True)
-        elif isinstance(ev, AutoPilotSignalSkipped):
-            print(f"[{ts}] [AUTO OMITIDA] {ev.reason}", flush=True)
-        elif isinstance(ev, AutoPilotStateChanged):
-            st = "FRENADO" if ev.braked else ("ACTIVO" if ev.enabled else "OFF")
-            print(f"[{ts}] [AUTO {st}] {ev.reason}", flush=True)
-        elif isinstance(ev, ChartistNotice) and ev.kind in ("shadow", "advisory", "promoted", "demoted", "executed", "blocked"):
-            print(f"[{ts}] {ev.message}", flush=True)
-        elif isinstance(ev, ShadowTradeResolved):
-            sh = ev.shadow_trade
             print(
-                f"[{ts}] [SOMBRA] {getattr(sh, 'symbol', '')} {getattr(sh, 'strategy_group_id', '')} "
-                f"→ {getattr(sh, 'hit_level', '')} ({(getattr(sh, 'r_multiple', 0.0) or 0.0):+.2f}R)",
+                "\n"
+                + _c(f"🔄 {ts_short} AUTO CAMBIO → {ev.new_group_name}", _CYAN + _BOLD)
+                + f"\n   {_c(ev.reason, _DIM)}",
                 flush=True,
             )
-
-    paper_ref: list[PaperTrader | None] = [None]
-    shadow_ref: list[ShadowTracker | None] = [None]
-    current_gid = [ui_prefs.active_group_for(market.value)]
-    bus.subscribe(object, _print_event)
+        elif isinstance(ev, AutoPilotAssetSwitched):
+            print(
+                "\n"
+                + _c(f"🔄 {ts_short} AUTO PAR · {ev.previous_symbol} → {ev.new_symbol}", _CYAN + _BOLD)
+                + f"\n   {_c(ev.reason, _DIM)}",
+                flush=True,
+            )
+        elif isinstance(ev, AutoPilotSignalSkipped):
+            print(
+                _c(f"⊘ {ts_short} OMITIDA: ", _AMBER) + ev.reason,
+                flush=True,
+            )
+        elif isinstance(ev, AutoPilotStateChanged):
+            if ev.braked:
+                print(_c(f"⚠ {ts_short} AUTO FRENADO · {ev.reason}", _RED + _BOLD), flush=True)
+            elif not ev.enabled:
+                print(_c(f"■ {ts_short} AUTO OFF · {ev.reason}", _DIM), flush=True)
+        elif isinstance(ev, ChartistNotice):
+            if ev.kind == "advisory":
+                print(_c(f"★ {ts_short} {ev.message}", _GREEN + _BOLD), flush=True)
+            elif ev.kind == "executed":
+                print(_c(f"★ {ts_short} {ev.message}", _GREEN + _BOLD), flush=True)
+            elif ev.kind == "promoted":
+                print(_c(f"↑ {ts_short} {ev.message}", _GREEN), flush=True)
+            elif ev.kind == "demoted":
+                print(_c(f"↓ {ts_short} {ev.message}", _AMBER), flush=True)
+            elif ev.kind == "shadow":
+                clean_msg = ev.message.replace("[Auxiliar Chartista] ", "")
+                print(_c(f"👁 {ts_short} Auxiliar (Sombra): ", _BLUE) + clean_msg, flush=True)
+            elif ev.kind == "blocked":
+                clean_msg = ev.message.replace("[Auxiliar Chartista] ", "")
+                print(_c(f"⊘ {ts_short} Auxiliar: ", _DIM) + clean_msg, flush=True)
+        elif isinstance(ev, ShadowTradeResolved):
+            sh = ev.shadow_trade
+            r_v = getattr(sh, "r_multiple", 0.0) or 0.0
+            col = _GREEN if r_v > 0 else _RED
+            hit = getattr(sh, "hit_level", "")
+            print(
+                _c(f"👁 {ts_short} Sombra {hit} ({r_v:+.2f}R) · ", col)
+                + f"{getattr(sh, 'symbol', '')} {getattr(sh, 'strategy_group_id', '')}",
+                flush=True,
+            )
 
     journal = JournalService(
         repo=repo,
@@ -312,8 +425,8 @@ def run_headless_worker(
                     with state_lock:
                         pending_switch_sym[0] = dec.target_symbol.upper()
                 else:
-                    ts_now = datetime.now().strftime("%H:%M:%S")
-                    print(f"[{ts_now}] [AUTO PAR] Mantiene {cur_s} — {dec.reason}", flush=True)
+                    ts_now = datetime.now().strftime("%H:%M")
+                    print(_c(f"◌ {ts_now} AUTO PAR · mantiene {cur_s} ({dec.reason})", _DIM), flush=True)
             except Exception as exc:
                 logging.getLogger("trader").warning("Worker asset scan error: %s", exc)
             finally:
@@ -359,6 +472,7 @@ def run_headless_worker(
         enabled=ui_prefs.chartist_assistant_enabled,
         allow_execution=ui_prefs.chartist_assistant_allow_execution,
     )
+    chartist_ref[0] = chartist
     chartist.update_settings(
         enabled=ui_prefs.chartist_assistant_enabled,
         allow_execution=ui_prefs.chartist_assistant_allow_execution,
@@ -368,6 +482,34 @@ def run_headless_worker(
     autopilot.set_chartist_advisory_provider(chartist.get_active_advisory)
     bus.subscribe(object, chartist.handle)
 
+    # Pre-evaluar ciclo de vida del Auxiliar para mostrar el resumen exacto en el encabezado
+    from trader.domain.analysis.chartist import CHARTIST_PATTERN_IDS
+
+    for _pid in CHARTIST_PATTERN_IDS:
+        chartist.evaluate_pattern_lifecycle(market, timeframe, _pid, symbol_for_notice=active_symbol)
+    val_names = chartist._validated_names_for(market, timeframe)
+    val_summary = (
+        f"{len(val_names)}/{len(CHARTIST_PATTERN_IDS)} ({', '.join(n.split('(')[0].strip() for n in val_names[:2])})"
+        if val_names
+        else f"0/{len(CHARTIST_PATTERN_IDS)} (cuarentena Sombra)"
+    )
+    print(
+        "\n"
+        + _c("══════════════════════════════════════════", _CYAN)
+        + "\n"
+        + _c("  TRADER 24/7 · MODO AUTÓNOMO (PAPER)", _CYAN + _BOLD)
+        + "\n"
+        + _c("──────────────────────────────────────────", _DIM)
+        + f"\n  Par:      {_c(f'{active_symbol} ({timeframe})', _BOLD)} · {_POOL_LABELS.get(pool_clean, pool_clean)}"
+        + f"\n  Capital:  {_c(f'${init_bal:,.2f}', _GREEN)} (Riesgo {use_risk:.1f}% · {ui_prefs.paper_max_leverage:g}×)"
+        + f"\n  Auxiliar: {_c(val_summary, _GREEN if val_names else _AMBER)}"
+        + f"\n  Estado:   {_c('AUTO ACTIVO', _GREEN + _BOLD)} · Respaldo c/{auto_export_hours:g}h"
+        + "\n"
+        + _c("══════════════════════════════════════════\n", _CYAN),
+        flush=True,
+    )
+
+    bus.subscribe(object, _print_event)
     autopilot.set_enabled(True, reason="Worker 24/7 iniciado en modo Auto (Solo Paper).")
 
     poller = OpenPositionsPricePoller(
@@ -391,8 +533,8 @@ def run_headless_worker(
             try:
                 res = brain_sync.export_brain(out_file)
                 print(
-                    f"[EXPORT AUTO] {res.path} ({res.trades_exported} ops, "
-                    f"{res.shadows_exported} sombras, {res.insights_exported} fichas)",
+                    _c(f"💾 Respaldo guardado: {res.path.name}", _CYAN)
+                    + f" ({res.trades_exported} ops · {res.shadows_exported} sombras · {res.insights_exported} fichas)",
                     flush=True,
                 )
             except Exception as exc:
