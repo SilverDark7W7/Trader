@@ -4,15 +4,14 @@ set -e
 echo "=== Instalador Trader Headless 24/7 para Android (Termux) ==="
 echo "[1/4] Actualizando paquetes de Termux..."
 pkg update -y
-pkg install -y python git rust clang
+pkg install -y python python-pip git rust clang
 
 echo "[2/4] Activando acceso a carpeta Descargas (acepta el permiso en pantalla si aparece)..."
 termux-setup-storage || true
 
 echo "[3/4] Instalando dependencias ligeras del motor (sin PySide6 ni gráficos)..."
-pip install --upgrade pip
-pip install websockets pyyaml orjson
-pip install --no-deps -e .
+pip install websockets pyyaml orjson hatchling
+pip install --no-deps --no-build-isolation -e .
 
 echo "[4/4] Activando wake-lock para evitar que Android duerma el proceso..."
 termux-wake-lock || true
