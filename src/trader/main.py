@@ -43,7 +43,6 @@ from trader.domain.events import (
 from trader.domain.models import Candle, LatencyStatus, MarketType, Side
 from trader.domain.latency import LatencyTracker
 from trader.logging_setup import run_startup_diagnostics, setup_rotating_logging
-from trader.profiler import run_end_to_end_profile
 from trader.runtime import detect_event_loop_name, run_async
 
 
@@ -713,6 +712,8 @@ def _cmd_study(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def _cmd_profile(settings: Settings, args: argparse.Namespace) -> int:
+    from trader.profiler import run_end_to_end_profile
+
     iters = max(200, int(args.iterations))
     rep = run_end_to_end_profile(iterations=iters, params=engine_params_from(settings))
     print(f"Perfilado extremo a extremo ({rep.iterations} iteraciones)")
