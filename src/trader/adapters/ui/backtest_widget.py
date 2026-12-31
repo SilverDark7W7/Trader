@@ -402,6 +402,29 @@ class BacktestWidget(QWidget):
         if idx == 2:
             self.refresh_learning_panel()
 
+    def run_startup_maintenance(self) -> None:
+        """Lanza al abrir la app los 3 procesos en segundo plano sin congelar la UI:
+        1) Comparar los 5 grupos (hilo daemon)
+        2) Auto-Estudio Walk-Forward (subproceso spawn prioridad baja)
+        3) Recalibración Walk-Forward de la Membrana (subproceso spawn prioridad baja)
+        """
+        if not self._running:
+            self.run_comparison()
+        QTimer.singleShot(1500, self._auto_start_self_study)
+        QTimer.singleShot(3000, self._auto_start_recalibration)
+
+    def _auto_start_self_study(self) -> None:
+        if self._study_service is not None and (
+            self._study_handle is None or not self._study_handle.is_running
+        ):
+            self.start_self_study()
+
+    def _auto_start_recalibration(self) -> None:
+        if self._learning_service is not None and (
+            self._train_handle is None or not self._train_handle.is_running
+        ):
+            self.start_recalibration()
+
     def run_comparison(self) -> None:
         if self._running:
             return

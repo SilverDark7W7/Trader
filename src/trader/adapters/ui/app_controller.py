@@ -1345,6 +1345,9 @@ def run_desktop_ui(
 
     if not overlay_only:
         dashboard.show()
+        if enable_feed and auto_close_s is None:
+            # Al abrir la app: lanzar en segundo plano (sin bloquear UI) Comparativa 5 grupos + Auto-Estudio + Recalibrar
+            QTimer.singleShot(2500, backtest_widget.run_startup_maintenance)
     if overlay_only or ui_prefs.show_overlay_on_start:
         overlay.show()
     else:

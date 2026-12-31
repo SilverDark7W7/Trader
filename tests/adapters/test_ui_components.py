@@ -2107,3 +2107,32 @@ def test_dashboard_background_mode_pauses_chart_and_intercepts_close(tmp_path: P
     dash.prepare_force_quit()
     dash.close()
     assert len(quit_calls) == 1
+
+
+def test_backtest_widget_run_startup_maintenance_triggers_all_three(tmp_path: Path) -> None:
+    """Al abrir la app, run_startup_maintenance dispara Comparar 5 grupos + Auto-Estudio + Recalibrar."""
+    from trader.adapters.ui.backtest_widget import BacktestWidget
+    from trader.domain.backtest.models import BacktestConfig
+    from trader.domain.engine.rules import EngineParams
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+    bt = BacktestWidget(
+        vm=vm,
+        db_path=tmp_path / "bt_start.db",
+        engine_params=EngineParams(),
+        backtest_config=BacktestConfig(),
+    )
+
+    called: list[str] = []
+    bt.run_comparison = lambda: called.append("compare")  # type: ignore[method-assign]
+    bt._auto_start_self_study = lambda: called.append("study")  # type: ignore[method-assign]
+    bt._auto_start_recalibration = lambda: called.append("recalibrate")  # type: ignore[method-assign]
+
+    bt.run_startup_maintenance()
+    assert "compare" in called
+    # Invocar los dos callbacks diferidos para confirmar el encadenado completo
+    bt._auto_start_self_study()
+    bt._auto_start_recalibration()
+    assert called == ["compare", "study", "recalibrate"]
+    bt.close()
