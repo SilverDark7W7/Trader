@@ -10,8 +10,6 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-import numpy as np
-
 from trader import __version__
 from trader.adapters.feeds.binance import TIMEFRAME_MS, BinanceFeed, FeedError, wall_clock_ms
 from trader.adapters.feeds.factory import create_market_feed
@@ -328,6 +326,8 @@ def _cmd_live(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def _cmd_bench(settings: Settings, args: argparse.Namespace) -> int:
+    import numpy as np
+
     total_candles = max(201, int(args.candles))
     intrabar_steps = max(0, int(args.intrabar))
     warmup_count = 200
@@ -883,7 +883,97 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--symbol", default=None, help="Par (ej. BTCUSDT o EURUSD).")
     train.add_argument("--timeframe", default="15m", help="Temporalidad (ej. 5m, 15m, 1h).")
     train.add_argument("--min-samples", type=int, default=20, help="Mínimo de operaciones cerradas.")
+
+    worker = sub.add_parser(
+        "worker",
+        help="Corre Trader 24/7 sin pantalla (Android Termux / Linux) en modo Auto (Solo Paper) + Auxiliar.",
+    )
+    worker.add_argument("--market", choices=["crypto", "forex"], default="crypto", help="Mercado.")
+    worker.add_argument("--symbol", default=None, help="Par inicial (ej. AVAXUSDT).")
+    worker.add_argument("--timeframe", default="15m", help="Temporalidad fija (recomendado: 15m o 1h).")
+    worker.add_argument(
+        "--pool",
+        choices=["all", "group_a", "group_b"],
+        default="group_b",
+        help="Bloque de criptos para AUTO PAR (default: group_b para no repetir tu PC principal).",
+    )
+    worker.add_argument("--balance", type=float, default=None, help="Capital virtual Paper inicial.")
+    worker.add_argument("--risk-pct", type=float, default=None, help="Riesgo por operación (%%).")
+    worker.add_argument(
+        "--auto-export-hours",
+        type=float,
+        default=6.0,
+        help="Exporta respaldo automático del cerebro .json cada N horas (0=solo al salir).",
+    )
+    worker.add_argument("--duration", type=float, default=None, help="Duración opcional en segundos.")
+
+    bexp = sub.add_parser(
+        "brain-export",
+        help="Exporta el cerebro adaptativo (.json) para compartirlo entre PC y móvil.",
+    )
+    bexp.add_argument("--out", default=None, help="Ruta destino .json (default: Descargas en Android o data/).")
+
+    bimp = sub.add_parser(
+        "brain-import",
+        help="Importa y fusiona un archivo .json del cerebro (deduplicado y recalibrado).",
+    )
+    bimp.add_argument("path", help="Ruta al archivo trader_brain_*.json.")
     return parser
+
+
+def _cmd_worker(settings: Settings, args: argparse.Namespace) -> int:
+    from trader.headless_worker import run_headless_worker
+
+    setup_rotating_logging(settings.storage.logs_dir)
+    return run_headless_worker(
+        settings=settings,
+        engine_params=engine_params_from(settings),
+        market=MarketType(args.market or "crypto"),
+        symbol=args.symbol,
+        timeframe=args.timeframe,
+        asset_pool=args.pool,
+        balance=args.balance,
+        risk_pct=args.risk_pct,
+        auto_export_hours=float(args.auto_export_hours),
+        duration_s=args.duration,
+    )
+
+
+def _cmd_brain_export(settings: Settings, args: argparse.Namespace) -> int:
+    from trader.application.brain_sync_service import BrainSyncService
+    from trader.headless_worker import _default_android_or_data_dir
+
+    if args.out:
+        out_path = Path(args.out).expanduser()
+    else:
+        fname = f"trader_brain_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
+        out_path = _default_android_or_data_dir(settings) / fname
+    with SqliteStorageRepository(settings.storage.db_path) as repo:
+        res = BrainSyncService(repo).export_brain(out_path)
+    print(
+        f"✓ Cerebro exportado a: {res.path}\n"
+        f"  Operaciones: {res.trades_exported} | Sombras: {res.shadows_exported} | "
+        f"Autopsias: {res.autopsies_exported} | Fichas Auto-Estudio: {res.insights_exported}"
+    )
+    return 0
+
+
+def _cmd_brain_import(settings: Settings, args: argparse.Namespace) -> int:
+    from trader.application.brain_sync_service import BrainSyncService
+
+    in_path = Path(args.path).expanduser()
+    if not in_path.exists():
+        print(f"Error: no se encontró el archivo {in_path}")
+        return 1
+    with SqliteStorageRepository(settings.storage.db_path) as repo:
+        res = BrainSyncService(repo).import_brain(in_path)
+    print(
+        f"✓ Cerebro fusionado desde: {res.path}\n"
+        f"  +{res.trades_added} ops ({res.trades_skipped} duplicadas omitidas) | "
+        f"+{res.shadows_added} sombras ({res.shadows_skipped} dup.) | "
+        f"+{res.insights_merged} fichas | {res.buckets_rebuilt} buckets Bayesianos recalculados"
+    )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None, config_path: Path | None = None) -> int:
@@ -905,6 +995,12 @@ def main(argv: Sequence[str] | None = None, config_path: Path | None = None) -> 
         return _cmd_profile(settings, args)
     if args.command == "ui":
         return _cmd_ui(settings, args)
+    if args.command == "worker":
+        return _cmd_worker(settings, args)
+    if args.command == "brain-export":
+        return _cmd_brain_export(settings, args)
+    if args.command == "brain-import":
+        return _cmd_brain_import(settings, args)
     return _cmd_info(settings)
 
 
