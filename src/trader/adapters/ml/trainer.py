@@ -22,6 +22,7 @@ from trader.domain.learning.models import (
     TrainingOutcome,
     TrainingSample,
 )
+from trader.domain.learning.overlap import collapse_overlapping_events
 from trader.domain.models import MarketType, Side
 
 
@@ -121,7 +122,21 @@ def train_walk_forward_logistic(
     """
     sym = symbol.upper()
     ts = now or datetime.now(tz=UTC)
-    ordered = sorted(samples, key=lambda s: s.timestamp_iso)
+    filtered_samples = [s for s in samples if abs(float(s.r_multiple)) <= 10.0]
+    if any(s.resolved_at_iso for s in filtered_samples):
+        def _parse_ts(raw: str) -> datetime:
+            dt = datetime.fromisoformat(raw)
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+        filtered_samples = collapse_overlapping_events(
+            filtered_samples,
+            key_fn=lambda s: (s.features.symbol.upper(), s.features.timeframe, s.features.side.value),
+            opened_at_fn=lambda s: _parse_ts(s.timestamp_iso),
+            resolved_at_fn=lambda s: _parse_ts(s.resolved_at_iso) if s.resolved_at_iso else None,
+            priority_fn=lambda s: 1 if s.is_shadow else 0,
+            id_fn=lambda s: s.sample_id or s.timestamp_iso,
+        )
+    ordered = sorted(filtered_samples, key=lambda s: s.timestamp_iso)
     if len(ordered) < min_total_samples:
         return TrainingOutcome(
             symbol=sym,
@@ -289,7 +304,7 @@ def _load_training_samples_readonly(
                     """
                     SELECT market, symbol, timeframe, side, opened_at, entry_price, stop_loss, take_profit,
                            r_multiple, indicators_json, strategy_group_id, regime, adx, atr_pct,
-                           mtf_aligned, session, has_real_volume
+                           mtf_aligned, session, has_real_volume, closed_at, trade_id
                     FROM trades
                     WHERE LOWER(market) = ? AND timeframe = ? AND closed_at IS NOT NULL
                       AND r_multiple IS NOT NULL AND origin NOT IN ('gym')
@@ -302,7 +317,7 @@ def _load_training_samples_readonly(
                     """
                     SELECT market, symbol, timeframe, side, opened_at, entry_price, stop_loss, take_profit,
                            r_multiple, indicators_json, strategy_group_id, regime, adx, atr_pct,
-                           mtf_aligned, session, has_real_volume
+                           mtf_aligned, session, has_real_volume, closed_at, trade_id
                     FROM trades
                     WHERE symbol = ? AND timeframe = ? AND closed_at IS NOT NULL
                       AND r_multiple IS NOT NULL AND origin NOT IN ('gym')
@@ -312,6 +327,9 @@ def _load_training_samples_readonly(
                 ).fetchall()
 
             for r in rows:
+                r_mult = float(r[8])
+                if abs(r_mult) > 10.0:
+                    continue
                 ind = orjson.loads(str(r[9])) if r[9] else {}
                 entry = float(r[5])
                 sl = float(r[6])
@@ -319,7 +337,6 @@ def _load_training_samples_readonly(
                 orig_sl = float(ind.get("original_sl", sl))
                 risk = abs(entry - orig_sl)
                 rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
-                r_mult = float(r[8])
                 feat = SignalFeatures(
                     symbol=str(r[1]),
                     timeframe=str(r[2]),
@@ -346,6 +363,9 @@ def _load_training_samples_readonly(
                         features=feat,
                         won_tp=1 if r_mult > 0.0 else 0,
                         r_multiple=r_mult,
+                        resolved_at_iso=str(r[17] or ""),
+                        sample_id=str(r[18] or ""),
+                        is_shadow=False,
                     )
                 )
 
@@ -359,7 +379,7 @@ def _load_training_samples_readonly(
                         """
                         SELECT symbol, timeframe, strategy_group_id, side, opened_at,
                                entry_price, stop_loss, take_profit, r_multiple, regime,
-                               session, mtf_aligned
+                               session, mtf_aligned, resolved_at, shadow_id
                         FROM shadow_trades
                         WHERE timeframe = ? AND resolved_at IS NOT NULL
                           AND r_multiple IS NOT NULL
@@ -372,7 +392,7 @@ def _load_training_samples_readonly(
                         """
                         SELECT symbol, timeframe, strategy_group_id, side, opened_at,
                                entry_price, stop_loss, take_profit, r_multiple, regime,
-                               session, mtf_aligned
+                               session, mtf_aligned, resolved_at, shadow_id
                         FROM shadow_trades
                         WHERE symbol = ? AND timeframe = ? AND resolved_at IS NOT NULL
                           AND r_multiple IS NOT NULL
@@ -384,10 +404,12 @@ def _load_training_samples_readonly(
                     sh_sym = str(r[0])
                     if by_market_pool and _infer_market_value(sh_sym, None) != mkt_val:
                         continue
+                    r_mult = float(r[8])
+                    if abs(r_mult) > 10.0:
+                        continue
                     entry, sl, tp = float(r[5]), float(r[6]), float(r[7])
                     risk = abs(entry - sl)
                     rr = (abs(tp - entry) / risk) if risk > 1e-9 else 2.0
-                    r_mult = float(r[8])
                     feat = SignalFeatures(
                         symbol=sh_sym,
                         timeframe=str(r[1]),
@@ -408,9 +430,25 @@ def _load_training_samples_readonly(
                             features=feat,
                             won_tp=1 if r_mult > 0.0 else 0,
                             r_multiple=r_mult,
+                            resolved_at_iso=str(r[12] or ""),
+                            sample_id=str(r[13] or ""),
+                            is_shadow=True,
                         )
                     )
-            return out
+
+            # Colapsar eventos físicos solapados `(symbol, timeframe, side)` antes de evaluar tamaño de muestra
+            def _parse_iso(raw: str) -> datetime:
+                dt = datetime.fromisoformat(raw)
+                return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+            return collapse_overlapping_events(
+                out,
+                key_fn=lambda s: (s.features.symbol.upper(), s.features.timeframe, s.features.side.value),
+                opened_at_fn=lambda s: _parse_iso(s.timestamp_iso),
+                resolved_at_fn=lambda s: _parse_iso(s.resolved_at_iso) if s.resolved_at_iso else None,
+                priority_fn=lambda s: 1 if s.is_shadow else 0,
+                id_fn=lambda s: s.sample_id or s.timestamp_iso,
+            )
 
         samples = _query_samples(by_market_pool=False)
         if len(samples) < min_total_samples:

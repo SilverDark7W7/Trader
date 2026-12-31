@@ -220,6 +220,9 @@ class TrainingSample:
     features: SignalFeatures
     won_tp: int  # 1 si cerró en positivo / TP, 0 si pérdida / SL
     r_multiple: float
+    resolved_at_iso: str = ""
+    sample_id: str = ""
+    is_shadow: bool = False
 
 
 @dataclass(frozen=True, slots=True)

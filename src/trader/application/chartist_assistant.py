@@ -38,6 +38,7 @@ from trader.domain.learning.chartist_lifecycle import (
     evaluate_directional_edge,
 )
 from trader.domain.learning.models import DriftStatus, SignalFeatures
+from trader.domain.learning.overlap import collapse_shadow_trades
 from trader.domain.models import MarketType, Side
 from trader.ports.storage import StorageRepository
 
@@ -268,10 +269,13 @@ class ChartistAssistantService:
         side: Side,
     ) -> DirectionalPatternEdge:
         """Evalúa el historial neto separado para COMPRA vs VENTA de este patrón."""
-        shadows = self._repo.list_shadow_trades(
-            timeframe=timeframe,
-            resolved_only=True,
-            limit=250,
+        shadows = collapse_shadow_trades(
+            self._repo.list_shadow_trades(
+                timeframe=timeframe,
+                resolved_only=True,
+                limit=250,
+            ),
+            by_pattern=True,
         )
         side_rs: list[float] = []
         for sh in shadows:
@@ -385,10 +389,13 @@ class ChartistAssistantService:
     ) -> tuple[int, float, float, tuple[float, ...], str]:
         """Reúne evidencia neta real del patrón (Auto-Estudio + Shadow + Paper) en (market, timeframe)."""
         # 1) Cierres netos en ShadowTracker de este patrón en esta temporalidad
-        shadows = self._repo.list_shadow_trades(
-            timeframe=timeframe,
-            resolved_only=True,
-            limit=250,
+        shadows = collapse_shadow_trades(
+            self._repo.list_shadow_trades(
+                timeframe=timeframe,
+                resolved_only=True,
+                limit=250,
+            ),
+            by_pattern=True,
         )
         pattern_shadow_rs: list[float] = []
         for sh in shadows:

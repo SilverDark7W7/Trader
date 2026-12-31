@@ -818,10 +818,12 @@ def test_high_confidence_chartist_advisory_notifies_learning_and_autopilot(tmp_p
         learning.set_chartist_advisory_provider(ch.get_active_advisory)
         auto.set_chartist_advisory_provider(ch.get_active_advisory)
 
-        # Sembrar 24 cierres BUY con alta tasa de acierto (75% WR, +1.2R promedio)
+        # Sembrar 24 cierres BUY no solapados con alta tasa de acierto (75% WR, +1.2R promedio)
         now = datetime.now(tz=UTC)
         for i in range(24):
             win = i < 18
+            ts_open = now - timedelta(hours=24 - i)
+            ts_close = ts_open + timedelta(minutes=30)
             repo.save_shadow_trade(
                 ShadowTrade(
                     shadow_id=f"adv-buy-{i}",
@@ -834,8 +836,8 @@ def test_high_confidence_chartist_advisory_notifies_learning_and_autopilot(tmp_p
                     take_profit=102.0,
                     probability_tp=0.72,
                     rejection_reason="test",
-                    opened_at=now,
-                    resolved_at=now,
+                    opened_at=ts_open,
+                    resolved_at=ts_close,
                     hit_level="TP" if win else "SL",
                     r_multiple=1.8 if win else -1.0,
                 )

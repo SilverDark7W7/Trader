@@ -400,3 +400,196 @@ def test_autopilot_blocks_counter_mtf_in_trending_and_brain_ignores_extreme_outl
         assert exp.trades_exported == 0
         assert sync.rebuild_bayesian_stats_from_history() == 0
 
+
+def test_overlapping_shadows_collapse_in_pool_trainer_and_live_learning(tmp_path: Path) -> None:
+    """Señales solapadas del mismo (símbolo, TF, lado) NO inflan el pool compartido ni el Walk-Forward."""
+    from trader.adapters.ml.scorer import BayesianLogisticScorer
+    from trader.adapters.ml.trainer import SpawnTrainerRunner
+    from trader.application.learning_service import LearningService
+    from trader.domain.events import ShadowTradeResolved
+    from trader.domain.learning.overlap import summarize_shadow_events
+
+    db_path = tmp_path / "overlap_audit.db"
+    t0 = datetime(2026, 12, 31, 1, 44, 59, tzinfo=UTC)
+    t_close = datetime(2026, 12, 31, 14, 59, 59, tzinfo=UTC)
+
+    # 5 sombras solapadas del mismo movimiento bajista en AVAXUSDT 15m SELL
+    avax_cluster = [
+        ShadowTrade(
+            shadow_id="ov-avax-1",
+            symbol="AVAXUSDT",
+            timeframe="15m",
+            strategy_group_id="chartist_engulfing",
+            side=Side.SELL,
+            entry_price=5.77,
+            stop_loss=5.85,
+            take_profit=5.61,
+            probability_tp=0.55,
+            rejection_reason="cuarentena",
+            opened_at=t0,
+            resolved_at=t_close,
+            hit_level="TP",
+            r_multiple=1.90,
+            regime="trending",
+            session="ASIA",
+            mtf_aligned=True,
+        ),
+        ShadowTrade(
+            shadow_id="ov-avax-2",
+            symbol="AVAXUSDT",
+            timeframe="15m",
+            strategy_group_id="chartist_inside_breakout",
+            side=Side.SELL,
+            entry_price=5.77,
+            stop_loss=5.85,
+            take_profit=5.61,
+            probability_tp=0.55,
+            rejection_reason="cuarentena",
+            opened_at=t0,
+            resolved_at=t_close,
+            hit_level="TP",
+            r_multiple=1.90,
+            regime="trending",
+            session="ASIA",
+            mtf_aligned=True,
+        ),
+        ShadowTrade(
+            shadow_id="ov-avax-3",
+            symbol="AVAXUSDT",
+            timeframe="15m",
+            strategy_group_id="chartist_morning_evening_star",
+            side=Side.SELL,
+            entry_price=5.77,
+            stop_loss=5.85,
+            take_profit=5.61,
+            probability_tp=0.55,
+            rejection_reason="cuarentena",
+            opened_at=t0,
+            resolved_at=t_close,
+            hit_level="TP",
+            r_multiple=1.90,
+            regime="trending",
+            session="ASIA",
+            mtf_aligned=True,
+        ),
+        ShadowTrade(
+            shadow_id="ov-avax-4",
+            symbol="AVAXUSDT",
+            timeframe="15m",
+            strategy_group_id="chartist_engulfing",  # mismo patrón repetido dentro del mismo movimiento
+            side=Side.SELL,
+            entry_price=5.75,
+            stop_loss=5.83,
+            take_profit=5.59,
+            probability_tp=0.55,
+            rejection_reason="cuarentena",
+            opened_at=t0 + timedelta(minutes=90),
+            resolved_at=t_close,
+            hit_level="TP",
+            r_multiple=1.86,
+            regime="trending",
+            session="ASIA",
+            mtf_aligned=True,
+        ),
+        ShadowTrade(
+            shadow_id="ov-avax-5",
+            symbol="AVAXUSDT",
+            timeframe="15m",
+            strategy_group_id="chartist_triangle_breakout",
+            side=Side.SELL,
+            entry_price=5.75,
+            stop_loss=5.83,
+            take_profit=5.59,
+            probability_tp=0.55,
+            rejection_reason="cuarentena",
+            opened_at=t0 + timedelta(minutes=90),
+            resolved_at=t_close,
+            hit_level="TP",
+            r_multiple=1.89,
+            regime="trending",
+            session="ASIA",
+            mtf_aligned=True,
+        ),
+    ]
+
+    summary = summarize_shadow_events(avax_cluster)
+    assert summary.raw_count == 5
+    assert summary.event_count == 1
+    assert summary.wins == 1
+    assert summary.total_r == 1.90
+
+    with SqliteStorageRepository(db_path) as repo:
+        for sh in avax_cluster:
+            repo.save_shadow_trade(sh)
+        # Añadir 16 sombras independientes en otra moneda (total crudo = 21 >= 20, pero físico = 1 + 16 = 17 < 20)
+        for i in range(16):
+            o_dt = t0 + timedelta(days=1, hours=i * 2)
+            r_dt = o_dt + timedelta(minutes=30)
+            repo.save_shadow_trade(
+                ShadowTrade(
+                    shadow_id=f"ind-btc-{i}",
+                    symbol="BTCUSDT",
+                    timeframe="15m",
+                    strategy_group_id="chartist_pinbar",
+                    side=Side.SELL,
+                    entry_price=50_000.0,
+                    stop_loss=50_200.0,
+                    take_profit=49_600.0,
+                    probability_tp=0.55,
+                    rejection_reason="cuarentena",
+                    opened_at=o_dt,
+                    resolved_at=r_dt,
+                    hit_level="TP" if i % 2 == 0 else "SL",
+                    r_multiple=1.80 if i % 2 == 0 else -1.15,
+                    regime="trending",
+                    session="NY",
+                    mtf_aligned=True,
+                )
+            )
+        repo.flush()
+
+        # 1) BrainSyncService reconstruye pool compartido con 17 eventos físicos (NO 21)
+        #    y por patrón en AVAXUSDT guarda 4 patrones distintos (engulfing colapsado de 2 -> 1)
+        sync = BrainSyncService(repo)
+        sync.rebuild_bayesian_stats_from_history()
+        repo.flush()
+
+        pool_buckets = repo.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
+        pool_total = sum(b.total for b in pool_buckets)
+        assert pool_total == 17.0
+
+        avax_buckets = repo.list_bayesian_buckets(symbol="AVAXUSDT", timeframe="15m")
+        avax_eng = [b for b in avax_buckets if b.strategy_group_id == "chartist_engulfing"]
+        assert len(avax_eng) == 1
+        assert avax_eng[0].total == 1.0  # 2 fires del mismo patrón en el mismo movimiento -> 1
+        assert sum(b.total for b in avax_buckets) == 4.0  # 4 patrones distintos evaluados 1 vez cada uno
+
+        # 2) Entrenador Walk-Forward colapsa el bloque AVAX (5 -> 1): solo 17 muestras < 20 -> RECHAZA
+        runner = SpawnTrainerRunner()
+        outcome = runner.run_sync(
+            db_path=db_path,
+            symbol="BTCUSDT",
+            timeframe="15m",
+            min_total_samples=20,
+            timeout_s=20.0,
+            market=MarketType.CRYPTO,
+        )
+        assert outcome.accepted is False
+        assert "17/20" in outcome.reason
+
+    # 3) En vivo (ShadowTradeResolved): LearningService usa update_bayesian_observation sin inflar el pool
+    db_live = tmp_path / "live_overlap.db"
+    with SqliteStorageRepository(db_live) as repo_live:
+        scorer = BayesianLogisticScorer(min_samples_calibrated=15)
+        learning = LearningService(repo=repo_live, scorer=scorer, db_path=db_live, market=MarketType.CRYPTO)
+        for sh in avax_cluster[:3]:  # 3 patrones distintos en la misma vela
+            repo_live.save_shadow_trade(sh)
+            repo_live.flush()
+            learning.handle(ShadowTradeResolved(shadow_trade=sh))
+        repo_live.flush()
+
+        live_pool = repo_live.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
+        assert sum(b.total for b in live_pool) == 1.0
+        live_pair = repo_live.list_bayesian_buckets(symbol="AVAXUSDT", timeframe="15m")
+        assert sum(b.total for b in live_pair) == 3.0
+

@@ -21,6 +21,7 @@ from trader.domain.learning.models import (
     TradeAutopsy,
     TuningProposal,
 )
+from trader.domain.learning.overlap import collapse_overlapping_events
 from trader.domain.models import MarketType, Side, TradeRecord
 from trader.ports.storage import StorageRepository
 
@@ -273,70 +274,131 @@ class BrainSyncService:
         )
 
     def rebuild_bayesian_stats_from_history(self) -> int:
-        """Recalcula de forma exacta e idempotente los buckets Bayesianos (par + pool de mercado)."""
+        """Recalcula de forma exacta e idempotente los buckets Bayesianos (par + pool sin solapamientos).
+
+        - Nivel 2 (por par y patrón): colapsa solapamientos dentro del mismo `(symbol, tf, side, strategy_group_id)`
+          para que cada patrón conserve su evaluación individual sin auto-inflarse en un mismo movimiento.
+        - Nivel 1 (pool compartido `__POOL_<MARKET>__`): colapsa solapamientos por evento físico
+          `(symbol, tf, side)` entre trades y sombras (priorizando trades reales/Paper en empates),
+          evitando que múltiples patrones en la misma vela/movimiento inflen el pool compartido.
+        """
+        if hasattr(self._repo, "clear_bayesian_buckets"):
+            self._repo.clear_bayesian_buckets()
+
         today = datetime.now(tz=UTC).date()
         all_trades = self._repo.list_trades_range(date(2020, 1, 1), today + timedelta(days=1))
         all_shadows = self._repo.list_shadow_trades(resolved_only=True, limit=10000)
 
-        acc: dict[tuple[str, str, str, str, str, str], list[float]] = {}
-
-        def _add(
-            symbol: str,
-            market: MarketType,
-            timeframe: str,
-            group_id: str,
-            regime: str,
-            mtf_aligned: bool | None,
-            session: str,
-            r_mult: float,
-        ) -> None:
-            win = 1.0 if r_mult > 0.0 else 0.0
-            loss = 0.0 if r_mult > 0.0 else 1.0
-            gid = group_id or "impulso_rapido"
-            reg = (regime or "unknown").lower()
-            mtf_k = _mtf_bucket_key(mtf_aligned)
-            sess = (session or "FUERA_SESION").upper()
-            pool_sym = f"__POOL_{market.value.upper()}__"
-            for target_sym in (symbol.upper(), pool_sym):
-                k = (target_sym, timeframe, gid, reg, mtf_k, sess)
-                cur = acc.get(k)
-                if cur is None:
-                    acc[k] = [win, loss, float(r_mult)]
-                else:
-                    cur[0] += win
-                    cur[1] += loss
-                    cur[2] += float(r_mult)
+        # (priority, id, symbol, market, tf, side, gid, regime, mtf, session, opened_at, resolved_at, r_mult)
+        obs: list[
+            tuple[
+                int,
+                str,
+                str,
+                MarketType,
+                str,
+                Side,
+                str,
+                str,
+                bool | None,
+                str,
+                datetime,
+                datetime,
+                float,
+            ]
+        ] = []
 
         for t in all_trades:
             if t.closed_at is None or t.r_multiple is None or abs(float(t.r_multiple)) > 10.0:
                 continue
             if normalize_origin(t.origin) in ("gym", "backtest", "self_study"):
                 continue
-            _add(
-                t.symbol,
-                t.market,
-                t.timeframe,
-                t.strategy_group_id,
-                t.regime,
-                t.mtf_aligned,
-                t.session,
-                float(t.r_multiple),
+            obs.append(
+                (
+                    0,
+                    t.trade_id,
+                    t.symbol.upper(),
+                    t.market,
+                    t.timeframe,
+                    t.side,
+                    t.strategy_group_id or "impulso_rapido",
+                    (t.regime or "unknown").lower(),
+                    t.mtf_aligned,
+                    (t.session or "FUERA_SESION").upper(),
+                    t.opened_at,
+                    t.closed_at,
+                    float(t.r_multiple),
+                )
             )
 
         for sh in all_shadows:
-            if sh.resolved_at is None or sh.r_multiple is None:
+            if sh.resolved_at is None or sh.r_multiple is None or abs(float(sh.r_multiple)) > 10.0:
                 continue
-            mkt = _infer_market_from_symbol(sh.symbol)
-            _add(
-                sh.symbol,
-                mkt,
-                sh.timeframe,
-                sh.strategy_group_id,
-                sh.regime,
-                sh.mtf_aligned,
-                sh.session,
-                float(sh.r_multiple),
+            obs.append(
+                (
+                    1,
+                    sh.shadow_id,
+                    sh.symbol.upper(),
+                    _infer_market_from_symbol(sh.symbol),
+                    sh.timeframe,
+                    sh.side,
+                    sh.strategy_group_id or "impulso_rapido",
+                    (sh.regime or "unknown").lower(),
+                    sh.mtf_aligned,
+                    (sh.session or "FUERA_SESION").upper(),
+                    sh.opened_at,
+                    sh.resolved_at,
+                    float(sh.r_multiple),
+                )
             )
+
+        acc: dict[tuple[str, str, str, str, str, str], list[float]] = {}
+
+        def _accum(
+            target_sym: str,
+            timeframe: str,
+            gid: str,
+            reg: str,
+            mtf_aligned: bool | None,
+            sess: str,
+            r_mult: float,
+        ) -> None:
+            win = 1.0 if r_mult > 0.0 else 0.0
+            loss = 0.0 if r_mult > 0.0 else 1.0
+            mtf_k = _mtf_bucket_key(mtf_aligned)
+            k = (target_sym, timeframe, gid, reg, mtf_k, sess)
+            cur = acc.get(k)
+            if cur is None:
+                acc[k] = [win, loss, float(r_mult)]
+            else:
+                cur[0] += win
+                cur[1] += loss
+                cur[2] += float(r_mult)
+
+        # Nivel 2 (par + patrón): colapsar solo solapamientos dentro del mismo patrón
+        per_pattern_obs = collapse_overlapping_events(
+            obs,
+            key_fn=lambda o: (o[2], o[4], o[5].value, o[6]),
+            opened_at_fn=lambda o: o[10],
+            resolved_at_fn=lambda o: o[11],
+            priority_fn=lambda o: o[0],
+            id_fn=lambda o: o[1],
+        )
+        for o in per_pattern_obs:
+            _accum(o[2], o[4], o[6], o[7], o[8], o[9], o[12])
+
+        # Nivel 1 (pool compartido por mercado): colapsar por evento físico (symbol, tf, side)
+        physical_obs = collapse_overlapping_events(
+            obs,
+            key_fn=lambda o: (o[2], o[4], o[5].value),
+            opened_at_fn=lambda o: o[10],
+            resolved_at_fn=lambda o: o[11],
+            priority_fn=lambda o: o[0],
+            id_fn=lambda o: o[1],
+        )
+        for o in physical_obs:
+            pool_sym = f"__POOL_{o[3].value.upper()}__"
+            _accum(pool_sym, o[4], o[6], o[7], o[8], o[9], o[12])
 
         now = datetime.now(tz=UTC)
         for (sym, tf, gid, reg, mtf_k, sess), (w, lo, tot_r) in acc.items():

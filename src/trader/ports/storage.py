@@ -138,6 +138,8 @@ class StorageRepository(CandleCache, Protocol):
 
     def save_bayesian_bucket(self, bucket: BayesianBucket) -> None: ...
 
+    def clear_bayesian_buckets(self) -> None: ...
+
     def list_bayesian_buckets(
         self,
         *,

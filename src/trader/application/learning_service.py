@@ -35,6 +35,7 @@ from trader.domain.learning.models import (
     TrainingOutcome,
     TuningProposal,
 )
+from trader.domain.learning.overlap import collapse_shadow_trades, intervals_overlap
 from trader.domain.learning.proposals import generate_tuning_proposals
 from trader.domain.models import MarketType, Side, SignalSnapshot, TradeRecord
 from trader.ports.scorer import SignalScorer
@@ -321,7 +322,12 @@ class LearningService:
             resolved_only=True,
             limit=100,
         )
-        shadow_rs = [float(s.r_multiple) for s in shadows if s.r_multiple is not None]
+        collapsed_shadows = collapse_shadow_trades(shadows, by_pattern=False)
+        shadow_rs = [
+            float(s.r_multiple)
+            for s in collapsed_shadows
+            if s.r_multiple is not None and abs(float(s.r_multiple)) <= 10.0
+        ]
         drift = evaluate_drift(adaptive_rs, shadow_rs)
         with self._lock:
             self._last_drift[(sym, timeframe)] = drift
@@ -359,33 +365,79 @@ class LearningService:
             if hasattr(sh, "symbol") and hasattr(sh, "timeframe"):
                 gid = str(getattr(sh, "strategy_group_id", ""))
                 r_val = getattr(sh, "r_multiple", None)
-                if gid.startswith("chartist_") and r_val is not None and hasattr(self._scorer, "update_on_close"):
+                if (
+                    gid.startswith("chartist_")
+                    and r_val is not None
+                    and abs(float(r_val)) <= 10.0
+                    and hasattr(self._scorer, "update_bayesian_observation")
+                ):
                     sym_u = str(sh.symbol).upper()
+                    tf_s = str(sh.timeframe)
                     is_crypto = sym_u.endswith(("USDT", "BUSD", "USDC", "FDUSD", "BTC", "ETH")) and len(sym_u) > 4
                     mkt = MarketType.CRYPTO if is_crypto else MarketType.FOREX
-                    pool_sym = f"__POOL_{mkt.value.upper()}__"
-                    b_pair = self._scorer.update_on_close(  # type: ignore[attr-defined]
-                        symbol=sym_u,
-                        timeframe=str(sh.timeframe),
-                        strategy_group_id=gid,
-                        regime=str(getattr(sh, "regime", "") or "unknown"),
-                        mtf_aligned=getattr(sh, "mtf_aligned", None),
-                        session=str(getattr(sh, "session", "") or "FUERA_SESION"),
-                        won_tp=(float(r_val) > 0.0),
-                        r_multiple=float(r_val),
-                    )
-                    b_pool = self._scorer.update_on_close(  # type: ignore[attr-defined]
-                        symbol=pool_sym,
-                        timeframe=str(sh.timeframe),
-                        strategy_group_id=gid,
-                        regime=str(getattr(sh, "regime", "") or "unknown"),
-                        mtf_aligned=getattr(sh, "mtf_aligned", None),
-                        session=str(getattr(sh, "session", "") or "FUERA_SESION"),
-                        won_tp=(float(r_val) > 0.0),
-                        r_multiple=float(r_val),
-                    )
-                    self._repo.save_bayesian_bucket(b_pair)
-                    self._repo.save_bayesian_bucket(b_pool)
+                    reg_s = str(getattr(sh, "regime", "") or "unknown")
+                    mtf_a = getattr(sh, "mtf_aligned", None)
+                    sess_s = str(getattr(sh, "session", "") or "FUERA_SESION")
+                    sh_id = str(getattr(sh, "shadow_id", ""))
+                    sh_side = getattr(sh, "side", None)
+                    sh_open = getattr(sh, "opened_at", None)
+                    sh_res = getattr(sh, "resolved_at", None)
+
+                    same_pattern_overlap = False
+                    physical_overlap = False
+                    if sh_open is not None and sh_side is not None:
+                        prior_shadows = self._repo.list_shadow_trades(
+                            symbol=sym_u,
+                            timeframe=tf_s,
+                            resolved_only=True,
+                            limit=200,
+                        )
+                        for prev in prior_shadows:
+                            if prev.shadow_id == sh_id or prev.side is not sh_side:
+                                continue
+                            if intervals_overlap(sh_open, sh_res, prev.opened_at, prev.resolved_at):
+                                # Si otra sombra anterior ya cubre este evento físico, evitar inflar el pool
+                                if (prev.opened_at, prev.shadow_id) < (sh_open, sh_id):
+                                    physical_overlap = True
+                                    if prev.strategy_group_id == gid:
+                                        same_pattern_overlap = True
+                        if not physical_overlap:
+                            prior_trades = self._repo.list_closed_trades_for_stats(
+                                symbol=sym_u,
+                                timeframe=tf_s,
+                                origins=("paper", "paper_signal", "paper_manual", "manual", "signal", "hotkey"),
+                            )
+                            for tr in prior_trades:
+                                if tr.side is sh_side and intervals_overlap(
+                                    sh_open, sh_res, tr.opened_at, tr.closed_at
+                                ):
+                                    physical_overlap = True
+                                    break
+
+                    if not same_pattern_overlap:
+                        b_pair: BayesianBucket = self._scorer.update_bayesian_observation(  # type: ignore[attr-defined]
+                            symbol=sym_u,
+                            timeframe=tf_s,
+                            strategy_group_id=gid,
+                            regime=reg_s,
+                            mtf_aligned=mtf_a,
+                            session=sess_s,
+                            r_multiple=float(r_val),
+                            market=mkt,
+                            update_market_pool=(not physical_overlap),
+                        )
+                        self._repo.save_bayesian_bucket(b_pair)
+                        if (not physical_overlap) and hasattr(self._scorer, "get_market_pool_bucket"):
+                            b_pool = self._scorer.get_market_pool_bucket(  # type: ignore[attr-defined]
+                                market=mkt,
+                                timeframe=tf_s,
+                                strategy_group_id=gid,
+                                regime=reg_s,
+                                mtf_aligned=mtf_a,
+                                session=sess_s,
+                            )
+                            if b_pool is not None:
+                                self._repo.save_bayesian_bucket(b_pool)
                 self.refresh_drift(str(sh.symbol), str(sh.timeframe))
 
     # --- Recalibración Walk-Forward en subproceso spawn ---

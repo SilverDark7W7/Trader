@@ -310,6 +310,7 @@ class BayesianLogisticScorer:
         r_multiple: float,
         market: MarketType | None = None,
         now: datetime | None = None,
+        update_market_pool: bool = True,
     ) -> BayesianBucket:
         """Actualización incremental O(1) en 2 niveles: par específico + pool compartido (market, timeframe)."""
         ts = now or datetime.now(tz=UTC)
@@ -345,24 +346,25 @@ class BayesianLogisticScorer:
             pw, pl, pr = self._group_totals.get(gkey, (0.0, 0.0, 0.0))
             self._group_totals[gkey] = (pw + won, pl + lost, pr + float(r_multiple))
 
-            prev_m = self._market_buckets.get(mkey)
-            updated_m = BayesianBucket(
-                symbol=pool_sym,
-                timeframe=timeframe,
-                strategy_group_id=strategy_group_id,
-                regime=reg,
-                mtf_aligned=mtf_k,
-                session=sess,
-                wins=(prev_m.wins if prev_m is not None else 0.0) + won,
-                losses=(prev_m.losses if prev_m is not None else 0.0) + lost,
-                total_r=(prev_m.total_r if prev_m is not None else 0.0) + float(r_multiple),
-                updated_at=ts,
-            )
-            self._market_buckets[mkey] = updated_m
-            mpw, mpl, mpr = self._market_group_totals.get(mgkey, (0.0, 0.0, 0.0))
-            self._market_group_totals[mgkey] = (mpw + won, mpl + lost, mpr + float(r_multiple))
-            mtw, mtl, mtr = self._market_tf_totals.get(mtkey, (0.0, 0.0, 0.0))
-            self._market_tf_totals[mtkey] = (mtw + won, mtl + lost, mtr + float(r_multiple))
+            if update_market_pool:
+                prev_m = self._market_buckets.get(mkey)
+                updated_m = BayesianBucket(
+                    symbol=pool_sym,
+                    timeframe=timeframe,
+                    strategy_group_id=strategy_group_id,
+                    regime=reg,
+                    mtf_aligned=mtf_k,
+                    session=sess,
+                    wins=(prev_m.wins if prev_m is not None else 0.0) + won,
+                    losses=(prev_m.losses if prev_m is not None else 0.0) + lost,
+                    total_r=(prev_m.total_r if prev_m is not None else 0.0) + float(r_multiple),
+                    updated_at=ts,
+                )
+                self._market_buckets[mkey] = updated_m
+                mpw, mpl, mpr = self._market_group_totals.get(mgkey, (0.0, 0.0, 0.0))
+                self._market_group_totals[mgkey] = (mpw + won, mpl + lost, mpr + float(r_multiple))
+                mtw, mtl, mtr = self._market_tf_totals.get(mtkey, (0.0, 0.0, 0.0))
+                self._market_tf_totals[mtkey] = (mtw + won, mtl + lost, mtr + float(r_multiple))
             return updated
 
     def get_market_pool_bucket(

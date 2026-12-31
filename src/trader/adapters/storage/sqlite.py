@@ -901,6 +901,14 @@ class SqliteStorageRepository(SqliteCandleCache):
 
         self._writer.submit(_write)
 
+    def clear_bayesian_buckets(self) -> None:
+        """Limpia todos los buckets Bayesianos antes de una reconstrucción exacta e idempotente."""
+
+        def _write(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM bayesian_stats")
+
+        self._writer.submit(_write)
+
     def list_bayesian_buckets(
         self,
         *,
