@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -45,6 +46,9 @@ class SettingsWidget(QWidget):
     reset_gym_requested = Signal()
     reset_learning_requested = Signal()
     apply_paper_balance_requested = Signal(float, float)
+    export_brain_requested = Signal()
+    import_brain_requested = Signal()
+    refresh_asset_pools_requested = Signal()
 
     def __init__(
         self,
@@ -365,6 +369,38 @@ class SettingsWidget(QWidget):
         auto_row3.addStretch(1)
         sec_auto_lay.addLayout(auto_row3)
 
+        # Fila 3a: Selector de grupo de criptos para AUTO PAR con colores en vivo (Verde/Amarillo/Rojo)
+        pool_row = QHBoxLayout()
+        pool_row.setSpacing(10)
+        pool_row.addWidget(QLabel("Grupo criptos AUTO PAR:"))
+        self._cmb_auto_asset_pool = QComboBox()
+        self._cmb_auto_asset_pool.addItem("Todas las criptos (8 pares)", "all")
+        self._cmb_auto_asset_pool.addItem("Grupo A · Líderes (BTC, ETH, SOL, BNB)", "group_a")
+        self._cmb_auto_asset_pool.addItem("Grupo B · Altcoins (AVAX, ADA, DOGE, XRP)", "group_b")
+        self._cmb_auto_asset_pool.setToolTip(
+            "Limita qué bloque de monedas vigila AUTO PAR en esta PC (ideal para dividir 2 PCs en 15m sin repetirse). "
+            "Los colores verde/amarillo/rojo muestran qué conjunto tiene mejor actividad ahora."
+        )
+        self._cmb_auto_asset_pool.currentIndexChanged.connect(self._emit_live)
+        pool_row.addWidget(self._cmb_auto_asset_pool)
+
+        self._btn_eval_pools = QPushButton(" Evaluar grupos")
+        self._btn_eval_pools.setIcon(app_icon("search", ACCENT_CYAN))
+        self._btn_eval_pools.setToolTip(
+            "Consulta la actividad 24h de Binance y colorea los grupos (verde/amarillo/rojo) según el mercado actual."
+        )
+        self._btn_eval_pools.clicked.connect(self.refresh_asset_pools_requested.emit)
+        pool_row.addWidget(self._btn_eval_pools)
+        pool_row.addStretch(1)
+        sec_auto_lay.addLayout(pool_row)
+
+        self._lbl_pool_rec = QLabel(
+            "Pulsa 'Evaluar grupos' para recomendar en vivo qué grupo de criptos está más limpio ahora."
+        )
+        self._lbl_pool_rec.setObjectName("Muted")
+        self._lbl_pool_rec.setWordWrap(True)
+        sec_auto_lay.addWidget(self._lbl_pool_rec)
+
         # Fila 3b: Reglas reales de broker en Paper (perfil, apalancamiento, cortos, mínimo orden, SL mínimo)
         broker_row1 = QHBoxLayout()
         broker_row1.setSpacing(10)
@@ -589,6 +625,43 @@ class SettingsWidget(QWidget):
         learn_reset_row.addWidget(self._btn_reset_learning)
         learn_reset_row.addWidget(lbl_lr_hint, 1)
         sec_auto_lay.addLayout(learn_reset_row)
+
+        # Fila 8: Cerebro portátil (.json) para entrenar en 2 PCs (Exportar / Importar idempotente)
+        brain_row = QHBoxLayout()
+        brain_row.setSpacing(10)
+        self._btn_export_brain = QPushButton(" Exportar cerebro (.json)")
+        self._btn_export_brain.setIcon(app_icon("save", ACCENT_CYAN))
+        self._btn_export_brain.setStyleSheet(
+            f"background-color: rgba(56, 189, 248, 0.14); color: {ACCENT_CYAN}; "
+            f"border: 1px solid {ACCENT_CYAN}; font-weight: 800; padding: 6px 12px;"
+        )
+        self._btn_export_brain.setToolTip(
+            "Exporta operaciones cerradas, Modo Sombra, Auxiliar Chartista, autopsias y fichas de Auto-Estudio "
+            "a un archivo .json portátil para pasarlo a otra PC."
+        )
+        self._btn_export_brain.clicked.connect(self.export_brain_requested.emit)
+
+        self._btn_import_brain = QPushButton(" Importar cerebro (.json)")
+        self._btn_import_brain.setIcon(app_icon("strategy", COLOR_GREEN))
+        self._btn_import_brain.setStyleSheet(
+            f"background-color: rgba(16, 185, 129, 0.16); color: {COLOR_GREEN}; "
+            f"border: 1px solid {COLOR_GREEN}; font-weight: 800; padding: 6px 12px;"
+        )
+        self._btn_import_brain.setToolTip(
+            "Fusiona un archivo .json de otra PC con deduplicación automática y recalcula la Membrana Bayesiana "
+            "sin inflar estadísticas ni tocar tu balance Paper actual."
+        )
+        self._btn_import_brain.clicked.connect(self.import_brain_requested.emit)
+
+        lbl_brain_hint = QLabel(
+            "Une el aprendizaje de 2 PCs (deduplicado y recalibrado) sin tocar tu balance Paper ni tus notas manuales."
+        )
+        lbl_brain_hint.setObjectName("Muted")
+        lbl_brain_hint.setWordWrap(True)
+        brain_row.addWidget(self._btn_export_brain)
+        brain_row.addWidget(self._btn_import_brain)
+        brain_row.addWidget(lbl_brain_hint, 1)
+        sec_auto_lay.addLayout(brain_row)
         lay.addWidget(sec_auto)
 
         # Sección 3: Gráfico y Velas
@@ -761,6 +834,8 @@ class SettingsWidget(QWidget):
             self._spin_auto_confirm_candles.setValue(clean.auto_playbook_confirm_candles)
             self._chk_auto_asset_rotation.setChecked(clean.auto_allow_asset_rotation)
             self._spin_auto_idle_candles.setValue(clean.auto_asset_idle_candles)
+            idx_ap = self._cmb_auto_asset_pool.findData(clean.auto_asset_pool)
+            self._cmb_auto_asset_pool.setCurrentIndex(idx_ap if idx_ap >= 0 else 0)
             self._spin_paper_fee_bps.setValue(clean.paper_fee_bps_per_side)
             self._spin_paper_spread_bps.setValue(clean.paper_spread_bps)
             self._sync_fee_profile_combo(clean.paper_fee_bps_per_side, clean.paper_spread_bps)
@@ -811,6 +886,7 @@ class SettingsWidget(QWidget):
             auto_playbook_confirm_candles=self._spin_auto_confirm_candles.value(),
             auto_allow_asset_rotation=self._chk_auto_asset_rotation.isChecked(),
             auto_asset_idle_candles=self._spin_auto_idle_candles.value(),
+            auto_asset_pool=str(self._cmb_auto_asset_pool.currentData() or "all"),
             auto_max_same_side_positions=self._spin_auto_max_same_side.value(),
             auto_sl_cooldown_candles=self._spin_auto_sl_cooldown.value(),
             auto_max_friction_r=self._spin_auto_max_friction.value(),
@@ -1051,4 +1127,73 @@ class SettingsWidget(QWidget):
         self._show_feedback(
             f"✓ Balance Paper fijado/reiniciado en ${bal:,.2f} (riesgo {risk:.1f}% por operación).",
             color=COLOR_GREEN,
+        )
+
+    @staticmethod
+    def _status_dot_icon(color_hex: str) -> QIcon:
+        pm = QPixmap(10, 10)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(color_hex))
+        p.drawEllipse(1, 1, 8, 8)
+        p.end()
+        return QIcon(pm)
+
+    def apply_asset_pool_assessments(self, assessments: Sequence[object]) -> None:
+        """Colorea el selector de grupos AUTO PAR (verde/amarillo/rojo) con recomendación en vivo."""
+        if not assessments:
+            return
+        color_map = {
+            "recomendado": COLOR_GREEN,
+            "cautela": COLOR_AMBER,
+            "no_recomendado": COLOR_RED,
+        }
+        badge_map = {
+            "recomendado": "Recomendado",
+            "cautela": "Moderado",
+            "no_recomendado": "Poco favorable",
+        }
+        by_id = {str(getattr(a, "pool_id", "")): a for a in assessments}
+        self._cmb_auto_asset_pool.blockSignals(True)
+        try:
+            for idx in range(self._cmb_auto_asset_pool.count()):
+                pid = str(self._cmb_auto_asset_pool.itemData(idx) or "")
+                ass = by_id.get(pid)
+                if ass is None:
+                    continue
+                st = str(getattr(ass, "status", "cautela"))
+                col = color_map.get(st, COLOR_AMBER)
+                lbl = str(getattr(ass, "label", pid))
+                sc = float(getattr(ass, "score", 50.0))
+                b_txt = badge_map.get(st, "Moderado")
+                self._cmb_auto_asset_pool.setItemText(idx, f"{lbl} · {b_txt} ({sc:.0f}/100)")
+                self._cmb_auto_asset_pool.setItemIcon(idx, self._status_dot_icon(col))
+                self._cmb_auto_asset_pool.setItemData(idx, QBrush(QColor(col)), Qt.ItemDataRole.ForegroundRole)
+                self._cmb_auto_asset_pool.setItemData(
+                    idx,
+                    str(getattr(ass, "reason", "")),
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+        finally:
+            self._cmb_auto_asset_pool.blockSignals(False)
+
+        best = max(assessments, key=lambda a: float(getattr(a, "score", 0.0)))
+        best_col = color_map.get(str(getattr(best, "status", "cautela")), ACCENT_CYAN)
+        self._lbl_pool_rec.setText(
+            f"Sugerencia actual: {getattr(best, 'label', '')} — {getattr(best, 'reason', '')}"
+        )
+        self._lbl_pool_rec.setStyleSheet(f"color: {best_col}; font-weight: 700;")
+
+    def notify_brain_exported(self, summary_text: str) -> None:
+        self._flash_button(self._btn_export_brain, " ✓ ¡Exportado!", " Exportar cerebro (.json)")
+        self._show_feedback(f"✓ {summary_text}", color=COLOR_GREEN)
+
+    def notify_brain_imported(self, summary_text: str, *, ok: bool = True) -> None:
+        if ok:
+            self._flash_button(self._btn_import_brain, " ✓ ¡Importado!", " Importar cerebro (.json)")
+        self._show_feedback(
+            f"{'✓' if ok else '⚠'} {summary_text}",
+            color=COLOR_GREEN if ok else COLOR_RED,
         )

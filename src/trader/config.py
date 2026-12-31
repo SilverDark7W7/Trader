@@ -154,6 +154,7 @@ class UiPreferences:
     auto_playbook_confirm_candles: int = 2
     auto_allow_asset_rotation: bool = True
     auto_asset_idle_candles: int = 4
+    auto_asset_pool: str = "all"
     max_auto_open_positions: int = 3
     auto_max_same_side_positions: int = 2
     auto_sl_cooldown_candles: int = 3
@@ -248,6 +249,11 @@ class UiPreferences:
             auto_playbook_confirm_candles=max(1, min(5, int(self.auto_playbook_confirm_candles))),
             auto_allow_asset_rotation=bool(self.auto_allow_asset_rotation),
             auto_asset_idle_candles=max(2, min(20, int(self.auto_asset_idle_candles))),
+            auto_asset_pool=(
+                self.auto_asset_pool
+                if self.auto_asset_pool in ("all", "group_a", "group_b")
+                else "all"
+            ),
             max_auto_open_positions=max(1, min(10, int(self.max_auto_open_positions))),
             auto_max_same_side_positions=max(1, min(10, int(self.auto_max_same_side_positions))),
             auto_sl_cooldown_candles=max(0, min(20, int(self.auto_sl_cooldown_candles))),
@@ -371,6 +377,7 @@ def load_ui_preferences(path: Path) -> UiPreferences:
                     defaults.auto_asset_idle_candles,
                 )
             ),
+            auto_asset_pool=str(raw.get("auto_asset_pool", defaults.auto_asset_pool)),
             max_auto_open_positions=int(
                 raw.get(
                     "max_auto_open_positions",

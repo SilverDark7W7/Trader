@@ -258,3 +258,142 @@ def evaluate_asset_rotation(
             f"{best.symbol} más activo ({best.score:.0f}/100: {best.reason})."
         ),
     )
+
+
+# --- Grupos de criptos para AUTO PAR (ideales para dividir trabajo entre 2 PCs) ---
+
+CRYPTO_ASSET_POOLS: dict[str, tuple[str, ...]] = {
+    "all": (
+        "BTCUSDT",
+        "ETHUSDT",
+        "SOLUSDT",
+        "BNBUSDT",
+        "XRPUSDT",
+        "ADAUSDT",
+        "DOGEUSDT",
+        "AVAXUSDT",
+    ),
+    "group_a": ("BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"),
+    "group_b": ("AVAXUSDT", "ADAUSDT", "DOGEUSDT", "XRPUSDT"),
+}
+
+CRYPTO_ASSET_POOL_LABELS: dict[str, str] = {
+    "all": "Todas las criptos (8 pares)",
+    "group_a": "Grupo A · Líderes (BTC, ETH, SOL, BNB)",
+    "group_b": "Grupo B · Altcoins (AVAX, ADA, DOGE, XRP)",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class AssetPoolAssessment:
+    """Evaluación en vivo de un grupo de criptos para recomendar color (verde/amarillo/rojo)."""
+
+    pool_id: str  # "all" | "group_a" | "group_b"
+    label: str
+    symbols: tuple[str, ...]
+    score: float  # 0..100
+    status: str  # "recomendado" | "cautela" | "no_recomendado"
+    avg_range_pct: float
+    avg_quote_vol_m: float
+    reason: str
+
+
+def _score_ticker_24h(abs_chg_pct: float, range_pct: float, quote_vol_usd: float) -> float:
+    """Puntúa 0..100 un par cripto a partir de su ticker 24h (movimiento limpio + liquidez)."""
+    # 1) Rango intradía saludable (ni plano muerto ni crash caótico): 0..55 pts
+    if range_pct < 0.8:
+        rng_pts = 8.0
+    elif range_pct < 1.8:
+        rng_pts = 18.0 + ((range_pct - 0.8) / 1.0) * 20.0
+    elif range_pct <= 9.0:
+        rng_pts = 55.0
+    elif range_pct <= 16.0:
+        rng_pts = 38.0 - ((range_pct - 9.0) / 7.0) * 18.0
+    else:
+        rng_pts = 10.0  # volatilidad caótica
+
+    # 2) Liquidez 24h en USD: 0..30 pts
+    vol_m = max(0.0, quote_vol_usd) / 1_000_000.0
+    if vol_m >= 250.0:
+        vol_pts = 30.0
+    elif vol_m >= 50.0:
+        vol_pts = 20.0 + ((vol_m - 50.0) / 200.0) * 10.0
+    elif vol_m >= 15.0:
+        vol_pts = 10.0 + ((vol_m - 15.0) / 35.0) * 10.0
+    else:
+        vol_pts = 4.0
+
+    # 3) Dirección limpia (cambio neto saludable sin ser vertical extremo): 0..15 pts
+    if 0.6 <= abs_chg_pct <= 7.0:
+        dir_pts = 15.0
+    elif abs_chg_pct < 0.6:
+        dir_pts = 6.0
+    elif abs_chg_pct <= 12.0:
+        dir_pts = 9.0
+    else:
+        dir_pts = 3.0
+
+    return max(0.0, min(100.0, rng_pts + vol_pts + dir_pts))
+
+
+def assess_crypto_asset_pools(
+    ticker_metrics: dict[str, tuple[float, float, float]],
+) -> tuple[AssetPoolAssessment, ...]:
+    """Clasifica los grupos de criptos en verde/amarillo/rojo según actividad y liquidez actual.
+
+    `ticker_metrics[symbol] = (abs_change_24h_pct, range_24h_pct, quote_volume_usd)`
+    """
+    assessments: list[AssetPoolAssessment] = []
+    for pool_id in ("all", "group_a", "group_b"):
+        syms = CRYPTO_ASSET_POOLS[pool_id]
+        label = CRYPTO_ASSET_POOL_LABELS[pool_id]
+        scores: list[float] = []
+        ranges: list[float] = []
+        vols_m: list[float] = []
+        for s in syms:
+            m = ticker_metrics.get(s.upper())
+            if m is None:
+                continue
+            abs_chg, rng_pct, q_vol = m
+            scores.append(_score_ticker_24h(abs_chg, rng_pct, q_vol))
+            ranges.append(max(0.0, rng_pct))
+            vols_m.append(max(0.0, q_vol) / 1_000_000.0)
+        if not scores:
+            assessments.append(
+                AssetPoolAssessment(
+                    pool_id=pool_id,
+                    label=label,
+                    symbols=syms,
+                    score=50.0,
+                    status="cautela",
+                    avg_range_pct=0.0,
+                    avg_quote_vol_m=0.0,
+                    reason="Sin lectura de mercado aún (modo offline o cargando).",
+                )
+            )
+            continue
+        avg_sc = round(sum(scores) / len(scores), 1)
+        avg_rng = round(sum(ranges) / len(ranges), 2)
+        avg_vol_m = round(sum(vols_m) / len(vols_m), 1)
+        if avg_sc >= 68.0:
+            status = "recomendado"
+            reason = f"Recomendado ahora ({avg_sc:.0f}/100 · rango 24h {avg_rng:.1f}%, vol ${avg_vol_m:,.0f}M)."
+        elif avg_sc >= 48.0:
+            status = "cautela"
+            reason = f"Moderado ({avg_sc:.0f}/100 · rango 24h {avg_rng:.1f}%, vol ${avg_vol_m:,.0f}M)."
+        else:
+            status = "no_recomendado"
+            reason = f"Poco favorable ahora ({avg_sc:.0f}/100 · mercado muy plano o caótico: rango {avg_rng:.1f}%)."
+        assessments.append(
+            AssetPoolAssessment(
+                pool_id=pool_id,
+                label=label,
+                symbols=syms,
+                score=avg_sc,
+                status=status,
+                avg_range_pct=avg_rng,
+                avg_quote_vol_m=avg_vol_m,
+                reason=reason,
+            )
+        )
+    return tuple(assessments)

@@ -176,6 +176,9 @@ class DashboardWindow(QMainWindow):
     request_enter_background = Signal()
     request_quit_app = Signal()
     restored_from_background = Signal()
+    request_export_brain = Signal()
+    request_import_brain = Signal()
+    request_refresh_asset_pools = Signal()
 
     def __init__(
         self,
@@ -301,6 +304,11 @@ class DashboardWindow(QMainWindow):
         self._settings_widget.reset_learning_requested.connect(self.request_reset_learning.emit)
         self._settings_widget.apply_paper_balance_requested.connect(
             self.request_apply_paper_balance.emit
+        )
+        self._settings_widget.export_brain_requested.connect(self.request_export_brain.emit)
+        self._settings_widget.import_brain_requested.connect(self.request_import_brain.emit)
+        self._settings_widget.refresh_asset_pools_requested.connect(
+            self.request_refresh_asset_pools.emit
         )
 
         self._pages = QStackedWidget()

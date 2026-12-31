@@ -29,8 +29,11 @@ from trader.adapters.feeds.yahoo_forex import (
     to_yahoo_forex_ticker,
 )
 from trader.domain.learning.scanner import (
+    CRYPTO_ASSET_POOLS,
     AssetOpportunity,
+    AssetPoolAssessment,
     AssetRotationDecision,
+    assess_crypto_asset_pools,
     evaluate_asset_rotation,
     score_asset_opportunity,
 )
@@ -63,10 +66,20 @@ def build_candidate_pool(
     watchlist: Sequence[str] = (),
     favorites: Sequence[str] = (),
     max_candidates: int = 8,
+    asset_pool: str = "all",
 ) -> list[str]:
-    """Construye lista acotada y sin duplicados (par actual primero, favoritos, watchlist, pool líquido)."""
+    """Construye lista acotada y sin duplicados respetando el grupo de criptos asignado (all/group_a/group_b)."""
+    if market is MarketType.CRYPTO and asset_pool in ("group_a", "group_b"):
+        allowed = CRYPTO_ASSET_POOLS[asset_pool]
+        ordered = [s.upper() for s in allowed]
+        cur_u = current_symbol.strip().upper()
+        if cur_u and cur_u not in ordered:
+            # Incluir el par actual primero para comparar y poder rotar hacia dentro del grupo asignado
+            ordered.insert(0, cur_u)
+        return ordered[: max(2, int(max_candidates))]
+
     defaults = DEFAULT_CRYPTO_SCAN_POOL if market is MarketType.CRYPTO else DEFAULT_FOREX_SCAN_POOL
-    ordered: list[str] = []
+    ordered = []
     seen: set[str] = set()
     for raw in (current_symbol, *favorites, *watchlist, *defaults):
         sym = str(raw).strip().upper()
@@ -77,6 +90,41 @@ def build_candidate_pool(
         if len(ordered) >= max(2, int(max_candidates)):
             break
     return ordered
+
+
+def fetch_asset_pool_assessments_sync(
+    binance_rest_base_url: str,
+) -> tuple[AssetPoolAssessment, ...]:
+    """Evalúa en una sola llamada REST pública 24h la salud de cada grupo de criptos (Verde/Amarillo/Rojo)."""
+    all_syms = CRYPTO_ASSET_POOLS["all"]
+    metrics: dict[str, tuple[float, float, float]] = {}
+    try:
+        base = binance_rest_base_url.rstrip("/")
+        syms_json = orjson.dumps(list(all_syms)).decode("utf-8")
+        qs = urllib.parse.urlencode({"symbols": syms_json})
+        url = f"{base}/api/v3/ticker/24hr?{qs}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Trader/0.1"})
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            rows: Any = orjson.loads(resp.read())
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                sym = str(row.get("symbol", "")).upper()
+                try:
+                    chg_abs = abs(float(row.get("priceChangePercent", 0.0)))
+                    hi = float(row.get("highPrice", 0.0))
+                    lo = float(row.get("lowPrice", 0.0))
+                    last = float(row.get("lastPrice", 0.0))
+                    qvol = float(row.get("quoteVolume", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                rng_pct = ((hi - lo) / last * 100.0) if last > 0.0 else 0.0
+                if sym:
+                    metrics[sym] = (chg_abs, rng_pct, qvol)
+    except Exception as exc:
+        logging.getLogger("trader").debug("Evaluación de grupos cripto omitida (offline): %s", exc)
+    return assess_crypto_asset_pools(metrics)
 
 
 def _fetch_binance_recent_candles_sync(
@@ -160,6 +208,7 @@ def scan_best_asset_opportunity(
     max_candidates: int = 8,
     min_score_margin: float = 12.0,
     min_target_score: float = 48.0,
+    asset_pool: str = "all",
     candles_fetcher: Callable[[MarketType, str, str], Sequence[Candle]] | None = None,
 ) -> AssetRotationDecision:
     """Evalúa el pool acotado del mismo mercado y decide si conviene rotar a otro par."""
@@ -170,6 +219,7 @@ def scan_best_asset_opportunity(
         watchlist=watchlist,
         favorites=favorites,
         max_candidates=max_candidates,
+        asset_pool=asset_pool,
     )
 
     def _default_fetch(mkt: MarketType, sym: str, tf: str) -> Sequence[Candle]:

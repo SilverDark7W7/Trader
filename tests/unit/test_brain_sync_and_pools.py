@@ -1,0 +1,318 @@
+"""Pruebas de BrainSyncService (Exportar/Importar .json idempotente) y grupos de criptos AUTO PAR."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from trader.adapters.feeds.opportunity_scanner import build_candidate_pool
+from trader.adapters.storage.sqlite import SqliteStorageRepository
+from trader.application.brain_sync_service import BrainSyncService
+from trader.config import UiPreferences, load_ui_preferences, save_ui_preferences
+from trader.domain.journal.context import LearnedInsight
+from trader.domain.learning.models import ShadowTrade, TradeAutopsy, TuningProposal
+from trader.domain.learning.scanner import CRYPTO_ASSET_POOLS, assess_crypto_asset_pools
+from trader.domain.models import MarketType, Side, TradeRecord
+
+
+def test_brain_export_import_merges_deduplicates_and_rebuilds_bayesian_idempotently(tmp_path: Path) -> None:
+    """Exportar -> Importar une datos de 2 PCs, deduplica por ID y firma temporal, y recalcula Bayes sin inflar."""
+    now = datetime.now(tz=UTC)
+    opened_a = now - timedelta(hours=2)
+    closed_a = now - timedelta(hours=1, minutes=30)
+
+    db_pc1 = tmp_path / "pc1.db"
+    db_pc2 = tmp_path / "pc2.db"
+    bundle_path = tmp_path / "brain_export.json"
+
+    with SqliteStorageRepository(db_pc1) as repo1:
+        # 1) Operación Paper cerrada + autopsia + Shadow Chartista + Insight + Propuesta
+        repo1.save_trade(
+            TradeRecord(
+                trade_id="pc1-tr-1",
+                market=MarketType.CRYPTO,
+                symbol="AVAXUSDT",
+                timeframe="15m",
+                side=Side.BUY,
+                origin="paper_signal",
+                opened_at=opened_a,
+                closed_at=closed_a,
+                entry_price=25.0,
+                stop_loss=24.5,
+                take_profit=26.0,
+                exit_price=26.0,
+                pnl=1.90,
+                r_multiple=1.90,
+                strategy_group_id="impulso_rapido",
+                regime="trending",
+                mtf_aligned=True,
+                session="NY",
+                estimated_fee_usd=0.10,
+            )
+        )
+        # Operación de Gimnasio NO debe exportarse al cerebro
+        repo1.save_trade(
+            TradeRecord(
+                trade_id="pc1-gym-1",
+                market=MarketType.CRYPTO,
+                symbol="BTCUSDT",
+                timeframe="15m",
+                side=Side.BUY,
+                origin="gym",
+                opened_at=opened_a,
+                closed_at=closed_a,
+                entry_price=95_000.0,
+                stop_loss=94_500.0,
+                take_profit=96_000.0,
+                exit_price=96_000.0,
+                pnl=2.0,
+                r_multiple=2.0,
+            )
+        )
+        repo1.save_shadow_trade(
+            ShadowTrade(
+                shadow_id="pc1-sh-1",
+                symbol="DOGEUSDT",
+                timeframe="15m",
+                strategy_group_id="chartist_flag_pennant",
+                side=Side.BUY,
+                entry_price=0.20,
+                stop_loss=0.195,
+                take_profit=0.21,
+                probability_tp=0.64,
+                rejection_reason="cuarentena",
+                opened_at=opened_a,
+                resolved_at=closed_a,
+                hit_level="TP",
+                r_multiple=1.85,
+                regime="trending",
+                session="NY",
+                mtf_aligned=True,
+            )
+        )
+        repo1.save_trade_autopsy(
+            TradeAutopsy(
+                trade_id="pc1-tr-1",
+                symbol="AVAXUSDT",
+                timeframe="15m",
+                strategy_group_id="impulso_rapido",
+                origin="paper",
+                cause_code="GANANCIA_PLAN",
+                summary="Plan respetado",
+                severity="info",
+                metrics={"r": 1.9},
+                created_at=closed_a,
+            )
+        )
+        repo1.save_learned_insights(
+            [
+                LearnedInsight(
+                    symbol="AVAXUSDT",
+                    timeframe="15m",
+                    strategy_group_id="chartist_double_top_bottom",
+                    session="ALL",
+                    regime="ALL",
+                    verdict="VALIDADO",
+                    study_trades=50,
+                    oos_trades=30,
+                    win_rate_oos=58.0,
+                    profit_factor_oos=1.45,
+                    expectancy_r_oos=0.31,
+                    bayesian_r=0.26,
+                    max_dd_oos=4.2,
+                    mae_p75_atr=0.9,
+                    mfe_p65_atr=2.1,
+                    recommended_sl_atr=1.4,
+                    recommended_rr=2.0,
+                    updated_at=closed_a,
+                )
+            ]
+        )
+        repo1.save_tuning_proposal(
+            TuningProposal(
+                proposal_id="pc1-prop-1",
+                symbol="AVAXUSDT",
+                timeframe="15m",
+                strategy_group_id="impulso_rapido",
+                title="Ampliar SL ATR",
+                rationale="Mechas frecuentes",
+                evidence_count=20,
+                suggested_change={"default_sl_atr_mult": 1.75},
+                status="PENDING",
+                created_at=closed_a,
+            )
+        )
+
+        sync1 = BrainSyncService(repo1)
+        exp = sync1.export_brain(bundle_path)
+        assert exp.trades_exported == 1  # gym excluido
+        assert exp.shadows_exported == 1
+        assert exp.autopsies_exported == 1
+        assert exp.insights_exported == 1
+        assert exp.proposals_exported == 1
+
+    with SqliteStorageRepository(db_pc2) as repo2:
+        # PC 2 ya tiene una operación propia en BTCUSDT 15m + una operación DUPLICADA semánticamente en AVAXUSDT
+        repo2.save_trade(
+            TradeRecord(
+                trade_id="pc2-own-btc",
+                market=MarketType.CRYPTO,
+                symbol="BTCUSDT",
+                timeframe="15m",
+                side=Side.SELL,
+                origin="paper_signal",
+                opened_at=now - timedelta(hours=4),
+                closed_at=now - timedelta(hours=3),
+                entry_price=95_000.0,
+                stop_loss=95_500.0,
+                take_profit=94_000.0,
+                exit_price=94_000.0,
+                pnl=1.92,
+                r_multiple=1.92,
+                strategy_group_id="impulso_rapido",
+                regime="trending",
+                mtf_aligned=True,
+                session="NY",
+            )
+        )
+        # Misma señal AVAXUSDT en el mismo minuto pero distinto trade_id -> debe ser deduplicada!
+        repo2.save_trade(
+            TradeRecord(
+                trade_id="pc2-dup-avax-diff-id",
+                market=MarketType.CRYPTO,
+                symbol="AVAXUSDT",
+                timeframe="15m",
+                side=Side.BUY,
+                origin="paper_signal",
+                opened_at=opened_a + timedelta(seconds=15),
+                closed_at=closed_a,
+                entry_price=25.0,
+                stop_loss=24.5,
+                take_profit=26.0,
+                exit_price=26.0,
+                pnl=1.90,
+                r_multiple=1.90,
+                strategy_group_id="impulso_rapido",
+                regime="trending",
+                mtf_aligned=True,
+                session="NY",
+            )
+        )
+
+        sync2 = BrainSyncService(repo2)
+        imp1 = sync2.import_brain(bundle_path)
+        assert imp1.trades_added == 0
+        assert imp1.trades_skipped == 1  # deduplicado por firma semántica!
+        assert imp1.shadows_added == 1
+        assert imp1.autopsies_added == 1
+        assert imp1.insights_merged == 1
+        assert imp1.proposals_added == 1
+        assert imp1.buckets_rebuilt > 0
+
+        # Verificar que el pool compartido __POOL_CRYPTO__ tiene exactamente 2 wins de impulso_rapido (BTC + AVAX, NO 3!)
+        pool_buckets = repo2.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
+        imp_bucket = [b for b in pool_buckets if b.strategy_group_id == "impulso_rapido"]
+        assert len(imp_bucket) == 1
+        assert imp_bucket[0].wins == 2.0
+        assert imp_bucket[0].losses == 0.0
+
+        # Re-importar el MISMO archivo una 2ª vez -> 100% idempotente, NO infla ningún contador!
+        imp2 = sync2.import_brain(bundle_path)
+        assert imp2.trades_added == 0
+        assert imp2.shadows_added == 0
+        pool_buckets_after = repo2.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
+        imp_bucket_after = [b for b in pool_buckets_after if b.strategy_group_id == "impulso_rapido"]
+        assert imp_bucket_after[0].wins == 2.0
+
+
+def test_crypto_asset_pools_assessment_and_scanner_isolation(tmp_path: Path) -> None:
+    """Evalúa grupos verde/amarillo/rojo y verifica aislamiento estricto de AUTO PAR entre Grupo A y B."""
+    metrics = {
+        # Grupo A: movimiento limpio (4.5%) + gran liquidez ($600M) -> VERDE (recomendado)
+        "BTCUSDT": (3.2, 4.5, 900_000_000.0),
+        "ETHUSDT": (2.8, 4.2, 600_000_000.0),
+        "SOLUSDT": (4.0, 5.5, 450_000_000.0),
+        "BNBUSDT": (2.1, 3.8, 320_000_000.0),
+        # Grupo B: mercado casi muerto (0.4% rango, poca liquidez $8M) -> ROJO (no_recomendado)
+        "AVAXUSDT": (0.2, 0.4, 8_000_000.0),
+        "ADAUSDT": (0.1, 0.3, 9_000_000.0),
+        "DOGEUSDT": (0.3, 0.5, 10_000_000.0),
+        "XRPUSDT": (0.2, 0.4, 11_000_000.0),
+    }
+    assessments = {a.pool_id: a for a in assess_crypto_asset_pools(metrics)}
+    assert assessments["group_a"].status == "recomendado"
+    assert assessments["group_b"].status == "no_recomendado"
+    assert assessments["group_a"].score > assessments["group_b"].score
+
+    # Aislamiento en build_candidate_pool: Grupo A solo contiene pares del Grupo A; Grupo B solo del Grupo B
+    pool_a = build_candidate_pool(
+        market=MarketType.CRYPTO,
+        current_symbol="BTCUSDT",
+        asset_pool="group_a",
+    )
+    pool_b = build_candidate_pool(
+        market=MarketType.CRYPTO,
+        current_symbol="AVAXUSDT",
+        asset_pool="group_b",
+    )
+    assert set(pool_a) == set(CRYPTO_ASSET_POOLS["group_a"])
+    assert set(pool_b) == set(CRYPTO_ASSET_POOLS["group_b"])
+    assert set(pool_a).isdisjoint(set(pool_b))
+
+    # Persistencia de auto_asset_pool en config.py
+    p_path = tmp_path / "prefs_pool.json"
+    save_ui_preferences(UiPreferences(auto_asset_pool="group_b"), p_path)
+    loaded = load_ui_preferences(p_path)
+    assert loaded.auto_asset_pool == "group_b"
+
+
+def test_settings_widget_asset_pool_colors_and_brain_buttons_offscreen() -> None:
+    """UI offscreen: combo coloreado verde/amarillo/rojo para grupos AUTO PAR + botones cerebro + minSize."""
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QBrush
+    from PySide6.QtWidgets import QApplication
+
+    from trader.adapters.ui.dashboard_window import DashboardWindow
+    from trader.adapters.ui.theme import COLOR_GREEN, COLOR_RED
+    from trader.adapters.ui.view_model import MarketViewModel
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    vm = MarketViewModel("BTCUSDT", "15m")
+    dash = DashboardWindow(vm, ["BTCUSDT", "AVAXUSDT"], ["5m", "15m"])
+    sw = dash._settings_widget
+
+    metrics = {
+        "BTCUSDT": (3.0, 4.5, 800_000_000.0),
+        "ETHUSDT": (2.5, 4.0, 600_000_000.0),
+        "SOLUSDT": (3.5, 5.0, 400_000_000.0),
+        "BNBUSDT": (2.0, 3.5, 300_000_000.0),
+        "AVAXUSDT": (0.1, 0.3, 5_000_000.0),
+        "ADAUSDT": (0.1, 0.3, 5_000_000.0),
+        "DOGEUSDT": (0.2, 0.4, 5_000_000.0),
+        "XRPUSDT": (0.1, 0.3, 5_000_000.0),
+    }
+    assessments = assess_crypto_asset_pools(metrics)
+    sw.apply_asset_pool_assessments(assessments)
+
+    idx_a = sw._cmb_auto_asset_pool.findData("group_a")
+    idx_b = sw._cmb_auto_asset_pool.findData("group_b")
+    assert idx_a >= 0 and idx_b >= 0
+    fg_a = sw._cmb_auto_asset_pool.itemData(idx_a, Qt.ItemDataRole.ForegroundRole)
+    fg_b = sw._cmb_auto_asset_pool.itemData(idx_b, Qt.ItemDataRole.ForegroundRole)
+    assert isinstance(fg_a, QBrush) and fg_a.color().name().lower() == COLOR_GREEN.lower()
+    assert isinstance(fg_b, QBrush) and fg_b.color().name().lower() == COLOR_RED.lower()
+    assert "Recomendado" in sw._cmb_auto_asset_pool.itemText(idx_a)
+    assert "Poco favorable" in sw._cmb_auto_asset_pool.itemText(idx_b)
+
+    sw._cmb_auto_asset_pool.setCurrentIndex(idx_b)
+    assert sw.current_preferences().auto_asset_pool == "group_b"
+
+    dash.apply_preferences(UiPreferences(font_size=22))
+    ms = dash.minimumSizeHint()
+    assert ms.width() <= 1150 and ms.height() <= 600
+    dash.close()

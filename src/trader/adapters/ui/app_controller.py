@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenu, QSystemTrayIcon
 
 from trader.adapters.bus.memory import InMemoryEventBus
 from trader.adapters.capture.mss_capturer import MssScreenCapturer
@@ -18,7 +18,10 @@ from trader.adapters.feeds.catalog import fetch_full_catalog_sync
 from trader.adapters.feeds.factory import create_market_feed
 from trader.adapters.feeds.instrument_specs import BinanceInstrumentSpecProvider
 from trader.adapters.feeds.open_positions_poller import OpenPositionsPricePoller
-from trader.adapters.feeds.opportunity_scanner import scan_best_asset_opportunity
+from trader.adapters.feeds.opportunity_scanner import (
+    fetch_asset_pool_assessments_sync,
+    scan_best_asset_opportunity,
+)
 from trader.adapters.ml.scorer import BayesianLogisticScorer
 from trader.adapters.ml.trainer import SpawnTrainerRunner
 from trader.runtime import run_async
@@ -40,6 +43,7 @@ from trader.adapters.ui.theme import ACCENT_CYAN, COLOR_RED, TEXT_PRIMARY
 from trader.adapters.ui.trade_levels_dialog import TradeLevelsDialog
 from trader.adapters.ui.view_model import MarketViewModel, QtEventBridge
 from trader.application.autopilot_service import AutoPilotService
+from trader.application.brain_sync_service import BrainSyncService
 from trader.application.chartist_assistant import ChartistAssistantService
 from trader.application.gym_service import GymService
 from trader.application.journal_service import JournalService
@@ -78,6 +82,7 @@ class _HistoryBridge(QObject):
     catalog_loaded = Signal(list)
     autopilot_group_switch = Signal(str)
     autopilot_asset_switch = Signal(str, str)
+    asset_pools_evaluated = Signal(list)
 
     def push(self, symbol: str, timeframe: str, candles: list[Candle]) -> None:
         self.history_loaded.emit(symbol, timeframe, candles)
@@ -90,6 +95,9 @@ class _HistoryBridge(QObject):
 
     def push_asset_switch(self, market_value: str, symbol: str) -> None:
         self.autopilot_asset_switch.emit(market_value, symbol)
+
+    def push_asset_pools(self, assessments: list[object]) -> None:
+        self.asset_pools_evaluated.emit(assessments)
 
 
 def run_desktop_ui(
@@ -312,6 +320,7 @@ def run_desktop_ui(
                     binance_rest_base_url=settings.feeds.binance.rest_base_url,
                     watchlist=wl,
                     favorites=favs,
+                    asset_pool=prefs_holder[0].auto_asset_pool,
                 )
                 if decision.should_switch and autopilot.enabled:
                     autopilot.notify_asset_rotated(
@@ -1214,6 +1223,85 @@ def run_desktop_ui(
     dashboard.request_toggle_autopilot.connect(toggle_autopilot)
     dashboard.request_reset_learning.connect(reset_learning)
     dashboard.request_apply_paper_balance.connect(apply_paper_balance)
+
+    brain_sync = BrainSyncService(repo)
+
+    def export_brain_file() -> None:
+        default_name = f"trader_brain_{datetime.now().strftime('%Y%m%d_%H%M')}.json"
+        default_path = str(settings.storage.data_dir / default_name)
+        chosen, _ = QFileDialog.getSaveFileName(
+            dashboard,
+            "Exportar cerebro adaptativo (.json)",
+            default_path,
+            "Cerebro Trader (*.json)",
+        )
+        if not chosen:
+            return
+        try:
+            res = brain_sync.export_brain(Path(chosen))
+            msg = (
+                f"Cerebro exportado a {res.path.name}: {res.trades_exported} ops, "
+                f"{res.shadows_exported} sombras, {res.insights_exported} fichas Auto-Estudio."
+            )
+            dashboard._settings_widget.notify_brain_exported(msg)
+            vm.status_message.emit(msg)
+        except Exception as exc:
+            dashboard._settings_widget.notify_brain_imported(
+                f"Error al exportar cerebro: {exc}", ok=False
+            )
+
+    def import_brain_file() -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            dashboard,
+            "Importar cerebro adaptativo (.json)",
+            str(settings.storage.data_dir),
+            "Cerebro Trader (*.json)",
+        )
+        if not chosen:
+            return
+        try:
+            res = brain_sync.import_brain(Path(chosen))
+            learning_service.load_pair_state(vm.active_symbol, vm.active_timeframe)
+            chartist_assistant.publish_thought(
+                vm.active_symbol,
+                vm.active_timeframe,
+                current_market_holder[0],
+                refresh_lifecycle=True,
+            )
+            journal_widget.refresh()
+            backtest_widget.refresh_learning_panel()
+            msg = (
+                f"Cerebro unido desde {res.path.name}: +{res.trades_added} ops "
+                f"({res.trades_skipped} dup.), +{res.shadows_added} sombras, "
+                f"+{res.insights_merged} fichas, {res.buckets_rebuilt} buckets Bayesianos recalculados."
+            )
+            dashboard._settings_widget.notify_brain_imported(msg, ok=True)
+            vm.status_message.emit(msg)
+        except Exception as exc:
+            dashboard._settings_widget.notify_brain_imported(
+                f"Error al importar cerebro: {exc}", ok=False
+            )
+
+    def refresh_asset_pools_async() -> None:
+        def _eval_worker() -> None:
+            assessments = fetch_asset_pool_assessments_sync(settings.feeds.binance.rest_base_url)
+            history_bridge.push_asset_pools(list(assessments))
+
+        threading.Thread(
+            target=_eval_worker,
+            name="trader-asset-pools-eval",
+            daemon=True,
+        ).start()
+
+    dashboard.request_export_brain.connect(export_brain_file)
+    dashboard.request_import_brain.connect(import_brain_file)
+    dashboard.request_refresh_asset_pools.connect(refresh_asset_pools_async)
+    history_bridge.asset_pools_evaluated.connect(
+        dashboard._settings_widget.apply_asset_pool_assessments,
+        Qt.ConnectionType.QueuedConnection,
+    )
+    if enable_feed:
+        refresh_asset_pools_async()
     backtest_widget.proposal_approved.connect(apply_approved_proposal)
     history_bridge.autopilot_group_switch.connect(
         lambda gid: switch_group(gid, from_autopilot=True),
