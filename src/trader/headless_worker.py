@@ -16,10 +16,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from trader.adapters.bus.memory import InMemoryEventBus
+from trader.adapters.feeds.binance import wall_clock_ms
 from trader.adapters.feeds.factory import create_market_feed
 from trader.adapters.feeds.instrument_specs import BinanceInstrumentSpecProvider
 from trader.adapters.feeds.open_positions_poller import OpenPositionsPricePoller
 from trader.adapters.feeds.opportunity_scanner import scan_best_asset_opportunity
+from trader.adapters.feeds.resampling import higher_timeframe_for
 from trader.adapters.ml.scorer import BayesianLogisticScorer
 from trader.adapters.ml.trainer import SpawnTrainerRunner
 from trader.adapters.storage.signal_log import JsonlSignalLogger
@@ -378,6 +380,7 @@ def run_headless_worker(
 
     async def _run_loop() -> None:
         started_at = time.monotonic()
+        groups_meta = _groups_meta(settings)
         while not stop_event.is_set():
             if duration_s is not None and (time.monotonic() - started_at) >= duration_s:
                 break
@@ -390,12 +393,24 @@ def run_headless_worker(
                 publish=bus.publish,
                 timer=time.perf_counter,
                 history_capacity=settings.markets.history_candles,
-                market=market,
-                active_group_id=current_gid[0],
-                strategies_catalog=settings.strategies,
+                group_id=current_gid[0],
+                groups_metadata=groups_meta,
             )
             with state_lock:
                 active_signal_svc[0] = sig_svc
+
+            def _handle_history(h_sym: str, h_tf: str, cands: list[Candle]) -> None:
+                sig_svc.warmup(h_sym, h_tf, cands)
+                closed = [c for c in cands if c.is_closed]
+                if closed:
+                    repo.save_candles(closed)
+                    paper.catch_up_candles(h_sym, h_tf, closed)
+                    shadow.catch_up_candles(h_sym, h_tf, closed)
+                    chartist.warmup_history(h_sym, h_tf, closed)
+
+            def _on_monitor_evt(ev: object) -> None:
+                bus.publish(ev)
+                sig_svc.handle(ev)
 
             tracker = LatencyTracker(
                 ok_ms=settings.latency.ok_ms,
@@ -403,41 +418,63 @@ def run_headless_worker(
                 stale_limit_s=settings.latency.stale_seconds,
             )
 
-            def _on_monitor_evt(ev: object) -> None:
-                bus.publish(ev)
-                if isinstance(ev, CandleUpdated):
-                    sig_svc.handle(ev)
+            monitor_holder: list[LiveMonitor] = []
+
+            def _forward_status(event: FeedStatusChanged) -> None:
+                if monitor_holder:
+                    monitor_holder[0].handle_status(event)
+                else:
+                    bus.publish(event)
 
             feed = create_market_feed(
-                settings=settings,
                 market=market,
-                symbol=sym,
-                timeframes=(timeframe,),
-                on_status=bus.publish,
+                settings=settings,
+                on_status=_forward_status,
             )
+
+            higher_tf = higher_timeframe_for(timeframe)
+
+            async def _load_mtf_bg() -> None:
+                if higher_tf == timeframe:
+                    return
+                try:
+                    mtf_candles = await feed.fetch_historical(sym, higher_tf, 220)
+                    sig_svc.update_mtf_candles(sym, higher_tf, mtf_candles)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logging.getLogger("trader").debug(
+                        "MTF %s no disponible para %s: %s", higher_tf, sym, exc
+                    )
+
+            mtf_task = asyncio.create_task(_load_mtf_bg())
+
             monitor = LiveMonitor(
                 feed=feed,
                 tracker=tracker,
                 publish=_on_monitor_evt,
-                history_limit=settings.markets.history_candles,
+                clock_ms=wall_clock_ms,
+                stale_check_interval_s=settings.feeds.stale_check_interval_seconds,
+                on_history=_handle_history,
             )
-            hist_map = await monitor.load_initial_history()
-            for tf_k, cands in hist_map.items():
-                closed = [c for c in cands if c.is_closed]
-                if closed:
-                    repo.save_candles(closed)
-                    paper.catch_up_candles(sym, tf_k, closed)
-                    shadow.catch_up_candles(sym, tf_k, closed)
-                    chartist.warmup_history(sym, tf_k, closed)
-                sig_svc.bootstrap_history(sym, tf_k, cands)
+            monitor_holder.append(monitor)
+
+            mon_task = asyncio.create_task(
+                monitor.run(
+                    symbol=sym,
+                    timeframes=(timeframe,),
+                    history_limit=settings.markets.history_candles,
+                    duration_s=None,
+                )
+            )
 
             async def _watchdog() -> None:
-                while not stop_event.is_set():
+                while not stop_event.is_set() and not mon_task.done():
                     await asyncio.sleep(1.0)
                     _maybe_auto_export(force=False)
                     if duration_s is not None and (time.monotonic() - started_at) >= duration_s:
                         stop_event.set()
-                        await monitor.stop()
+                        mon_task.cancel()
                         return
                     with state_lock:
                         next_sym = pending_switch_sym[0]
@@ -445,15 +482,21 @@ def run_headless_worker(
                             pending_switch_sym[0] = None
                             current_sym[0] = next_sym
                     if next_sym is not None:
-                        await monitor.stop()
+                        mon_task.cancel()
                         return
-                await monitor.stop()
+                if not mon_task.done():
+                    mon_task.cancel()
 
             wd_task = asyncio.create_task(_watchdog())
             try:
-                await monitor.run()
+                await mon_task
+            except asyncio.CancelledError:
+                pass
             finally:
                 wd_task.cancel()
+                if not mtf_task.done():
+                    mtf_task.cancel()
+                await feed.close()
                 with state_lock:
                     active_signal_svc[0] = None
 
