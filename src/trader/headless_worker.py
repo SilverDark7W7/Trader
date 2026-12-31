@@ -48,6 +48,7 @@ from trader.domain.events import (
     PaperTradeClosed,
     ShadowTradeResolved,
     SignalConfirmed,
+    SignalPreparing,
 )
 from trader.domain.latency import LatencyTracker
 from trader.domain.learning.models import AutoPilotConfig
@@ -124,6 +125,24 @@ def run_headless_worker(
         ts = datetime.now().strftime("%H:%M:%S")
         if isinstance(ev, FeedStatusChanged):
             print(f"[{ts}] [FEED] {ev.status.value.upper()} {ev.detail}", flush=True)
+        elif isinstance(ev, CandleUpdated) and ev.candle.is_closed:
+            c = ev.candle
+            p_bal = paper.balance if paper_ref[0] is not None else init_bal
+            p_open = len(paper.open_positions) if paper_ref[0] is not None else 0
+            sh_open = shadow_ref[0].open_count() if shadow_ref[0] is not None else 0
+            print(
+                f"[{ts}] [VELA] {c.symbol} {c.timeframe} cierre={c.close:g} | "
+                f"Playbook: {current_gid[0]} | Paper: ${p_bal:,.2f} ({p_open} abiertas, {sh_open} sombras)",
+                flush=True,
+            )
+        elif isinstance(ev, SignalPreparing):
+            s = ev.signal
+            side_t = "COMPRA" if (s.side and s.side.value == "buy") else "VENTA"
+            print(
+                f"[{ts}] [CASI LISTO {s.confluences}/{s.max_confluences}] "
+                f"{s.symbol} {s.timeframe} {side_t} @ {s.price:g} ({s.reason})",
+                flush=True,
+            )
         elif isinstance(ev, SignalConfirmed):
             s = ev.signal
             side_t = "COMPRA" if (s.side and s.side.value == "buy") else "VENTA"
@@ -152,7 +171,7 @@ def run_headless_worker(
         elif isinstance(ev, AutoPilotStateChanged):
             st = "FRENADO" if ev.braked else ("ACTIVO" if ev.enabled else "OFF")
             print(f"[{ts}] [AUTO {st}] {ev.reason}", flush=True)
-        elif isinstance(ev, ChartistNotice) and ev.kind in ("advisory", "promoted", "demoted", "executed"):
+        elif isinstance(ev, ChartistNotice) and ev.kind in ("shadow", "advisory", "promoted", "demoted", "executed", "blocked"):
             print(f"[{ts}] {ev.message}", flush=True)
         elif isinstance(ev, ShadowTradeResolved):
             sh = ev.shadow_trade
@@ -162,6 +181,9 @@ def run_headless_worker(
                 flush=True,
             )
 
+    paper_ref: list[PaperTrader | None] = [None]
+    shadow_ref: list[ShadowTracker | None] = [None]
+    current_gid = [ui_prefs.active_group_for(market.value)]
     bus.subscribe(object, _print_event)
 
     journal = JournalService(
@@ -215,6 +237,7 @@ def run_headless_worker(
         spec_provider=spec_provider,
     )
     paper.enabled = True
+    paper_ref[0] = paper
     bus.subscribe(object, paper.handle)
 
     shadow = ShadowTracker(
@@ -223,6 +246,7 @@ def run_headless_worker(
         fee_bps_per_side=ui_prefs.paper_fee_bps_per_side,
         spread_bps=ui_prefs.paper_spread_bps,
     )
+    shadow_ref[0] = shadow
 
     def _cached_after(sym: str, tf: str, start_ms: int) -> list[Candle]:
         return repo.load_candles(sym, tf, start_ms=start_ms)
@@ -245,7 +269,6 @@ def run_headless_worker(
 
     state_lock = threading.Lock()
     current_sym = [active_symbol]
-    current_gid = [ui_prefs.active_group_for(market.value)]
     pending_switch_sym: list[str | None] = [None]
     stop_event = threading.Event()
     active_signal_svc: list[SignalService | None] = [None]
@@ -288,6 +311,9 @@ def run_headless_worker(
                     )
                     with state_lock:
                         pending_switch_sym[0] = dec.target_symbol.upper()
+                else:
+                    ts_now = datetime.now().strftime("%H:%M:%S")
+                    print(f"[{ts_now}] [AUTO PAR] Mantiene {cur_s} — {dec.reason}", flush=True)
             except Exception as exc:
                 logging.getLogger("trader").warning("Worker asset scan error: %s", exc)
             finally:
