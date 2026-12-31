@@ -836,7 +836,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--group", default=None, help="Ejecuta un grupo/playbook específico (ej. tendencia_institucional).")
     bt.add_argument("--compare-groups", action="store_true", help="Compara los 5 grupos núcleo con IndicatorHub.")
     bt.add_argument("--capital", type=float, default=None, help="Capital inicial.")
-    bt.add_argument("--risk-pct", type=float, default=None, help="Riesgo por operación (%).")
+    bt.add_argument("--risk-pct", type=float, default=None, help="Riesgo por operación (%%).")
     bt.add_argument("--commission-bps", type=float, default=None, help="Comisión por lado en bps.")
     bt.add_argument("--spread-bps", type=float, default=None, help="Spread total en bps.")
     bt.add_argument("--max-hold", type=int, default=None, help="Máximo de velas abiertas (0=sin límite).")
