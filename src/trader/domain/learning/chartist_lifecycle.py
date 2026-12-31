@@ -82,11 +82,15 @@ def evaluate_chartist_lifecycle(
     probability_tp: float = 0.50,
     drift_state: str = "WARMUP",
     recent_net_rs: tuple[float, ...] = (),
+    rr_reward: float = 2.0,
     config: ChartistLifecycleConfig | None = None,
 ) -> ChartistPatternStatus:
     """Evalúa de forma pura si un patrón permanece en Cuarentena, asciende o se degrada por Drift."""
     cfg = config or ChartistLifecycleConfig()
     drift_u = (drift_state or "WARMUP").upper()
+    # En R:R 1:2 el punto de equilibrio es 33.3%: exigir 52% fijo bloqueaba patrones rentables (+0.30R con 43.6% WR).
+    breakeven_prob = 1.0 / (1.0 + max(1.0, float(rr_reward)))
+    eff_min_prob = min(cfg.min_probability_tp, breakeven_prob + 0.03)
 
     # 1) Regla de Descenso automático: si estaba VALIDADO_ACTIVO y cae en Drift o E[R] rodante <= 0
     if previous_state == "VALIDADO_ACTIVO":
@@ -155,7 +159,7 @@ def evaluate_chartist_lifecycle(
     if (
         sample_size >= cfg.min_samples_promote
         and net_expectancy_r > cfg.min_net_expectancy_r
-        and probability_tp >= cfg.min_probability_tp
+        and probability_tp >= eff_min_prob
         and drift_u != "DRIFT_DETECTED"
     ):
         return ChartistPatternStatus(
@@ -180,8 +184,8 @@ def evaluate_chartist_lifecycle(
         missing.append(f"muestra {sample_size}/{cfg.min_samples_promote}")
     if net_expectancy_r <= cfg.min_net_expectancy_r:
         missing.append(f"E[R] neto {net_expectancy_r:+.2f}R <= +{cfg.min_net_expectancy_r:.2f}R")
-    if probability_tp < cfg.min_probability_tp:
-        missing.append(f"P(TP) {probability_tp*100:.0f}% < {cfg.min_probability_tp*100:.0f}%")
+    if probability_tp < eff_min_prob:
+        missing.append(f"P(TP) {probability_tp*100:.0f}% < {eff_min_prob*100:.0f}%")
     if drift_u == "DRIFT_DETECTED":
         missing.append("Drift detectado")
     return ChartistPatternStatus(
@@ -285,12 +289,17 @@ def evaluate_chartist_advisory(
 
     prob_threshold = max(cfg.high_confidence_prob_floor, cfg.min_probability_tp + 0.05)
     has_evidence = status.state == "VALIDADO_ACTIVO" or eff_n >= 15
+    # Alta confianza: P(TP) >= 60% con E[R] > +0.05R, O patrón 1:2 validado con ventaja neta fuerte (>= +0.15R y WR >= 42%)
+    strong_rr_edge = (
+        status.state == "VALIDADO_ACTIVO"
+        and eff_prob >= 0.42
+        and eff_net_r >= 0.15
+    )
     high_conf = (
         has_evidence
         and side_edge.edge_ok
         and status.drift_state != "DRIFT_DETECTED"
-        and eff_prob >= prob_threshold
-        and eff_net_r > cfg.min_net_expectancy_r
+        and ((eff_prob >= prob_threshold and eff_net_r > cfg.min_net_expectancy_r) or strong_rr_edge)
     )
 
     if market_aligned is True:

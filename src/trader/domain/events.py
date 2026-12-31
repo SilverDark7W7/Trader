@@ -262,3 +262,4 @@ class ChartistThoughtUpdated:
     thought: str
     last_kind: str = "idle"  # "idle" | "shadow" | "advisory" | "executed" | "blocked" | "promoted" | "demoted"
     candles_seen: int = 0
+    shadow_count: int = 0

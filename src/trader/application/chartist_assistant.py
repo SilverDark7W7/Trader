@@ -144,6 +144,19 @@ class ChartistAssistantService:
                 names.append(CHARTIST_PATTERN_NAMES.get(pid, pid))
         return tuple(names)
 
+    def _count_chartist_shadows(self, market: MarketType, timeframe: str) -> int:
+        shadows = self._repo.list_shadow_trades(timeframe=timeframe, resolved_only=False, limit=500)
+        count = 0
+        for sh in shadows:
+            if not is_chartist_pattern(sh.strategy_group_id):
+                continue
+            sh_sym = sh.symbol.upper()
+            is_crypto = sh_sym.endswith(("USDT", "BUSD", "USDC", "FDUSD", "BTC", "ETH")) and len(sh_sym) > 4
+            sh_mkt = MarketType.CRYPTO if is_crypto else MarketType.FOREX
+            if sh_mkt is market:
+                count += 1
+        return count
+
     def publish_thought(
         self,
         symbol: str,
@@ -165,6 +178,7 @@ class ChartistAssistantService:
             allow_ex = self.allow_execution
             seen = self._closed_candles_seen.get((sym, timeframe), 0)
         validated = self._validated_names_for(market, timeframe)
+        sh_count = self._count_chartist_shadows(market, timeframe)
         if not en:
             badge = "OFF"
             txt = "Desactivado en Configuración."
@@ -189,6 +203,7 @@ class ChartistAssistantService:
                 thought=txt,
                 last_kind=kind_eff,
                 candles_seen=seen,
+                shadow_count=sh_count,
             )
         )
 

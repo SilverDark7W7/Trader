@@ -990,5 +990,35 @@ def test_chartist_strictly_follows_active_symbol_and_drops_stale_candles(tmp_pat
         assert shadow.open_count("ETHUSDT") == 1
 
 
+def test_chartist_lifecycle_promotes_profitable_rr_1_to_2_pattern_with_43pct_wr() -> None:
+    """Regresión: en R:R 1:2, un patrón VALIDADO con 43.6% WR y +0.30R neto debe ascender (no quedar en 0/10)."""
+    st_good = evaluate_chartist_lifecycle(
+        market=MarketType.CRYPTO,
+        timeframe="15m",
+        pattern_id="chartist_double_top_bottom",
+        previous_state="SHADOW_ONLY",
+        sample_size=102,
+        net_expectancy_r=0.299,
+        probability_tp=0.436,
+        drift_state="HEALTHY",
+        rr_reward=2.0,
+    )
+    assert st_good.state == "VALIDADO_ACTIVO"
+
+    # En 5m con E[R] negativo sigue protegido en cuarentena SHADOW_ONLY
+    st_bad = evaluate_chartist_lifecycle(
+        market=MarketType.CRYPTO,
+        timeframe="5m",
+        pattern_id="chartist_double_top_bottom",
+        previous_state="SHADOW_ONLY",
+        sample_size=126,
+        net_expectancy_r=-0.274,
+        probability_tp=0.313,
+        drift_state="HEALTHY",
+        rr_reward=2.0,
+    )
+    assert st_bad.state == "SHADOW_ONLY"
+
+
 
 

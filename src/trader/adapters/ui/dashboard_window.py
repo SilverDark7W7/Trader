@@ -1597,10 +1597,12 @@ class DashboardWindow(QMainWindow):
             self._lbl_chartist_validated.setStyleSheet(f"color: {COLOR_GREEN}; font-size: 10px; font-weight: 700;")
             self._lbl_chartist_validated.setToolTip("Patrones VALIDADO_ACTIVO:\n• " + "\n• ".join(th.validated_patterns))
         else:
-            self._lbl_chartist_validated.setText(f"Validados ({th.timeframe}): 0/{total_pat} (cuarentena)")
+            sh_extra = f" · Sombra: {th.shadow_count}" if th.shadow_count > 0 else " (cuarentena)"
+            self._lbl_chartist_validated.setText(f"Validados ({th.timeframe}): 0/{total_pat}{sh_extra}")
             self._lbl_chartist_validated.setStyleSheet(f"color: {TEXT_MUTED}; font-size: 10px; font-weight: 700;")
             self._lbl_chartist_validated.setToolTip(
-                "Ningún patrón ha superado aún la cuarentena en esta temporalidad. Ejecuta Auto-Estudio o deja aprender en Sombra."
+                f"En {th.timeframe} ningún patrón ha superado aún la cuarentena ({th.shadow_count} detecciones en Sombra). "
+                "En 15m suelen validarse más rápido; ejecuta Auto-Estudio o deja aprender en Sombra."
             )
 
         t_col = (
