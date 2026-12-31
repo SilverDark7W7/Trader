@@ -168,7 +168,7 @@ class UiPreferences:
     paper_allow_short: bool = True
     paper_min_notional_usd: float = 5.0
     paper_min_sl_pct: float = 0.15
-    paper_fee_bps_per_side: float = 10.0
+    paper_fee_bps_per_side: float = 5.0
     paper_spread_bps: float = 2.0
     paper_auto_breakeven_enabled: bool = True
     paper_auto_breakeven_trigger_r: float = 1.2

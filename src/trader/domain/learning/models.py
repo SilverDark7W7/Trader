@@ -194,7 +194,7 @@ class AutoPilotConfig:
     max_same_side_positions: int = 2
     sl_cooldown_candles: int = 3
     max_friction_r: float = 0.35
-    fee_bps_per_side: float = 10.0
+    fee_bps_per_side: float = 5.0
     spread_bps: float = 2.0
 
 

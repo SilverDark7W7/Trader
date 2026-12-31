@@ -1408,7 +1408,7 @@ def test_bloque1_mejora0_net_friction_live_offline_shadow_and_antifriction_filte
     # 1) Validación y persistencia en UiPreferences
     prefs_p = tmp_path / "b1_m0_prefs.json"
     default_p = UiPreferences()
-    assert default_p.paper_fee_bps_per_side == 10.0
+    assert default_p.paper_fee_bps_per_side == 5.0
     assert default_p.paper_spread_bps == 2.0
     assert default_p.auto_max_friction_r == 0.35
     clamped = UiPreferences(
