@@ -381,6 +381,10 @@ def run_desktop_ui(
             block_counter_mtf_trending=ui_prefs.auto_block_counter_mtf_trending,
             futures_context_enabled=ui_prefs.auto_futures_context_enabled,
             block_extreme_funding_crowding=ui_prefs.auto_block_extreme_funding_crowding,
+            dynamic_risk_enabled=ui_prefs.auto_dynamic_risk_enabled,
+            min_dynamic_risk_pct=ui_prefs.auto_min_dynamic_risk_pct,
+            max_dynamic_risk_pct=ui_prefs.auto_max_dynamic_risk_pct,
+            max_total_open_risk_pct=ui_prefs.auto_max_total_open_risk_pct,
         ),
         publish=bus.publish,
         on_switch_group=history_bridge.push_group_switch,
@@ -859,6 +863,10 @@ def run_desktop_ui(
                 block_counter_mtf_trending=new_prefs.auto_block_counter_mtf_trending,
                 futures_context_enabled=new_prefs.auto_futures_context_enabled,
                 block_extreme_funding_crowding=new_prefs.auto_block_extreme_funding_crowding,
+                dynamic_risk_enabled=new_prefs.auto_dynamic_risk_enabled,
+                min_dynamic_risk_pct=new_prefs.auto_min_dynamic_risk_pct,
+                max_dynamic_risk_pct=new_prefs.auto_max_dynamic_risk_pct,
+                max_total_open_risk_pct=new_prefs.auto_max_total_open_risk_pct,
             )
         )
         futures_provider.enabled = new_prefs.auto_futures_context_enabled

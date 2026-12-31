@@ -116,6 +116,9 @@ class ModelWeights:
     brier_oos: float
     expectancy_r_oos: float
     trained_at: datetime
+    model_type: str = "logistic_l2"  # "logistic_l2" | "gbdt_d2_v1"
+    model_payload: dict[str, object] | None = None
+    folds_evaluated: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +211,10 @@ class AutoPilotConfig:
     futures_context_enabled: bool = True
     block_extreme_funding_crowding: bool = True
     extreme_funding_bps_threshold: float = 8.0
+    dynamic_risk_enabled: bool = True
+    min_dynamic_risk_pct: float = 1.0
+    max_dynamic_risk_pct: float = 2.5
+    max_total_open_risk_pct: float = 4.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,3 +254,6 @@ class TrainingOutcome:
     weights: ModelWeights | None
     previous_brier_oos: float | None = None
     previous_expectancy_r_oos: float | None = None
+    winner_kind: str = "BAYESIAN_ONLY"  # "BAYESIAN_ONLY" | "LOGISTIC_L2" | "GBDT_D2"
+    folds_evaluated: int = 0
+    candidate_metrics: dict[str, dict[str, float]] | None = None

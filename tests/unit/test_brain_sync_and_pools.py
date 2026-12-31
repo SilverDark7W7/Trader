@@ -213,7 +213,7 @@ def test_brain_export_import_merges_deduplicates_and_rebuilds_bayesian_idempoten
         pool_buckets = repo2.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
         imp_bucket = [b for b in pool_buckets if b.strategy_group_id == "impulso_rapido"]
         assert len(imp_bucket) == 1
-        assert imp_bucket[0].wins == 2.0
+        assert 1.95 <= imp_bucket[0].wins <= 2.0  # Time-Decay exponencial sobre 1.5h (~1.999), nunca 3
         assert imp_bucket[0].losses == 0.0
 
         # Re-importar el MISMO archivo una 2ª vez -> 100% idempotente, NO infla ningún contador!
@@ -222,7 +222,7 @@ def test_brain_export_import_merges_deduplicates_and_rebuilds_bayesian_idempoten
         assert imp2.shadows_added == 0
         pool_buckets_after = repo2.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
         imp_bucket_after = [b for b in pool_buckets_after if b.strategy_group_id == "impulso_rapido"]
-        assert imp_bucket_after[0].wins == 2.0
+        assert abs(imp_bucket_after[0].wins - imp_bucket[0].wins) < 1e-6
 
 
 def test_crypto_asset_pools_assessment_and_scanner_isolation(tmp_path: Path) -> None:
@@ -556,13 +556,13 @@ def test_overlapping_shadows_collapse_in_pool_trainer_and_live_learning(tmp_path
 
         pool_buckets = repo.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
         pool_total = sum(b.total for b in pool_buckets)
-        assert pool_total == 17.0
+        assert 16.5 <= pool_total <= 17.0  # 17 eventos físicos con Time-Decay (jamás 21)
 
         avax_buckets = repo.list_bayesian_buckets(symbol="AVAXUSDT", timeframe="15m")
         avax_eng = [b for b in avax_buckets if b.strategy_group_id == "chartist_engulfing"]
         assert len(avax_eng) == 1
-        assert avax_eng[0].total == 1.0  # 2 fires del mismo patrón en el mismo movimiento -> 1
-        assert sum(b.total for b in avax_buckets) == 4.0  # 4 patrones distintos evaluados 1 vez cada uno
+        assert 0.90 <= avax_eng[0].total <= 1.0  # 2 fires del mismo patrón en el mismo movimiento -> 1
+        assert 3.60 <= sum(b.total for b in avax_buckets) <= 4.0  # 4 patrones distintos evaluados 1 vez cada uno
 
         # 2) Entrenador Walk-Forward colapsa el bloque AVAX (5 -> 1): solo 17 muestras < 20 -> RECHAZA
         runner = SpawnTrainerRunner()

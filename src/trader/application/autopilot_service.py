@@ -24,7 +24,13 @@ from trader.domain.events import (
 )
 from trader.domain.journal.context import classify_market_session
 from trader.domain.journal.levels import compute_structural_sl_tp
+from trader.domain.journal.metrics import compute_friction_r
 from trader.domain.journal.risk_advisor import recommend_trade_levels
+from trader.domain.trading.position_sizing import (
+    ChartistAlignment,
+    DynamicRiskConfig,
+    compute_dynamic_risk_pct,
+)
 from trader.domain.learning.autopilot import (
     AutoPilotState,
     evaluate_autopilot_entry,
@@ -641,7 +647,7 @@ class AutoPilotService:
 
             if decision.allow_entry and decision.action == "EXECUTE_PAPER":
                 # Consultar aviso de alta confianza del Auxiliar Chartista (O(1), nunca bloquea 4/4)
-                eff_risk_mult = decision.risk_multiplier
+                chartist_align: ChartistAlignment = "NEUTRAL"
                 adv_note = ""
                 adv_provider = self._chartist_advisory_provider
                 if adv_provider is not None:
@@ -649,6 +655,7 @@ class AutoPilotService:
                     if adv is not None and adv.high_confidence:
                         adv_dir = "COMPRA" if adv.direction is Side.BUY else "VENTA"
                         if adv.direction is sig.side:
+                            chartist_align = "SUPPORT"
                             adv_note = (
                                 f" · Confluencia Auxiliar Chartista ({adv.pattern_name} "
                                 f"{adv_dir} {adv.probability_tp * 100:.0f}%)"
@@ -668,10 +675,10 @@ class AutoPilotService:
                                 )
                             )
                         else:
-                            eff_risk_mult = min(eff_risk_mult, 0.75)
+                            chartist_align = "CONTRADICT"
                             adv_note = (
                                 f" · ⚠ Auxiliar Chartista advierte {adv_dir} ({adv.pattern_name} "
-                                f"{adv.probability_tp * 100:.0f}%, riesgo reducido a {eff_risk_mult:.2f}×)"
+                                f"{adv.probability_tp * 100:.0f}%)"
                             )
                             self._publish(
                                 ChartistNotice(
@@ -682,11 +689,75 @@ class AutoPilotService:
                                     message=(
                                         f"[Auxiliar Chartista] ⚠ Advierte señal contraria ({adv_dir} "
                                         f"{adv.pattern_name} {adv.probability_tp * 100:.0f}%) frente a "
-                                        f"entrada {sig.side.value.upper()} del sistema; riesgo cauteloso {eff_risk_mult:.2f}×."
+                                        f"entrada {sig.side.value.upper()} del sistema; riesgo cauteloso 0.75×."
                                     ),
                                     side=adv.direction,
                                 )
                             )
+
+                # Mejora 3: Riesgo Dinámico por Convicción + Control de Drawdown + Techo vivo 4.0%
+                eff_fee_d = cfg.fee_bps_per_side if self._paper.market is MarketType.CRYPTO else 0.0
+                _fp_d, fr_d = compute_friction_r(
+                    sig.price,
+                    decision.stop_loss,
+                    fee_bps_per_side=eff_fee_d,
+                    spread_bps=cfg.spread_bps,
+                )
+                dyn = compute_dynamic_risk_pct(
+                    base_risk_pct=self._paper.base_risk_pct,
+                    is_warmup=(score.source == "warmup"),
+                    is_drift=(drift is not None and drift.state == "DRIFT_DETECTED"),
+                    probability_tp=score.probability_tp,
+                    expected_r_net=(score.expected_r - fr_d),
+                    mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
+                    chartist_alignment=chartist_align,
+                    taker_imbalance=float(enriched_ind.get("taker_imbalance", 0.0)),
+                    oi_change_pct=float(enriched_ind.get("oi_change_pct", 0.0)),
+                    consecutive_losses=consec,
+                    open_live_risk_pct=self._paper.open_live_risk_pct,
+                    config=DynamicRiskConfig(
+                        enabled=cfg.dynamic_risk_enabled,
+                        min_risk_pct=cfg.min_dynamic_risk_pct,
+                        max_risk_pct=cfg.max_dynamic_risk_pct,
+                        max_total_open_risk_pct=cfg.max_total_open_risk_pct,
+                    ),
+                )
+                if not dyn.accepted:
+                    skip_msg = f"AUTO RIESGO · {dyn.reject_reason}"
+                    ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
+                    self._shadow.record_rejected(
+                        symbol=sym,
+                        timeframe=sig.timeframe,
+                        strategy_group_id=gid,
+                        side=sig.side,
+                        entry_price=sig.price,
+                        stop_loss=decision.stop_loss,
+                        take_profit=decision.take_profit,
+                        probability_tp=score.probability_tp,
+                        rejection_reason=skip_msg,
+                        regime=ctx.regime if ctx is not None else "",
+                        session=classify_market_session(ts_dt),
+                        mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
+                        opened_at=ts_dt,
+                        indicators_snapshot=enriched_ind,
+                    )
+                    self._publish(
+                        AutoPilotSignalSkipped(
+                            symbol=sym,
+                            timeframe=sig.timeframe,
+                            reason=skip_msg,
+                            open_count=open_total,
+                            max_open=max(1, int(cfg.max_open_positions)),
+                            category="risk_cap",
+                        )
+                    )
+                    self._on_note(skip_msg)
+                    return
+
+                eff_risk_mult = dyn.multiplier
+                sizing_note = dyn.summary
+                enriched_ind["effective_risk_pct"] = dyn.effective_risk_pct
+                enriched_ind["risk_multiplier"] = eff_risk_mult
 
                 opened = self._paper.open_autopilot_trade(
                     symbol=sym,
@@ -701,6 +772,7 @@ class AutoPilotService:
                     regime=ctx.regime if ctx is not None else "",
                     mtf_trend=ctx.mtf_direction if ctx is not None else "",
                     mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
+                    sizing_reason=sizing_note,
                 )
                 if opened is None:
                     # Regla de broker rechazó la orden -> alerta clara + Modo Sombra (no perder estadística)
@@ -739,7 +811,7 @@ class AutoPilotService:
                     self._state.idle_symbol = sym
                     self._state.idle_closed_candles = 0
                 self._on_note(
-                    f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason}{level_note}{adv_note}"
+                    f"Auto (Paper) abrió {sig.side.value.upper()} {sym}: {decision.reason} · {sizing_note}{level_note}{adv_note}"
                 )
                 # La operación recién abierta queda vigilada en 2º plano (OpenPositionsPricePoller):
                 # si todavía queda cupo global libre, buscar de inmediato otro par libre operable.
@@ -898,6 +970,38 @@ class AutoPilotService:
         if not (decision.allow_entry and decision.action == "EXECUTE_PAPER"):
             return False, decision.reason
 
+        eff_fee_e = cfg.fee_bps_per_side if self._paper.market is MarketType.CRYPTO else 0.0
+        _fp_e, fr_e = compute_friction_r(
+            entry_price,
+            decision.stop_loss,
+            fee_bps_per_side=eff_fee_e,
+            spread_bps=cfg.spread_bps,
+        )
+        dyn_ext = compute_dynamic_risk_pct(
+            base_risk_pct=self._paper.base_risk_pct,
+            is_warmup=(score.source == "warmup"),
+            is_drift=(drift is not None and drift.state == "DRIFT_DETECTED"),
+            probability_tp=score.probability_tp,
+            expected_r_net=(score.expected_r - fr_e),
+            mtf_aligned=mtf_aligned,
+            chartist_alignment="SUPPORT",
+            taker_imbalance=float(ext_ind.get("taker_imbalance", 0.0)),
+            oi_change_pct=float(ext_ind.get("oi_change_pct", 0.0)),
+            consecutive_losses=consec,
+            open_live_risk_pct=self._paper.open_live_risk_pct,
+            config=DynamicRiskConfig(
+                enabled=cfg.dynamic_risk_enabled,
+                min_risk_pct=cfg.min_dynamic_risk_pct,
+                max_risk_pct=cfg.max_dynamic_risk_pct,
+                max_total_open_risk_pct=cfg.max_total_open_risk_pct,
+            ),
+        )
+        if not dyn_ext.accepted:
+            return False, f"AUTO RIESGO · {dyn_ext.reject_reason}"
+
+        ext_ind["effective_risk_pct"] = dyn_ext.effective_risk_pct
+        ext_ind["risk_multiplier"] = dyn_ext.multiplier
+
         opened = self._paper.open_autopilot_trade(
             symbol=sym,
             timeframe=timeframe,
@@ -905,12 +1009,13 @@ class AutoPilotService:
             entry_price=entry_price,
             stop_loss=decision.stop_loss,
             take_profit=decision.take_profit,
-            risk_multiplier=decision.risk_multiplier,
+            risk_multiplier=dyn_ext.multiplier,
             indicators_snapshot=ext_ind,
             strategy_group_id=pattern_id,
             regime=regime,
             mtf_trend=mtf_trend,
             mtf_aligned=mtf_aligned,
+            sizing_reason=dyn_ext.summary,
         )
         if opened is None:
             return False, self._paper.last_rejection_reason or "BROKER: orden rechazada"

@@ -163,6 +163,7 @@ class JournalService:
         mtf_trend: str = "",
         mtf_aligned: bool | None = None,
         has_real_volume: bool | None = None,
+        notes: str = "",
     ) -> TradeRecord:
         ts_open = opened_at or datetime.now(tz=UTC)
         ind = dict(indicators_snapshot or {})
@@ -184,6 +185,7 @@ class JournalService:
             entry_price=entry_price,
             stop_loss=stop_loss,
             take_profit=take_profit,
+            notes=notes,
             before_screenshot=before_screenshot,
             indicators_snapshot=ind,
             strategy_group_id=strategy_group_id,

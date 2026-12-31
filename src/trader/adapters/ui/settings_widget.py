@@ -567,6 +567,80 @@ class SettingsWidget(QWidget):
         fut_row.addStretch(1)
         sec_auto_lay.addLayout(fut_row)
 
+        # Fila 5c: Mejora 3 — Riesgo Dinámico por Convicción + Techo duro de riesgo vivo
+        dyn_row = QHBoxLayout()
+        dyn_row.setSpacing(8)
+        self._chk_auto_dyn_risk = QCheckBox("Riesgo dinámico:")
+        self._chk_auto_dyn_risk.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 700;")
+        self._chk_auto_dyn_risk.setToolTip(
+            "Reduce riesgo en Warmup/racha negativa (0.50×–0.75×) y sube a 1.25× solo en alta convicción."
+        )
+        self._chk_auto_dyn_risk.toggled.connect(self._emit_live)
+        dyn_row.addWidget(self._chk_auto_dyn_risk)
+
+        dyn_row.addWidget(QLabel("Mín:"))
+        self._spin_dyn_min = QDoubleSpinBox()
+        self._spin_dyn_min.setRange(0.25, 2.0)
+        self._spin_dyn_min.setDecimals(2)
+        self._spin_dyn_min.setSingleStep(0.25)
+        self._spin_dyn_min.setSuffix("%")
+        self._spin_dyn_min.valueChanged.connect(self._emit_live)
+        dyn_row.addWidget(self._spin_dyn_min)
+
+        dyn_row.addWidget(QLabel("Máx:"))
+        self._spin_dyn_max = QDoubleSpinBox()
+        self._spin_dyn_max.setRange(1.0, 3.5)
+        self._spin_dyn_max.setDecimals(2)
+        self._spin_dyn_max.setSingleStep(0.25)
+        self._spin_dyn_max.setSuffix("%")
+        self._spin_dyn_max.valueChanged.connect(self._emit_live)
+        dyn_row.addWidget(self._spin_dyn_max)
+
+        dyn_row.addWidget(QLabel("Techo vivo:"))
+        self._spin_dyn_cap = QDoubleSpinBox()
+        self._spin_dyn_cap.setRange(1.0, 6.0)
+        self._spin_dyn_cap.setDecimals(1)
+        self._spin_dyn_cap.setSingleStep(0.5)
+        self._spin_dyn_cap.setSuffix("%")
+        self._spin_dyn_cap.setToolTip(
+            "Riesgo vivo máximo simultáneo en toda la cuenta (posiciones en Auto-BE neto cuentan 0%)."
+        )
+        self._spin_dyn_cap.valueChanged.connect(self._emit_live)
+        dyn_row.addWidget(self._spin_dyn_cap)
+        dyn_row.addStretch(1)
+        sec_auto_lay.addLayout(dyn_row)
+
+        # Fila 5d: Mejora 5 — Time-Decay + GBDT Campeón vs. Retador
+        td_row = QHBoxLayout()
+        td_row.setSpacing(8)
+        self._chk_time_decay = QCheckBox("Time-Decay (vida media):")
+        self._chk_time_decay.setToolTip(
+            "Da más peso al mercado reciente en Bayesiano y Walk-Forward sin borrar memoria estructural."
+        )
+        self._chk_time_decay.toggled.connect(self._emit_live)
+        td_row.addWidget(self._chk_time_decay)
+
+        self._spin_half_life = QDoubleSpinBox()
+        self._spin_half_life.setRange(7.0, 180.0)
+        self._spin_half_life.setDecimals(0)
+        self._spin_half_life.setSingleStep(5.0)
+        self._spin_half_life.setSuffix(" d")
+        self._spin_half_life.valueChanged.connect(self._emit_live)
+        td_row.addWidget(self._spin_half_life)
+
+        td_row.addWidget(QLabel("Mín. GBDT:"))
+        self._spin_gbdt_min = QSpinBox()
+        self._spin_gbdt_min.setRange(100, 500)
+        self._spin_gbdt_min.setSingleStep(25)
+        self._spin_gbdt_min.setSuffix(" ops")
+        self._spin_gbdt_min.setToolTip(
+            "Muestra limpia mínima para habilitar al retador GBDT (profundidad 2) frente a Logística L2."
+        )
+        self._spin_gbdt_min.valueChanged.connect(self._emit_live)
+        td_row.addWidget(self._spin_gbdt_min)
+        td_row.addStretch(1)
+        sec_auto_lay.addLayout(td_row)
+
         # Fila 6: Gestión autónoma en Paper (Auto-Breakeven neto + Auto-Trailing opcional)
         mgmt_row = QHBoxLayout()
         mgmt_row.setSpacing(10)
@@ -874,6 +948,13 @@ class SettingsWidget(QWidget):
             self._chk_auto_block_counter_mtf.setChecked(clean.auto_block_counter_mtf_trending)
             self._chk_auto_futures_ctx.setChecked(clean.auto_futures_context_enabled)
             self._chk_auto_block_funding.setChecked(clean.auto_block_extreme_funding_crowding)
+            self._chk_auto_dyn_risk.setChecked(clean.auto_dynamic_risk_enabled)
+            self._spin_dyn_min.setValue(clean.auto_min_dynamic_risk_pct)
+            self._spin_dyn_max.setValue(clean.auto_max_dynamic_risk_pct)
+            self._spin_dyn_cap.setValue(clean.auto_max_total_open_risk_pct)
+            self._chk_time_decay.setChecked(clean.learning_time_decay_enabled)
+            self._spin_half_life.setValue(clean.learning_half_life_days)
+            self._spin_gbdt_min.setValue(clean.learning_gbdt_min_samples)
             self._chk_paper_auto_be.setChecked(clean.paper_auto_breakeven_enabled)
             self._spin_paper_be_trigger.setValue(clean.paper_auto_breakeven_trigger_r)
             self._chk_paper_auto_trailing.setChecked(clean.paper_auto_trailing_enabled)
@@ -924,6 +1005,13 @@ class SettingsWidget(QWidget):
             auto_block_counter_mtf_trending=self._chk_auto_block_counter_mtf.isChecked(),
             auto_futures_context_enabled=self._chk_auto_futures_ctx.isChecked(),
             auto_block_extreme_funding_crowding=self._chk_auto_block_funding.isChecked(),
+            auto_dynamic_risk_enabled=self._chk_auto_dyn_risk.isChecked(),
+            auto_min_dynamic_risk_pct=self._spin_dyn_min.value(),
+            auto_max_dynamic_risk_pct=self._spin_dyn_max.value(),
+            auto_max_total_open_risk_pct=self._spin_dyn_cap.value(),
+            learning_time_decay_enabled=self._chk_time_decay.isChecked(),
+            learning_half_life_days=self._spin_half_life.value(),
+            learning_gbdt_min_samples=self._spin_gbdt_min.value(),
             auto_max_friction_r=self._spin_auto_max_friction.value(),
             paper_fee_bps_per_side=self._spin_paper_fee_bps.value(),
             paper_spread_bps=self._spin_paper_spread_bps.value(),

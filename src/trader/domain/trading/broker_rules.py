@@ -117,6 +117,9 @@ class SizedOrder:
     friction_pct: float
     friction_r: float
     estimated_fee_usd: float
+    risk_multiplier: float = 1.0
+    effective_risk_pct: float = 0.0
+    sizing_reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,6 +289,7 @@ def validate_and_size_order(
     rules: BrokerAccountRules,
     spec: InstrumentSpec,
     risk_multiplier: float = 1.0,
+    sizing_reason: str = "",
 ) -> OrderValidationResult:
     """Aplica los candados reales de broker en O(1) con Decimal y devuelve SizedOrder normalizado."""
     # Candado 1: Cortos permitidos
@@ -376,7 +380,7 @@ def validate_and_size_order(
         )
 
     d_sl_pct = d_sl_dist / d_entry
-    mult = max(0.25, min(1.5, float(risk_multiplier)))
+    mult = max(0.10, min(2.5, float(risk_multiplier)))
     d_desired_risk = _to_dec(max(0.0, float(equity))) * (_to_dec(max(0.0, float(risk_pct))) / Decimal("100")) * _to_dec(mult)
     d_desired_notional = d_desired_risk / d_sl_pct
     d_buying_power = _to_dec(buying_power)
@@ -445,6 +449,9 @@ def validate_and_size_order(
         friction_pct=round(friction_pct, 8),
         friction_r=round(friction_r, 6),
         estimated_fee_usd=estimated_fee_usd,
+        risk_multiplier=round(mult, 4),
+        effective_risk_pct=round((effective_risk / equity) * 100.0, 4) if equity > 0.0 else 0.0,
+        sizing_reason=sizing_reason,
     )
 
     note = ""

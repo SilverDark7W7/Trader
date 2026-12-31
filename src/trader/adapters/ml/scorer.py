@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from trader.domain.journal.context import LearnedInsight
+from trader.domain.learning.gbdt import GBDT_MODEL_TYPE, GBDTDepth2Model
 from trader.domain.learning.models import (
     BayesianBucket,
     ModelWeights,
@@ -213,6 +214,7 @@ class BayesianLogisticScorer:
         self._min_samples = max(5, int(min_samples_calibrated))
         self._shrinkage_k = 15.0
         self._weights: ModelWeights | None = weights
+        self._gbdt_model: GBDTDepth2Model | None = None
         self._drift_active: bool = False
         # Nivel 2 (par específico): (symbol, timeframe, strategy_group_id, regime, mtf_aligned, session)
         self._buckets: dict[tuple[str, str, str, str, str, str], BayesianBucket] = {}
@@ -221,6 +223,8 @@ class BayesianLogisticScorer:
         self._market_buckets: dict[tuple[str, str, str, str, str, str], BayesianBucket] = {}
         self._market_group_totals: dict[tuple[str, str, str], tuple[float, float, float]] = {}
         self._market_tf_totals: dict[tuple[str, str], tuple[float, float, float]] = {}
+        if weights is not None:
+            self.reload_weights(weights)
         if insights:
             self.seed_from_insights(insights)
         if buckets:
@@ -231,8 +235,19 @@ class BayesianLogisticScorer:
             self._drift_active = bool(is_drift)
 
     def reload_weights(self, weights: ModelWeights | None) -> None:
+        gbdt: GBDTDepth2Model | None = None
+        if (
+            weights is not None
+            and weights.model_type == GBDT_MODEL_TYPE
+            and isinstance(weights.model_payload, dict)
+        ):
+            try:
+                gbdt = GBDTDepth2Model.from_dict(weights.model_payload)
+            except Exception:
+                gbdt = None
         with self._lock:
             self._weights = weights
+            self._gbdt_model = gbdt
 
     @property
     def current_weights(self) -> ModelWeights | None:
@@ -523,10 +538,18 @@ class BayesianLogisticScorer:
 
         with self._lock:
             weights = self._weights
+            gbdt_model = self._gbdt_model
             drift_flag = self._drift_active
 
         pool_sym = market_pool_symbol(features.market)
-        has_matching_weights = (
+        has_matching_gbdt = (
+            weights is not None
+            and gbdt_model is not None
+            and weights.model_type == GBDT_MODEL_TYPE
+            and weights.symbol.upper() in (features.symbol.upper(), pool_sym)
+            and weights.timeframe == features.timeframe
+        )
+        has_matching_weights = has_matching_gbdt or (
             weights is not None
             and weights.symbol.upper() in (features.symbol.upper(), pool_sym)
             and weights.timeframe == features.timeframe
@@ -582,7 +605,29 @@ class BayesianLogisticScorer:
             )
 
         reasons: list[ScoreReason] = []
-        if has_matching_weights and weights is not None:
+        if has_matching_gbdt and gbdt_model is not None and weights is not None:
+            vec = extract_feature_vector(enriched)
+            prob_gbdt = gbdt_model.predict_proba(vec)
+            prob_tp = max(0.05, min(0.95, 0.65 * prob_gbdt + 0.35 * bayes_p))
+            source = "hybrid_gbdt"
+            cal_origin = f"GBDT v{weights.version}" + (f" · {cal_origin}" if cal_origin else "")
+
+            slope = prob_tp * (1.0 - prob_tp)
+            saabas = gbdt_model.explain_prediction(vec)
+            contribs_g = sorted(saabas.items(), key=lambda kv: abs(kv[1]), reverse=True)
+            for name, c_logit in contribs_g[:3]:
+                impact_pct = round(c_logit * slope * 100.0, 1)
+                if abs(impact_pct) < 0.2:
+                    continue
+                direction_g: ScoreDirection = "+" if impact_pct > 0 else "-"
+                reasons.append(
+                    ScoreReason(
+                        label=_human_feature_label(name, enriched, impact_pct > 0),
+                        impact_pct=impact_pct,
+                        direction=direction_g,
+                    )
+                )
+        elif has_matching_weights and weights is not None:
             vec = extract_feature_vector(enriched)
             base_logit = weights.bias
             z = base_logit
@@ -603,6 +648,7 @@ class BayesianLogisticScorer:
             # Combinación híbrida: 65% logística calibrada + 35% Bayesiano O(1) reciente
             prob_tp = max(0.05, min(0.95, 0.65 * prob_logistic + 0.35 * bayes_p))
             source = "hybrid_logistic"
+            cal_origin = f"Logística v{weights.version}" + (f" · {cal_origin}" if cal_origin else "")
 
             # Traducir cada contribución en log-odds a impacto porcentual aproximado alrededor de prob_tp
             slope = prob_tp * (1.0 - prob_tp)

@@ -156,6 +156,9 @@ CREATE TABLE IF NOT EXISTS scorer_weights (
     brier_oos REAL NOT NULL,
     expectancy_r_oos REAL NOT NULL,
     trained_at TEXT NOT NULL,
+    model_type TEXT NOT NULL DEFAULT 'logistic_l2',
+    model_payload_json TEXT NOT NULL DEFAULT '',
+    folds_evaluated INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (symbol, timeframe)
 );
 
@@ -249,6 +252,18 @@ class SqliteStorageRepository(SqliteCandleCache):
                 conn.execute(
                     "ALTER TABLE shadow_trades ADD COLUMN indicators_json TEXT NOT NULL DEFAULT '{}'"
                 )
+            sw_existing = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(scorer_weights)").fetchall()
+            }
+            if sw_existing:
+                for col_n, col_d in (
+                    ("model_type", "TEXT NOT NULL DEFAULT 'logistic_l2'"),
+                    ("model_payload_json", "TEXT NOT NULL DEFAULT ''"),
+                    ("folds_evaluated", "INTEGER NOT NULL DEFAULT 1"),
+                ):
+                    if col_n not in sw_existing:
+                        conn.execute(f"ALTER TABLE scorer_weights ADD COLUMN {col_n} {col_d}")
 
         self._writer.execute_sync(_migrate)
 
@@ -824,6 +839,11 @@ class SqliteStorageRepository(SqliteCandleCache):
         ]
 
     def save_scorer_weights(self, weights: ModelWeights) -> None:
+        payload_json = (
+            orjson.dumps(weights.model_payload).decode("utf-8")
+            if weights.model_payload
+            else ""
+        )
         params = (
             weights.symbol.upper(),
             weights.timeframe,
@@ -838,6 +858,9 @@ class SqliteStorageRepository(SqliteCandleCache):
             float(weights.brier_oos),
             float(weights.expectancy_r_oos),
             weights.trained_at.isoformat(),
+            str(weights.model_type or "logistic_l2"),
+            payload_json,
+            int(weights.folds_evaluated),
         )
 
         def _write(conn: sqlite3.Connection) -> None:
@@ -846,8 +869,9 @@ class SqliteStorageRepository(SqliteCandleCache):
                 INSERT OR REPLACE INTO scorer_weights (
                     symbol, timeframe, version, feature_names_json, means_json,
                     stds_json, weights_json, bias, train_samples, oos_samples,
-                    brier_oos, expectancy_r_oos, trained_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    brier_oos, expectancy_r_oos, trained_at,
+                    model_type, model_payload_json, folds_evaluated
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 params,
             )
@@ -861,7 +885,8 @@ class SqliteStorageRepository(SqliteCandleCache):
                 """
                 SELECT symbol, timeframe, version, feature_names_json, means_json,
                        stds_json, weights_json, bias, train_samples, oos_samples,
-                       brier_oos, expectancy_r_oos, trained_at
+                       brier_oos, expectancy_r_oos, trained_at,
+                       model_type, model_payload_json, folds_evaluated
                 FROM scorer_weights
                 WHERE symbol = ? AND timeframe = ?
                 """,
@@ -869,6 +894,8 @@ class SqliteStorageRepository(SqliteCandleCache):
             ).fetchone()
         if row is None:
             return None
+        raw_payload = str(row[14]) if row[14] else ""
+        parsed_payload = orjson.loads(raw_payload) if raw_payload else None
         return ModelWeights(
             symbol=str(row[0]),
             timeframe=str(row[1]),
@@ -883,6 +910,9 @@ class SqliteStorageRepository(SqliteCandleCache):
             brier_oos=float(row[10]),
             expectancy_r_oos=float(row[11]),
             trained_at=datetime.fromisoformat(str(row[12])),
+            model_type=str(row[13] or "logistic_l2"),
+            model_payload=parsed_payload if isinstance(parsed_payload, dict) else None,
+            folds_evaluated=int(row[15]) if row[15] is not None else 1,
         )
 
     def save_bayesian_bucket(self, bucket: BayesianBucket) -> None:

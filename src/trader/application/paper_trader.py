@@ -124,6 +124,42 @@ class PaperTrader:
         """Margen libre disponible para nuevas órdenes."""
         return max(0.0, round(self.balance - self.used_margin, 6))
 
+    @property
+    def base_risk_pct(self) -> float:
+        return float(self._cfg.risk_per_trade_pct)
+
+    @property
+    def open_live_risk_pct(self) -> float:
+        """Riesgo vivo residual (%) en posiciones abiertas: cuenta 0.0% si el SL ya cubre entrada + fricción (Auto-BE)."""
+        if self.balance <= 0.0 or not self._open_positions:
+            return 0.0
+        total_risk_usd = 0.0
+        for pos in self._open_positions.values():
+            t = pos.trade
+            fee_bps, spread_bps = self._effective_friction_bps(t.market)
+            f_pct = (2.0 * fee_bps + spread_bps) / 10_000.0
+            be_price = (
+                t.entry_price * (1.0 + f_pct)
+                if t.side is Side.BUY
+                else t.entry_price * (1.0 - f_pct)
+            )
+            tol = max(abs(t.entry_price) * 1e-6, 1e-9)
+            if t.side is Side.BUY:
+                if t.stop_loss >= be_price - tol:
+                    continue  # Protegido en Auto-BE neto o trailing en ganancia -> 0.0% riesgo vivo
+                rem_dist = max(0.0, t.entry_price - t.stop_loss)
+            else:
+                if t.stop_loss <= be_price + tol:
+                    continue
+                rem_dist = max(0.0, t.stop_loss - t.entry_price)
+            if pos.quantity > 0.0:
+                total_risk_usd += pos.quantity * rem_dist
+            else:
+                orig_dist = abs(t.entry_price - pos.original_sl)
+                ratio = (rem_dist / orig_dist) if orig_dist > 1e-12 else 1.0
+                total_risk_usd += pos.risk_amount * min(1.5, ratio)
+        return round((total_risk_usd / self.balance) * 100.0, 4)
+
     def _effective_broker_rules(self, market: MarketType) -> BrokerAccountRules:
         fee_bps, spread_bps = self._effective_friction_bps(market)
         if market is MarketType.FOREX and self._cfg.broker_profile != "forex_cfd":
@@ -543,6 +579,7 @@ class PaperTrader:
         mtf_trend: str = "",
         mtf_aligned: bool | None = None,
         spec: InstrumentSpec | None = None,
+        sizing_reason: str = "",
     ) -> TradeRecord | None:
         """Abre una operación 100% simulada decidida por AutoPilotService (validada por reglas de broker)."""
         sym = symbol.upper()
@@ -565,6 +602,12 @@ class PaperTrader:
         ind["broker_qty"] = val.quantity
         ind["broker_notional_usd"] = val.notional_usd
         ind["broker_margin_usd"] = val.margin_required_usd
+        ind["risk_multiplier"] = round(float(risk_multiplier), 4)
+        ind["effective_risk_pct"] = (
+            round((val.effective_risk_usd / self.balance) * 100.0, 4)
+            if self.balance > 0.0
+            else 0.0
+        )
         trade = self._journal.open_trade(
             market=self.market,
             symbol=sym,
@@ -574,6 +617,7 @@ class PaperTrader:
             stop_loss=val.stop_loss,
             take_profit=val.take_profit,
             origin="paper_signal",
+            notes=sizing_reason,
             indicators_snapshot=ind,
             strategy_group_id=strategy_group_id,
             regime=regime,

@@ -22,6 +22,7 @@ from trader.domain.learning.models import (
     TuningProposal,
 )
 from trader.domain.learning.overlap import collapse_overlapping_events
+from trader.domain.learning.time_decay import compute_time_decay_weight
 from trader.domain.models import MarketType, Side, TradeRecord
 from trader.ports.storage import StorageRepository
 
@@ -273,7 +274,13 @@ class BrainSyncService:
             buckets_rebuilt=buckets_rebuilt,
         )
 
-    def rebuild_bayesian_stats_from_history(self) -> int:
+    def rebuild_bayesian_stats_from_history(
+        self,
+        *,
+        time_decay_enabled: bool = True,
+        half_life_days: float = 45.0,
+        min_sample_weight: float = 0.15,
+    ) -> int:
         """Recalcula de forma exacta e idempotente los buckets Bayesianos (par + pool sin solapamientos).
 
         - Nivel 2 (por par y patrón): colapsa solapamientos dentro del mismo `(symbol, tf, side, strategy_group_id)`
@@ -281,6 +288,8 @@ class BrainSyncService:
         - Nivel 1 (pool compartido `__POOL_<MARKET>__`): colapsa solapamientos por evento físico
           `(symbol, tf, side)` entre trades y sombras (priorizando trades reales/Paper en empates),
           evitando que múltiples patrones en la misma vela/movimiento inflen el pool compartido.
+        - Aplica olvido gradual exponencial (Time-Decay) respecto al timestamp más reciente para que el
+          régimen actual pese más que operaciones antiguas sin perder la memoria estructural.
         """
         if hasattr(self._repo, "clear_bayesian_buckets"):
             self._repo.clear_bayesian_buckets()
@@ -352,7 +361,21 @@ class BrainSyncService:
                 )
             )
 
+        if not obs:
+            return 0
+
+        ref_ts = max(o[11] for o in obs)
         acc: dict[tuple[str, str, str, str, str, str], list[float]] = {}
+
+        def _weight_for(sample_dt: datetime) -> float:
+            if not time_decay_enabled:
+                return 1.0
+            return compute_time_decay_weight(
+                sample_dt,
+                ref_ts,
+                half_life_days=half_life_days,
+                min_weight=min_sample_weight,
+            )
 
         def _accum(
             target_sym: str,
@@ -362,18 +385,19 @@ class BrainSyncService:
             mtf_aligned: bool | None,
             sess: str,
             r_mult: float,
+            sample_w: float,
         ) -> None:
-            win = 1.0 if r_mult > 0.0 else 0.0
-            loss = 0.0 if r_mult > 0.0 else 1.0
+            win = sample_w if r_mult > 0.0 else 0.0
+            loss = 0.0 if r_mult > 0.0 else sample_w
             mtf_k = _mtf_bucket_key(mtf_aligned)
             k = (target_sym, timeframe, gid, reg, mtf_k, sess)
             cur = acc.get(k)
             if cur is None:
-                acc[k] = [win, loss, float(r_mult)]
+                acc[k] = [win, loss, float(r_mult) * sample_w]
             else:
                 cur[0] += win
                 cur[1] += loss
-                cur[2] += float(r_mult)
+                cur[2] += float(r_mult) * sample_w
 
         # Nivel 2 (par + patrón): colapsar solo solapamientos dentro del mismo patrón
         per_pattern_obs = collapse_overlapping_events(
@@ -385,7 +409,7 @@ class BrainSyncService:
             id_fn=lambda o: o[1],
         )
         for o in per_pattern_obs:
-            _accum(o[2], o[4], o[6], o[7], o[8], o[9], o[12])
+            _accum(o[2], o[4], o[6], o[7], o[8], o[9], o[12], _weight_for(o[11]))
 
         # Nivel 1 (pool compartido por mercado): colapsar por evento físico (symbol, tf, side)
         physical_obs = collapse_overlapping_events(
@@ -398,7 +422,7 @@ class BrainSyncService:
         )
         for o in physical_obs:
             pool_sym = f"__POOL_{o[3].value.upper()}__"
-            _accum(pool_sym, o[4], o[6], o[7], o[8], o[9], o[12])
+            _accum(pool_sym, o[4], o[6], o[7], o[8], o[9], o[12], _weight_for(o[11]))
 
         now = datetime.now(tz=UTC)
         for (sym, tf, gid, reg, mtf_k, sess), (w, lo, tot_r) in acc.items():

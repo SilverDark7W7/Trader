@@ -162,6 +162,14 @@ class UiPreferences:
     auto_block_counter_mtf_trending: bool = True
     auto_futures_context_enabled: bool = True
     auto_block_extreme_funding_crowding: bool = True
+    auto_dynamic_risk_enabled: bool = True
+    auto_min_dynamic_risk_pct: float = 1.0
+    auto_max_dynamic_risk_pct: float = 2.5
+    auto_max_total_open_risk_pct: float = 4.0
+    learning_time_decay_enabled: bool = True
+    learning_half_life_days: float = 45.0
+    learning_min_sample_weight: float = 0.15
+    learning_gbdt_min_samples: int = 200
     recalibrate_every_n_trades: int = 25
     paper_initial_balance: float = 10_000.0
     paper_current_balance: float | None = None
@@ -264,6 +272,14 @@ class UiPreferences:
             auto_block_counter_mtf_trending=bool(self.auto_block_counter_mtf_trending),
             auto_futures_context_enabled=bool(self.auto_futures_context_enabled),
             auto_block_extreme_funding_crowding=bool(self.auto_block_extreme_funding_crowding),
+            auto_dynamic_risk_enabled=bool(self.auto_dynamic_risk_enabled),
+            auto_min_dynamic_risk_pct=max(0.25, min(2.0, float(self.auto_min_dynamic_risk_pct))),
+            auto_max_dynamic_risk_pct=max(1.0, min(3.5, float(self.auto_max_dynamic_risk_pct))),
+            auto_max_total_open_risk_pct=max(1.0, min(6.0, float(self.auto_max_total_open_risk_pct))),
+            learning_time_decay_enabled=bool(self.learning_time_decay_enabled),
+            learning_half_life_days=max(7.0, min(180.0, float(self.learning_half_life_days))),
+            learning_min_sample_weight=max(0.05, min(0.50, float(self.learning_min_sample_weight))),
+            learning_gbdt_min_samples=max(100, min(500, int(self.learning_gbdt_min_samples))),
             recalibrate_every_n_trades=max(5, min(200, int(self.recalibrate_every_n_trades))),
             paper_initial_balance=max(10.0, min(10_000_000.0, float(self.paper_initial_balance))),
             paper_current_balance=(
@@ -425,6 +441,30 @@ def load_ui_preferences(path: Path) -> UiPreferences:
                     "auto_block_extreme_funding_crowding",
                     defaults.auto_block_extreme_funding_crowding,
                 )
+            ),
+            auto_dynamic_risk_enabled=bool(
+                raw.get("auto_dynamic_risk_enabled", defaults.auto_dynamic_risk_enabled)
+            ),
+            auto_min_dynamic_risk_pct=float(
+                raw.get("auto_min_dynamic_risk_pct", defaults.auto_min_dynamic_risk_pct)
+            ),
+            auto_max_dynamic_risk_pct=float(
+                raw.get("auto_max_dynamic_risk_pct", defaults.auto_max_dynamic_risk_pct)
+            ),
+            auto_max_total_open_risk_pct=float(
+                raw.get("auto_max_total_open_risk_pct", defaults.auto_max_total_open_risk_pct)
+            ),
+            learning_time_decay_enabled=bool(
+                raw.get("learning_time_decay_enabled", defaults.learning_time_decay_enabled)
+            ),
+            learning_half_life_days=float(
+                raw.get("learning_half_life_days", defaults.learning_half_life_days)
+            ),
+            learning_min_sample_weight=float(
+                raw.get("learning_min_sample_weight", defaults.learning_min_sample_weight)
+            ),
+            learning_gbdt_min_samples=int(
+                raw.get("learning_gbdt_min_samples", defaults.learning_gbdt_min_samples)
             ),
             recalibrate_every_n_trades=int(
                 raw.get(
