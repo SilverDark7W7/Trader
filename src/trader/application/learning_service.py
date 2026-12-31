@@ -243,8 +243,12 @@ class LearningService:
         self._repo.save_trade_autopsy(autopsy)
         self._publish(TradeAutopsyRecorded(autopsy=autopsy))
 
-        # No contaminar pesos/stats del motor en vivo con prácticas de Gimnasio
-        if origin_norm != "gym" and trade.r_multiple is not None:
+        # No contaminar pesos/stats del motor en vivo con prácticas de Gimnasio ni outliers manuales (|R| > 10)
+        if (
+            origin_norm != "gym"
+            and trade.r_multiple is not None
+            and abs(float(trade.r_multiple)) <= 10.0
+        ):
             if hasattr(self._scorer, "update_bayesian_observation"):
                 gid_used = trade.strategy_group_id or "impulso_rapido"
                 reg_used = trade.regime or "unknown"

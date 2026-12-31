@@ -582,6 +582,7 @@ class ChartistAssistantService:
             score_expected_r=score.expected_r,
             market_aligned=market_aligned,
             candle_seq=candle_seq,
+            regime=sig.regime,
             config=cfg,
         )
 

@@ -532,6 +532,8 @@ class AutoPilotService:
                 sl_cooldown_remaining=cd_rem,
                 symbol=sym,
                 timeframe=sig.timeframe,
+                regime=ctx.regime if ctx is not None else "",
+                mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
             )
             if decision.action == "BRAKED":
                 self._trigger_brake(decision.reason)
@@ -660,6 +662,8 @@ class AutoPilotService:
                 skip_msg = f"AUTO CORRELACIÓN · {decision.reason}"
             elif cat == "cooldown":
                 skip_msg = f"AUTO COOLDOWN · {decision.reason}"
+            elif cat == "mtf":
+                skip_msg = f"AUTO MTF · {decision.reason}"
             else:
                 skip_msg = f"Modo Sombra ({sym} {sig.timeframe}): {decision.reason}"
             ts_dt = datetime.fromtimestamp(sig.timestamp_ms / 1000.0, tz=UTC)
@@ -678,7 +682,7 @@ class AutoPilotService:
                 mtf_aligned=ctx.mtf_aligned if ctx is not None else None,
                 opened_at=ts_dt,
             )
-            if cat in ("cap", "friction", "correlation", "cooldown"):
+            if cat in ("cap", "friction", "correlation", "cooldown", "mtf"):
                 self._publish(
                     AutoPilotSignalSkipped(
                         symbol=sym,
@@ -763,6 +767,8 @@ class AutoPilotService:
             sl_cooldown_remaining=cd_rem,
             symbol=sym,
             timeframe=timeframe,
+            regime=regime,
+            mtf_aligned=mtf_aligned,
         )
         if decision.action == "BRAKED":
             self._trigger_brake(decision.reason)

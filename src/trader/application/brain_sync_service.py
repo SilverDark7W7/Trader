@@ -127,6 +127,7 @@ class BrainSyncService:
             for t in all_trades
             if t.closed_at is not None
             and t.r_multiple is not None
+            and abs(float(t.r_multiple)) <= 10.0
             and normalize_origin(t.origin) not in ("gym", "backtest", "self_study")
         ]
         shadows = self._repo.list_shadow_trades(resolved_only=True, limit=5000)
@@ -182,7 +183,7 @@ class BrainSyncService:
         trades_skipped = 0
         for row in raw.get("trades", []):
             tr = self._deserialize_trade(row)
-            if tr is None or tr.closed_at is None or tr.r_multiple is None:
+            if tr is None or tr.closed_at is None or tr.r_multiple is None or abs(float(tr.r_multiple)) > 10.0:
                 trades_skipped += 1
                 continue
             skey = _trade_sig_key(tr.symbol, tr.timeframe, tr.strategy_group_id, tr.side)
@@ -307,7 +308,7 @@ class BrainSyncService:
                     cur[2] += float(r_mult)
 
         for t in all_trades:
-            if t.closed_at is None or t.r_multiple is None:
+            if t.closed_at is None or t.r_multiple is None or abs(float(t.r_multiple)) > 10.0:
                 continue
             if normalize_origin(t.origin) in ("gym", "backtest", "self_study"):
                 continue

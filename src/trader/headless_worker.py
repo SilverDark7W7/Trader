@@ -455,6 +455,7 @@ def run_headless_worker(
             max_friction_r=ui_prefs.auto_max_friction_r,
             fee_bps_per_side=ui_prefs.paper_fee_bps_per_side,
             spread_bps=ui_prefs.paper_spread_bps,
+            block_counter_mtf_trending=ui_prefs.auto_block_counter_mtf_trending,
         ),
         publish=bus.publish,
         on_switch_group=_on_switch_group,

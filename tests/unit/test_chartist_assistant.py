@@ -311,11 +311,11 @@ def test_chartist_broker_parity_spot_blocks_sell_and_futures_produces_sized_orde
 
 def test_chartist_full_lifecycle_quarantine_promotion_isolation_risk_guards_and_demotion(tmp_path: Path) -> None:
     """Ciclo completo: SHADOW_ONLY -> ascenso VALIDADO_ACTIVO -> respeta candados Bloque 1 y sistema principal -> descenso por Drift/racha."""
-    # Preferencias centralizadas (enabled=True, allow_execution=False por defecto)
+    # Preferencias centralizadas (enabled=True, allow_execution=True solo para patrones VALIDADO)
     p_path = tmp_path / "ch_prefs.json"
     d_prefs = UiPreferences()
     assert d_prefs.chartist_assistant_enabled is True
-    assert d_prefs.chartist_assistant_allow_execution is False
+    assert d_prefs.chartist_assistant_allow_execution is True
     save_ui_preferences(UiPreferences(chartist_assistant_enabled=True, chartist_assistant_allow_execution=True), p_path)
     assert load_ui_preferences(p_path).chartist_assistant_allow_execution is True
 

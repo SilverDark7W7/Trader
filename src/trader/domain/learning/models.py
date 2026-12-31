@@ -196,6 +196,7 @@ class AutoPilotConfig:
     max_friction_r: float = 0.35
     fee_bps_per_side: float = 5.0
     spread_bps: float = 2.0
+    block_counter_mtf_trending: bool = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -267,6 +267,7 @@ def evaluate_chartist_advisory(
     score_expected_r: float,
     market_aligned: bool | None,
     candle_seq: int,
+    regime: str = "",
     config: ChartistLifecycleConfig | None = None,
 ) -> ChartistAdvisory:
     """Decide si el Auxiliar tiene porcentaje alto suficiente para avisar claramente al sistema principal."""
@@ -295,9 +296,11 @@ def evaluate_chartist_advisory(
         and eff_prob >= 0.42
         and eff_net_r >= 0.15
     )
+    counter_trend_block = (regime or "").strip().lower() == "trending" and market_aligned is False
     high_conf = (
         has_evidence
         and side_edge.edge_ok
+        and not counter_trend_block
         and status.drift_state != "DRIFT_DETECTED"
         and ((eff_prob >= prob_threshold and eff_net_r > cfg.min_net_expectancy_r) or strong_rr_edge)
     )

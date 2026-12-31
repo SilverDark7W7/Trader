@@ -2011,10 +2011,11 @@ def test_chartist_assistant_ui_settings_alerts_and_min_size() -> None:
     dash = DashboardWindow(vm, ["BTCUSDT", "EURUSD"], ["1m", "5m", "15m"])
     sw = dash._settings_widget
 
-    # Por defecto: enabled=True, allow_execution=False
+    # Por defecto: enabled=True, allow_execution=True (solo patrones VALIDADO), block_counter_mtf_trending=True
     p_def = sw.current_preferences()
     assert p_def.chartist_assistant_enabled is True
-    assert p_def.chartist_assistant_allow_execution is False
+    assert p_def.chartist_assistant_allow_execution is True
+    assert p_def.auto_block_counter_mtf_trending is True
 
     sw.load_preferences(UiPreferences(chartist_assistant_enabled=False, chartist_assistant_allow_execution=True))
     p_out = sw.current_preferences()

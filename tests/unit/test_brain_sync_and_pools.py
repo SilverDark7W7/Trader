@@ -316,3 +316,87 @@ def test_settings_widget_asset_pool_colors_and_brain_buttons_offscreen() -> None
     ms = dash.minimumSizeHint()
     assert ms.width() <= 1150 and ms.height() <= 600
     dash.close()
+
+
+def test_autopilot_blocks_counter_mtf_in_trending_and_brain_ignores_extreme_outliers(tmp_path: Path) -> None:
+    """Bloqueo CONTRA MTF en TRENDING envía a Sombra, y BrainSyncService ignora outliers |R| > 10."""
+    from trader.domain.learning.autopilot import evaluate_autopilot_entry
+    from trader.domain.learning.models import AutoPilotConfig, SignalScore
+
+    score_ok = SignalScore(
+        probability_tp=0.65,
+        expected_r=0.45,
+        confidence="Calibrado",
+        reasons=(),
+        suggested_action="OPERAR",
+        risk_multiplier=1.0,
+        source="bayesian",
+        sample_size=25,
+    )
+    cfg = AutoPilotConfig(block_counter_mtf_trending=True)
+    # 1) TRENDING + mtf_aligned=False -> bloqueado con skip_category='mtf'
+    dec_block = evaluate_autopilot_entry(
+        score=score_ok,
+        stop_loss=99.0,
+        take_profit=102.0,
+        config=cfg,
+        entry_price=100.0,
+        market=MarketType.CRYPTO,
+        side_label="BUY",
+        symbol="AVAXUSDT",
+        timeframe="15m",
+        regime="trending",
+        mtf_aligned=False,
+    )
+    assert dec_block.allow_entry is False
+    assert dec_block.action == "SEND_TO_SHADOW"
+    assert dec_block.skip_category == "mtf"
+
+    # 2) TRENDING + mtf_aligned=True -> permitido
+    dec_ok = evaluate_autopilot_entry(
+        score=score_ok,
+        stop_loss=99.0,
+        take_profit=102.0,
+        config=cfg,
+        entry_price=100.0,
+        market=MarketType.CRYPTO,
+        side_label="SELL",
+        symbol="AVAXUSDT",
+        timeframe="15m",
+        regime="trending",
+        mtf_aligned=True,
+    )
+    assert dec_ok.allow_entry is True
+    assert dec_ok.action == "EXECUTE_PAPER"
+
+    # 3) Outlier extremo (-199.99R) ignorado al exportar y reconstruir bayesian_stats
+    now = datetime.now(tz=UTC)
+    db_p = tmp_path / "outlier.db"
+    out_j = tmp_path / "clean.json"
+    with SqliteStorageRepository(db_p) as repo:
+        repo.save_trade(
+            TradeRecord(
+                trade_id="glitch-outlier",
+                market=MarketType.CRYPTO,
+                symbol="BTCUSDT",
+                timeframe="15m",
+                side=Side.BUY,
+                origin="hotkey",
+                opened_at=now - timedelta(hours=2),
+                closed_at=now - timedelta(hours=1),
+                entry_price=50_000.0,
+                stop_loss=49_999.9,
+                take_profit=50_100.0,
+                exit_price=48_000.0,
+                pnl=-19_999.56,
+                r_multiple=-199.996,
+                strategy_group_id="impulso_rapido",
+                regime="trending",
+                session="NY",
+            )
+        )
+        sync = BrainSyncService(repo)
+        exp = sync.export_brain(out_j)
+        assert exp.trades_exported == 0
+        assert sync.rebuild_bayesian_stats_from_history() == 0
+

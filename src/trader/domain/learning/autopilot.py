@@ -71,6 +71,8 @@ def evaluate_autopilot_entry(
     sl_cooldown_remaining: int = 0,
     symbol: str = "",
     timeframe: str = "",
+    regime: str = "",
+    mtf_aligned: bool | None = None,
 ) -> AutoPilotDecision:
     """Decide si una señal 4/4 se ejecuta en PaperTrader o se envía a Modo Sombra."""
     braked, brake_reason = evaluate_safety_brake(
@@ -128,6 +130,24 @@ def evaluate_autopilot_entry(
             take_profit=take_profit,
             risk_multiplier=0.0,
             skip_category="correlation",
+        )
+
+    # 3b) Filtro Anti-Contra-MTF en tendencia fuerte (evita la causa #1 de pérdidas: CONTRA_MTF)
+    if (
+        config.block_counter_mtf_trending
+        and (regime or "").strip().lower() == "trending"
+        and mtf_aligned is False
+    ):
+        ctx_lbl = f"{symbol.upper()} {timeframe}".strip() or "señal"
+        side_txt = side_label.upper() if side_label else "entrada"
+        return AutoPilotDecision(
+            allow_entry=False,
+            action="SEND_TO_SHADOW",
+            reason=f"{ctx_lbl}: {side_txt} bloqueada por ir CONTRA MTF en régimen TRENDING",
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            risk_multiplier=0.0,
+            skip_category="mtf",
         )
 
     # 4) Filtro Anti-Fricción O(1): descontar comisiones ida/vuelta + spread en R

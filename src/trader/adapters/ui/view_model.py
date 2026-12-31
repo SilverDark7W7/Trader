@@ -686,6 +686,8 @@ class MarketViewModel(QObject):
                 lbl = "AUTO CORRELACIÓN"
             elif cat == "cooldown":
                 lbl = "AUTO COOLDOWN"
+            elif cat == "mtf":
+                lbl = "AUTO MTF"
             elif cat == "broker":
                 lbl = "AUTO BROKER"
             else:
