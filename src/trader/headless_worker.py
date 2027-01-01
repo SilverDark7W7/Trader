@@ -142,6 +142,30 @@ def run_headless_worker(
 ) -> int:
     """Arranca Trader en modo trabajador 24/7 sin interfaz gráfica (Auto + Auxiliar Chartista)."""
     ui_prefs = load_ui_preferences(settings.storage.ui_preferences_path)
+    # Migración automática de preferencias heredadas (1% / 1× / 3 pos) al perfil actual (2% / 5× / máx. 2 pos)
+    if (
+        ui_prefs.paper_broker_profile == "crypto_futures_1x"
+        or (
+            ui_prefs.paper_broker_profile == "crypto_futures"
+            and ui_prefs.paper_max_leverage <= 1.0
+            and abs(ui_prefs.paper_risk_per_trade_pct - 1.0) < 1e-6
+        )
+    ):
+        from dataclasses import replace as _dc_replace
+
+        ui_prefs = _dc_replace(
+            ui_prefs,
+            paper_broker_profile="crypto_futures",
+            paper_max_leverage=5.0,
+            paper_risk_per_trade_pct=2.0,
+            paper_allow_short=True,
+            paper_fee_bps_per_side=5.0,
+            paper_spread_bps=2.0,
+            paper_min_notional_usd=5.0,
+            max_auto_open_positions=2,
+            auto_max_same_side_positions=2,
+        ).normalized()
+        save_ui_preferences(ui_prefs, settings.storage.ui_preferences_path)
     pool_clean = asset_pool if asset_pool in ("all", "group_a", "group_b") else "all"
     if symbol:
         active_symbol = symbol.strip().upper()
