@@ -594,3 +594,177 @@ def test_overlapping_shadows_collapse_in_pool_trainer_and_live_learning(tmp_path
         live_pair = repo_live.list_bayesian_buckets(symbol="AVAXUSDT", timeframe="15m")
         assert sum(b.total for b in live_pair) == 3.0
 
+
+def test_shadow_only_and_contra_mtf_do_not_poison_market_pool(tmp_path: Path) -> None:
+    """Sombras SHADOW_ONLY y CONTRA MTF actualizan su patrón pero NO contaminan __POOL_CRYPTO__."""
+    from trader.adapters.ml.scorer import BayesianLogisticScorer
+    from trader.application.learning_service import LearningService
+    from trader.domain.events import ShadowTradeResolved
+    from trader.domain.learning.overlap import shadow_qualifies_for_market_pool
+
+    assert shadow_qualifies_for_market_pool("[Auxiliar Chartista] SHADOW_ONLY: Pin Bar") is False
+    assert shadow_qualifies_for_market_pool("AUTO MTF · BTCUSDT 15m: SELL bloqueada por ir CONTRA MTF") is False
+    assert shadow_qualifies_for_market_pool("cupo global 2/2 posiciones abiertas") is True
+
+    t0 = datetime(2027, 1, 1, 10, 0, tzinfo=UTC)
+    shadows = [
+        ShadowTrade(
+            shadow_id="sh-quarantine-loss",
+            symbol="ADAUSDT",
+            timeframe="15m",
+            strategy_group_id="chartist_pinbar",
+            side=Side.SELL,
+            entry_price=0.125,
+            stop_loss=0.126,
+            take_profit=0.123,
+            probability_tp=0.42,
+            rejection_reason="[Auxiliar Chartista] SHADOW_ONLY: Pin Bar bajista.",
+            opened_at=t0,
+            resolved_at=t0 + timedelta(minutes=30),
+            hit_level="SL",
+            r_multiple=-1.15,
+            regime="trending",
+            session="NY",
+            mtf_aligned=True,
+        ),
+        ShadowTrade(
+            shadow_id="sh-contra-mtf-loss",
+            symbol="BTCUSDT",
+            timeframe="15m",
+            strategy_group_id="chartist_inside_breakout",
+            side=Side.SELL,
+            entry_price=50_000.0,
+            stop_loss=50_300.0,
+            take_profit=49_400.0,
+            probability_tp=0.45,
+            rejection_reason="[Auxiliar Chartista] BTCUSDT 15m: SELL bloqueada por ir CONTRA MTF en régimen TRENDING",
+            opened_at=t0 + timedelta(hours=2),
+            resolved_at=t0 + timedelta(hours=3),
+            hit_level="SL",
+            r_multiple=-1.18,
+            regime="trending",
+            session="NY",
+            mtf_aligned=False,
+        ),
+        ShadowTrade(
+            shadow_id="sh-clean-cap-win",
+            symbol="ETHUSDT",
+            timeframe="15m",
+            strategy_group_id="chartist_flag_pennant",
+            side=Side.BUY,
+            entry_price=1600.0,
+            stop_loss=1585.0,
+            take_profit=1630.0,
+            probability_tp=0.50,
+            rejection_reason="[Auxiliar Chartista] cupo global 2/2 posiciones abiertas",
+            opened_at=t0 + timedelta(hours=4),
+            resolved_at=t0 + timedelta(hours=5),
+            hit_level="TP",
+            r_multiple=1.88,
+            regime="trending",
+            session="NY",
+            mtf_aligned=True,
+        ),
+    ]
+
+    # 1) Rebuild vía BrainSyncService
+    db_path = tmp_path / "pool_isolation.db"
+    with SqliteStorageRepository(db_path) as repo:
+        for sh in shadows:
+            repo.save_shadow_trade(sh)
+        repo.flush()
+        BrainSyncService(repo).rebuild_bayesian_stats_from_history()
+        repo.flush()
+
+        # Pool solo recibe la sombra limpia (ETHUSDT flag_pennant win), NO las 2 pérdidas basura
+        pool_b = repo.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
+        assert len(pool_b) == 1
+        assert pool_b[0].strategy_group_id == "chartist_flag_pennant"
+        assert pool_b[0].wins > 0.9 and pool_b[0].losses == 0.0
+
+        # Pero cada patrón individual SÍ conserva su pérdida real para cuarentena
+        ada_b = repo.list_bayesian_buckets(symbol="ADAUSDT", timeframe="15m")
+        assert len(ada_b) == 1 and ada_b[0].losses > 0.9
+
+    # 2) En vivo (ShadowTradeResolved)
+    db_live = tmp_path / "pool_isolation_live.db"
+    with SqliteStorageRepository(db_live) as repo_live:
+        scorer = BayesianLogisticScorer(min_samples_calibrated=15)
+        learning = LearningService(repo=repo_live, scorer=scorer, db_path=db_live, market=MarketType.CRYPTO)
+        for sh in shadows:
+            repo_live.save_shadow_trade(sh)
+            repo_live.flush()
+            learning.handle(ShadowTradeResolved(shadow_trade=sh))
+        repo_live.flush()
+
+        pool_live = repo_live.list_bayesian_buckets(symbol="__POOL_CRYPTO__", timeframe="15m")
+        assert len(pool_live) == 1
+        assert pool_live[0].strategy_group_id == "chartist_flag_pennant"
+        assert pool_live[0].wins == 1.0 and pool_live[0].losses == 0.0
+
+
+def test_autopilot_default_min_probability_coherent_with_2r_targets() -> None:
+    """Con TP=2.0R el default 40% deja ejecutar ventaja neta real (43%, +0.30R) y bloquea 1.0R negativo."""
+    from trader.domain.learning.autopilot import evaluate_autopilot_entry
+    from trader.domain.learning.models import AutoPilotConfig, SignalScore
+
+    prefs = UiPreferences()
+    cfg = AutoPilotConfig()
+    assert prefs.auto_min_probability == 0.40
+    assert cfg.min_probability == 0.40
+
+    # Con 2.0R: P=43% -> E[R] bruto = 0.43*2 - 0.57 = +0.29R (neto ~+0.17R > 0) -> EJECUTA
+    score_2r = SignalScore(
+        probability_tp=0.43,
+        expected_r=0.29,
+        confidence="Calibrado",
+        reasons=(),
+        suggested_action="OPERAR",
+        risk_multiplier=1.0,
+        source="bayesian",
+        sample_size=25,
+    )
+    dec_ok = evaluate_autopilot_entry(
+        score=score_2r,
+        stop_loss=99.0,
+        take_profit=102.0,
+        config=cfg,
+        entry_price=100.0,
+        market=MarketType.CRYPTO,
+        side_label="BUY",
+        symbol="BTCUSDT",
+        timeframe="15m",
+        regime="trending",
+        mtf_aligned=True,
+    )
+    assert dec_ok.allow_entry is True
+    assert dec_ok.action == "EXECUTE_PAPER"
+
+    # Con 1.0R: P=43% -> E[R] bruto = -0.14R <= 0 -> BLOQUEA aunque supere 40%
+    score_1r = SignalScore(
+        probability_tp=0.43,
+        expected_r=-0.14,
+        confidence="Calibrado",
+        reasons=(),
+        suggested_action="SALTAR",
+        risk_multiplier=0.5,
+        source="bayesian",
+        sample_size=25,
+    )
+    dec_bad = evaluate_autopilot_entry(
+        score=score_1r,
+        stop_loss=99.0,
+        take_profit=101.0,
+        config=cfg,
+        entry_price=100.0,
+        market=MarketType.CRYPTO,
+        side_label="BUY",
+        symbol="BTCUSDT",
+        timeframe="15m",
+        regime="trending",
+        mtf_aligned=True,
+    )
+    assert dec_bad.allow_entry is False
+    assert dec_bad.action == "SEND_TO_SHADOW"
+
+

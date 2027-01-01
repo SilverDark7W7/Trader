@@ -142,7 +142,10 @@ def run_headless_worker(
 ) -> int:
     """Arranca Trader en modo trabajador 24/7 sin interfaz gráfica (Auto + Auxiliar Chartista)."""
     ui_prefs = load_ui_preferences(settings.storage.ui_preferences_path)
-    # Migración automática de preferencias heredadas (1% / 1× / 3 pos) al perfil actual (2% / 5× / máx. 2 pos)
+    # Migración automática de preferencias heredadas (1% / 1× / 52% / auxiliar off) al perfil operativo actual
+    from dataclasses import replace as _dc_replace
+
+    migrated = False
     if (
         ui_prefs.paper_broker_profile == "crypto_futures_1x"
         or (
@@ -151,8 +154,6 @@ def run_headless_worker(
             and abs(ui_prefs.paper_risk_per_trade_pct - 1.0) < 1e-6
         )
     ):
-        from dataclasses import replace as _dc_replace
-
         ui_prefs = _dc_replace(
             ui_prefs,
             paper_broker_profile="crypto_futures",
@@ -164,7 +165,16 @@ def run_headless_worker(
             paper_min_notional_usd=5.0,
             max_auto_open_positions=2,
             auto_max_same_side_positions=2,
-        ).normalized()
+        )
+        migrated = True
+    if abs(ui_prefs.auto_min_probability - 0.52) < 1e-6:
+        ui_prefs = _dc_replace(ui_prefs, auto_min_probability=0.40)
+        migrated = True
+    if not ui_prefs.chartist_assistant_allow_execution:
+        ui_prefs = _dc_replace(ui_prefs, chartist_assistant_allow_execution=True)
+        migrated = True
+    if migrated:
+        ui_prefs = ui_prefs.normalized()
         save_ui_preferences(ui_prefs, settings.storage.ui_preferences_path)
     pool_clean = asset_pool if asset_pool in ("all", "group_a", "group_b") else "all"
     if symbol:
@@ -336,6 +346,13 @@ def run_headless_worker(
     if market is MarketType.CRYPTO and ui_prefs.auto_futures_context_enabled:
         futures_provider.track_symbol(active_symbol)
         futures_provider.start()
+
+    # Reconstruir estadísticas Bayesianas limpias (sin sombras SHADOW_ONLY / CONTRA MTF en el pool)
+    brain_sync.rebuild_bayesian_stats_from_history(
+        time_decay_enabled=ui_prefs.learning_time_decay_enabled,
+        half_life_days=ui_prefs.learning_half_life_days,
+        min_sample_weight=ui_prefs.learning_min_sample_weight,
+    )
 
     scorer = BayesianLogisticScorer()
     trainer = SpawnTrainerRunner()
@@ -542,8 +559,8 @@ def run_headless_worker(
         + "\n"
         + _c("──────────────────────────────────────────", _DIM)
         + f"\n  Par:      {_c(f'{active_symbol} ({timeframe})', _BOLD)} · {_POOL_LABELS.get(pool_clean, pool_clean)}"
-        + f"\n  Capital:  {_c(f'${init_bal:,.2f}', _GREEN)} (Riesgo {use_risk:.1f}% · {ui_prefs.paper_max_leverage:g}×)"
-        + f"\n  Auxiliar: {_c(val_summary, _GREEN if val_names else _AMBER)}"
+        + f"\n  Capital:  {_c(f'${init_bal:,.2f}', _GREEN)} (Riesgo {use_risk:.1f}% · {ui_prefs.paper_max_leverage:g}× · Prob ≥{ui_prefs.auto_min_probability * 100:.0f}%)"
+        + f"\n  Auxiliar: {_c(val_summary, _GREEN if val_names else _AMBER)} · Ejec: {'ON' if ui_prefs.chartist_assistant_allow_execution else 'OFF'}"
         + f"\n  Estado:   {_c('AUTO ACTIVO', _GREEN + _BOLD)} · Respaldo c/{auto_export_hours:g}h"
         + "\n"
         + _c("══════════════════════════════════════════\n", _CYAN),
@@ -646,15 +663,18 @@ def run_headless_worker(
             async def _load_mtf_bg() -> None:
                 if higher_tf == timeframe:
                     return
-                try:
-                    mtf_candles = await feed.fetch_historical(sym, higher_tf, 220)
-                    sig_svc.update_mtf_candles(sym, higher_tf, mtf_candles)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    logging.getLogger("trader").debug(
-                        "MTF %s no disponible para %s: %s", higher_tf, sym, exc
-                    )
+                refresh_s = 300.0
+                while not stop_event.is_set():
+                    try:
+                        mtf_candles = await feed.fetch_historical(sym, higher_tf, 220)
+                        sig_svc.update_mtf_candles(sym, higher_tf, mtf_candles)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logging.getLogger("trader").debug(
+                            "MTF %s no disponible para %s: %s", higher_tf, sym, exc
+                        )
+                    await asyncio.sleep(refresh_s)
 
             mtf_task = asyncio.create_task(_load_mtf_bg())
 

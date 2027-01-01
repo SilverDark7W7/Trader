@@ -702,13 +702,13 @@ class BayesianLogisticScorer:
         else:
             confidence = "Calibrado"
 
-        if expected_r >= 0.35 and prob_tp >= 0.60 and not drift_flag:
+        if expected_r >= 0.35 and prob_tp >= 0.52 and not drift_flag:
             action = "OPERAR"
             risk_mult = 1.25
-        elif expected_r > 0.0 and prob_tp >= 0.52:
+        elif expected_r > 0.0 and prob_tp >= 0.40:
             action = "OPERAR"
             risk_mult = 1.0
-        elif expected_r > -0.10 and prob_tp >= 0.44:
+        elif expected_r > -0.10 and prob_tp >= 0.35:
             action = "CAUTELA"
             risk_mult = 0.5
         else:

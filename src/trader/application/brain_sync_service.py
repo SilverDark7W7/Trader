@@ -21,7 +21,10 @@ from trader.domain.learning.models import (
     TradeAutopsy,
     TuningProposal,
 )
-from trader.domain.learning.overlap import collapse_overlapping_events
+from trader.domain.learning.overlap import (
+    collapse_overlapping_events,
+    shadow_qualifies_for_market_pool,
+)
 from trader.domain.learning.time_decay import compute_time_decay_weight
 from trader.domain.models import MarketType, Side, TradeRecord
 from trader.ports.storage import StorageRepository
@@ -298,7 +301,7 @@ class BrainSyncService:
         all_trades = self._repo.list_trades_range(date(2020, 1, 1), today + timedelta(days=1))
         all_shadows = self._repo.list_shadow_trades(resolved_only=True, limit=10000)
 
-        # (priority, id, symbol, market, tf, side, gid, regime, mtf, session, opened_at, resolved_at, r_mult)
+        # (priority, id, symbol, market, tf, side, gid, regime, mtf, session, opened_at, resolved_at, r_mult, pool_ok)
         obs: list[
             tuple[
                 int,
@@ -314,6 +317,7 @@ class BrainSyncService:
                 datetime,
                 datetime,
                 float,
+                bool,
             ]
         ] = []
 
@@ -337,6 +341,7 @@ class BrainSyncService:
                     t.opened_at,
                     t.closed_at,
                     float(t.r_multiple),
+                    True,
                 )
             )
 
@@ -358,6 +363,7 @@ class BrainSyncService:
                     sh.opened_at,
                     sh.resolved_at,
                     float(sh.r_multiple),
+                    shadow_qualifies_for_market_pool(sh.rejection_reason),
                 )
             )
 
@@ -411,9 +417,11 @@ class BrainSyncService:
         for o in per_pattern_obs:
             _accum(o[2], o[4], o[6], o[7], o[8], o[9], o[12], _weight_for(o[11]))
 
-        # Nivel 1 (pool compartido por mercado): colapsar por evento físico (symbol, tf, side)
+        # Nivel 1 (pool compartido por mercado): solo evidencia limpia (excluye SHADOW_ONLY y CONTRA MTF)
+        # y colapsada por evento físico (symbol, tf, side)
+        pool_eligible_obs = [o for o in obs if o[13]]
         physical_obs = collapse_overlapping_events(
-            obs,
+            pool_eligible_obs,
             key_fn=lambda o: (o[2], o[4], o[5].value),
             opened_at_fn=lambda o: o[10],
             resolved_at_fn=lambda o: o[11],

@@ -35,7 +35,11 @@ from trader.domain.learning.models import (
     TrainingOutcome,
     TuningProposal,
 )
-from trader.domain.learning.overlap import collapse_shadow_trades, intervals_overlap
+from trader.domain.learning.overlap import (
+    collapse_shadow_trades,
+    intervals_overlap,
+    shadow_qualifies_for_market_pool,
+)
 from trader.domain.learning.proposals import generate_tuning_proposals
 from trader.domain.models import MarketType, Side, SignalSnapshot, TradeRecord
 from trader.ports.futures import FuturesContextPort
@@ -438,6 +442,9 @@ class LearningService:
                                     break
 
                     if not same_pattern_overlap:
+                        pool_eligible = (not physical_overlap) and shadow_qualifies_for_market_pool(
+                            getattr(sh, "rejection_reason", "")
+                        )
                         b_pair: BayesianBucket = self._scorer.update_bayesian_observation(  # type: ignore[attr-defined]
                             symbol=sym_u,
                             timeframe=tf_s,
@@ -447,10 +454,10 @@ class LearningService:
                             session=sess_s,
                             r_multiple=float(r_val),
                             market=mkt,
-                            update_market_pool=(not physical_overlap),
+                            update_market_pool=pool_eligible,
                         )
                         self._repo.save_bayesian_bucket(b_pair)
-                        if (not physical_overlap) and hasattr(self._scorer, "get_market_pool_bucket"):
+                        if pool_eligible and hasattr(self._scorer, "get_market_pool_bucket"):
                             b_pool = self._scorer.get_market_pool_bucket(  # type: ignore[attr-defined]
                                 market=mkt,
                                 timeframe=tf_s,

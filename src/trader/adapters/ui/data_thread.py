@@ -151,15 +151,18 @@ class DataWorkerThread:
         async def _load_mtf_bg() -> None:
             if higher_tf == primary_tf:
                 return
-            try:
-                mtf_candles = await feed.fetch_historical(self._symbol, higher_tf, 220)
-                signal_service.update_mtf_candles(self._symbol, higher_tf, mtf_candles)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logging.getLogger("trader").debug(
-                    "MTF %s no disponible para %s: %s", higher_tf, self._symbol, exc
-                )
+            refresh_s = 300.0
+            while True:
+                try:
+                    mtf_candles = await feed.fetch_historical(self._symbol, higher_tf, 220)
+                    signal_service.update_mtf_candles(self._symbol, higher_tf, mtf_candles)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logging.getLogger("trader").debug(
+                        "MTF %s no disponible para %s: %s", higher_tf, self._symbol, exc
+                    )
+                await asyncio.sleep(refresh_s)
 
         mtf_task = asyncio.create_task(_load_mtf_bg())
 

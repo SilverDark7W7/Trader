@@ -148,7 +148,7 @@ class UiPreferences:
     default_sl_atr_mult: float = 1.5
     auto_close_manual_sl_tp: bool = True
     lock_sl_widening: bool = False
-    auto_min_probability: float = 0.52
+    auto_min_probability: float = 0.40
     auto_max_consecutive_losses: int = 3
     auto_allow_playbook_switch: bool = True
     auto_playbook_confirm_candles: int = 2

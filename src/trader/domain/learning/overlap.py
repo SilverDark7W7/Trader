@@ -98,6 +98,22 @@ def collapse_overlapping_events(
     return [row[3] for row in selected]
 
 
+def shadow_qualifies_for_market_pool(rejection_reason: str | None) -> bool:
+    """Determina si una Sombra aporta evidencia limpia al pool compartido del mercado.
+
+    Las sombras en cuarentena (`SHADOW_ONLY`) o bloqueadas explícitamente por ir contra
+    tendencia mayor (`CONTRA MTF`) siguen actualizando las métricas de su propio patrón
+    individual, pero NO deben contaminar `__POOL_<MARKET>__` ni hundir la probabilidad
+    de estrategias ya validadas.
+    """
+    txt = (rejection_reason or "").upper()
+    if "SHADOW_ONLY" in txt:
+        return False
+    if "CONTRA MTF" in txt or "CONTRA_MTF" in txt:
+        return False
+    return True
+
+
 def collapse_shadow_trades(
     shadows: Sequence[ShadowTrade],
     *,

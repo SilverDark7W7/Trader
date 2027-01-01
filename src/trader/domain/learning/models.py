@@ -195,7 +195,7 @@ class TuningProposal:
 class AutoPilotConfig:
     """Parámetros del botón Auto (Solo Paper), siempre con temporalidad fija."""
 
-    min_probability: float = 0.52
+    min_probability: float = 0.40
     max_consecutive_losses: int = 3
     allow_playbook_switch: bool = True
     hysteresis_candles: int = 2

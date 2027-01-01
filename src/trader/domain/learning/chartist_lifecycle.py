@@ -48,7 +48,7 @@ class ChartistLifecycleConfig:
 
     min_samples_promote: int = 20
     min_net_expectancy_r: float = 0.05
-    min_probability_tp: float = 0.52
+    min_probability_tp: float = 0.40
     rolling_demote_window: int = 10
     min_recent_for_demote: int = 5
     min_directional_samples: int = 8
