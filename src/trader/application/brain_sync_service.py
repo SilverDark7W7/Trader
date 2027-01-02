@@ -184,6 +184,8 @@ class BrainSyncService:
                 t.opened_at,
             )
 
+        source_host = str(raw.get("source_host") or "externo").strip() or "externo"
+        import_tag = f"[Importado · {source_host}]"
         trades_added = 0
         trades_skipped = 0
         for row in raw.get("trades", []):
@@ -195,6 +197,11 @@ class BrainSyncService:
             if tr.trade_id in existing_trade_ids or _has_near_timestamp(existing_trade_ts, skey, tr.opened_at):
                 trades_skipped += 1
                 continue
+            if "[Importado" not in (tr.notes or ""):
+                from dataclasses import replace as _dc_replace
+
+                tagged_notes = f"{tr.notes}\n{import_tag}" if (tr.notes or "").strip() else import_tag
+                tr = _dc_replace(tr, notes=tagged_notes)
             self._repo.save_trade(tr)
             existing_trade_ids.add(tr.trade_id)
             _record_timestamp(existing_trade_ts, skey, tr.opened_at)

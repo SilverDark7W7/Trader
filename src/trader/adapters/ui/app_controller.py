@@ -566,6 +566,8 @@ def run_desktop_ui(
     dashboard.set_active_group(initial_gid)
     dashboard.toggle_sidebar(ui_prefs.sidebar_visible)
     dashboard.set_paper_status(paper_trader.enabled, paper_trader.balance)
+    if paper_trader.enabled:
+        journal_widget.set_origin_filter("paper")
     history_bridge.catalog_loaded.connect(dashboard.set_catalog, Qt.ConnectionType.QueuedConnection)
 
     def toggle_favorite(market_str: str, sym: str) -> None:

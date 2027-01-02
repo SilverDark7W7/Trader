@@ -42,13 +42,24 @@ from trader.adapters.ui.theme import (
 from trader.adapters.ui.view_model import MarketViewModel
 from trader.application.journal_service import JournalService
 from trader.domain.analysis.chartist import CHARTIST_PATTERN_NAMES, is_chartist_pattern
+from trader.domain.journal.context import normalize_origin
 from trader.domain.journal.duel import compute_human_vs_system_duel, detect_behavioral_biases
+from trader.domain.journal.metrics import compute_daily_review
 from trader.domain.journal.levels import (
     compute_sl_from_atr,
     compute_tp_from_rr,
     validate_sl_tp,
 )
 from trader.domain.models import DayVerdict, MarketType, Side, TradeRecord
+
+
+def _is_imported_trade(trade: TradeRecord) -> bool:
+    return "[Importado" in (trade.notes or "")
+
+
+def _format_local_dt(dt: datetime) -> str:
+    aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return aware.astimezone().strftime("%d/%m %H:%M")
 
 _VERDICT_META: dict[DayVerdict, tuple[str, str]] = {
     DayVerdict.EXCELLENT: ("EXCELENTE DÍA", COLOR_GREEN),
@@ -74,6 +85,7 @@ class JournalWidget(QWidget):
         self._capture_cb = capture_cb
         self._active_day: date = datetime.now(tz=UTC).date()
         self._origin_filter: str = "manual"
+        self._period_filter: str = "24h"
         self._duel_days: int = 30
         self._trades: list[TradeRecord] = []
         self._selected_trade_id: str | None = None
@@ -118,16 +130,31 @@ class JournalWidget(QWidget):
         lbl_orig = QLabel("Carril:")
         lbl_orig.setObjectName("Muted")
         self._cmb_origin_filter = QComboBox()
+        self._cmb_origin_filter.addItem("Auto / Paper (Este PC)", "paper")
         self._cmb_origin_filter.addItem("Manual (En Vivo)", "manual")
-        self._cmb_origin_filter.addItem("Paper Trading", "paper")
+        self._cmb_origin_filter.addItem("Importadas (Móvil / Otros)", "imported")
         self._cmb_origin_filter.addItem("Gimnasio (Replay)", "gym")
-        self._cmb_origin_filter.addItem("Todos", "all")
+        self._cmb_origin_filter.addItem("Todos (PC + Importadas)", "all")
+        self._cmb_origin_filter.setCurrentIndex(1)  # mantiene default 'manual' hasta que Paper esté activo
         self._cmb_origin_filter.setToolTip(
-            "Separa estadísticas por origen para que Gimnasio o Paper no contaminen tu Diario manual."
+            "Separa operaciones ejecutadas en este PC de las importadas de otro dispositivo, Manual y Gimnasio."
         )
         self._cmb_origin_filter.currentIndexChanged.connect(self._on_origin_filter_changed)
         vb_lay.addWidget(lbl_orig)
         vb_lay.addWidget(self._cmb_origin_filter)
+
+        lbl_per = QLabel("Periodo:")
+        lbl_per.setObjectName("Muted")
+        self._cmb_period_filter = QComboBox()
+        self._cmb_period_filter.addItem("Últimas 24h", "24h")
+        self._cmb_period_filter.addItem("Hoy (local)", "today")
+        self._cmb_period_filter.addItem("Últimos 7 días", "7d")
+        self._cmb_period_filter.setToolTip(
+            "Ventana temporal en tu hora local para ver fácilmente qué ocurrió hoy sin perder operaciones tras medianoche."
+        )
+        self._cmb_period_filter.currentIndexChanged.connect(self._on_period_filter_changed)
+        vb_lay.addWidget(lbl_per)
+        vb_lay.addWidget(self._cmb_period_filter)
 
         self._lbl_verdict_pill = QLabel("DÍA REGULAR • Disciplina 100%")
         self._lbl_verdict_pill.setStyleSheet(
@@ -290,6 +317,25 @@ class JournalWidget(QWidget):
         self._quick_trade_bar = self._build_quick_trade_bar()
         self._quick_trade_bar.hide()
         lay.addWidget(self._quick_trade_bar)
+
+        # Sección separada: operaciones ABIERTAS ahora mismo en Auto / Paper (Este PC)
+        self._open_auto_panel = QFrame()
+        self._open_auto_panel.setObjectName("Panel")
+        self._open_auto_panel.setStyleSheet(
+            f"QFrame#Panel {{ border: 1px solid {ACCENT_CYAN}; background-color: rgba(56, 189, 248, 0.08); border-radius: 8px; }}"
+        )
+        oa_lay = QVBoxLayout(self._open_auto_panel)
+        oa_lay.setContentsMargins(12, 8, 12, 8)
+        oa_lay.setSpacing(4)
+        self._lbl_open_auto_hdr = QLabel("● En curso ahora mismo · Auto / Paper (Este PC)")
+        self._lbl_open_auto_hdr.setStyleSheet(f"color: {ACCENT_CYAN}; font-weight: 800;")
+        self._lbl_open_auto_body = QLabel("")
+        self._lbl_open_auto_body.setWordWrap(True)
+        self._lbl_open_auto_body.setStyleSheet(f"color: {TEXT_PRIMARY}; font-weight: 600;")
+        oa_lay.addWidget(self._lbl_open_auto_hdr)
+        oa_lay.addWidget(self._lbl_open_auto_body)
+        self._open_auto_panel.hide()
+        lay.addWidget(self._open_auto_panel)
 
         # Cuerpo principal: 2 columnas respirables (Lista 55% | Auditoría 45%)
         body = QHBoxLayout()
@@ -940,6 +986,8 @@ class JournalWidget(QWidget):
             else ""
         )
         self._lbl_audit_meta.setText(
+            f"{'Importada (otro dispositivo)' if _is_imported_trade(trade) else 'Este PC'} · "
+            f"Hora local: {_format_local_dt(trade.opened_at)} · "
             f"Origen: {trade.origin} ({trade.timeframe}){chartist_meta} · Entrada {trade.entry_price:,.5f}{exit_txt}{mae_txt}"
         )
 
@@ -1076,6 +1124,91 @@ class JournalWidget(QWidget):
             duration_ms=2800,
         )
 
+    def _on_period_filter_changed(self, _index: int) -> None:
+        val = self._cmb_period_filter.currentData()
+        self._period_filter = str(val) if isinstance(val, str) else "24h"
+        self.refresh()
+
+    def _load_filtered_trades(self) -> list[TradeRecord]:
+        now_utc = datetime.now(tz=UTC)
+        today_utc = now_utc.date()
+        if self._origin_filter == "gym":
+            return sorted(
+                self._service.list_trades_by_origin("gym"),
+                key=lambda t: t.opened_at,
+                reverse=True,
+            )
+
+        if self._period_filter == "7d":
+            raw = self._service.list_trades_range(today_utc - timedelta(days=7), today_utc + timedelta(days=1))
+        elif self._period_filter == "today":
+            local_today = datetime.now().astimezone().date()
+            raw = self._service.list_trades_range(today_utc - timedelta(days=1), today_utc + timedelta(days=1))
+            raw = [
+                t
+                for t in raw
+                if (t.opened_at if t.opened_at.tzinfo else t.opened_at.replace(tzinfo=UTC))
+                .astimezone()
+                .date()
+                == local_today
+                or t.closed_at is None
+            ]
+        else:  # "24h"
+            cutoff = now_utc - timedelta(hours=24)
+            raw = self._service.list_trades_range(today_utc - timedelta(days=2), today_utc + timedelta(days=1))
+            raw = [
+                t
+                for t in raw
+                if (t.opened_at if t.opened_at.tzinfo else t.opened_at.replace(tzinfo=UTC)) >= cutoff
+                or t.closed_at is None
+            ]
+
+        if self._origin_filter == "paper":
+            filtered = [
+                t for t in raw if normalize_origin(t.origin) == "paper" and not _is_imported_trade(t)
+            ]
+        elif self._origin_filter == "manual":
+            filtered = [
+                t for t in raw if normalize_origin(t.origin) == "manual" and not _is_imported_trade(t)
+            ]
+        elif self._origin_filter == "imported":
+            filtered = [t for t in raw if _is_imported_trade(t)]
+        else:  # "all"
+            filtered = [t for t in raw if normalize_origin(t.origin) != "gym"]
+
+        return sorted(filtered, key=lambda t: (t.closed_at is not None, -t.opened_at.timestamp()))
+
+    def _refresh_open_auto_panel(self) -> None:
+        today_utc = datetime.now(tz=UTC).date()
+        recent = self._service.list_trades_range(today_utc - timedelta(days=7), today_utc + timedelta(days=1))
+        open_auto = [
+            t
+            for t in recent
+            if t.closed_at is None
+            and normalize_origin(t.origin) == "paper"
+            and not _is_imported_trade(t)
+        ]
+        if not open_auto:
+            self._open_auto_panel.hide()
+            return
+        lines: list[str] = []
+        for t in sorted(open_auto, key=lambda x: x.opened_at, reverse=True):
+            side_txt = "COMPRA" if t.side is Side.BUY else "VENTA"
+            src_txt = (
+                f"Auxiliar: {CHARTIST_PATTERN_NAMES.get(t.strategy_group_id, t.strategy_group_id)}"
+                if is_chartist_pattern(t.strategy_group_id)
+                else (t.strategy_group_id or "Auto")
+            )
+            lines.append(
+                f"• {_format_local_dt(t.opened_at)} · {t.symbol} {t.timeframe} · {side_txt} · "
+                f"Entrada {t.entry_price:,.5f} · SL {t.stop_loss:,.5f} · TP {t.take_profit:,.5f} · [{src_txt}]"
+            )
+        self._lbl_open_auto_hdr.setText(
+            f"● En curso ahora mismo · Auto / Paper en este PC ({len(open_auto)} abierta{'s' if len(open_auto) != 1 else ''})"
+        )
+        self._lbl_open_auto_body.setText("\n".join(lines))
+        self._open_auto_panel.show()
+
     def _on_duel_window_changed(self, _index: int) -> None:
         val = self._cmb_duel_window.currentData()
         self._duel_days = int(val) if isinstance(val, int) else 30
@@ -1092,26 +1225,37 @@ class JournalWidget(QWidget):
         return biases[0].message if biases else ""
 
     def refresh(self) -> None:
-        review = self._service.evaluate_day(
+        self._active_day = datetime.now(tz=UTC).date()
+        self._refresh_open_auto_panel()
+        self._trades = self._load_filtered_trades()
+        saved_review = self._service.evaluate_day(
             self._active_day,
-            origin_filter=self._origin_filter,
+            origin_filter="all" if self._origin_filter == "imported" else self._origin_filter,
         )
-        self._trades = self._service.list_day_trades(
+        review = compute_daily_review(
             self._active_day,
-            origin_filter=self._origin_filter,
+            self._trades,
+            reflection=saved_review.reflection,
+            improvement_action=saved_review.improvement_action,
         )
+        per_lbl = self._cmb_period_filter.currentText()
         if self._origin_filter == "gym":
             self._lbl_trades_hdr.setText("Prácticas del Gimnasio (todas las sesiones)")
             self._lbl_verdict_sub.setText(
                 "Historial completo de prácticas en Modo Gimnasio (aislado del Diario manual)."
             )
         elif self._origin_filter == "paper":
-            self._lbl_trades_hdr.setText("Operaciones de Paper / Auto del día")
+            self._lbl_trades_hdr.setText(f"Auto / Paper en este PC ({per_lbl} · hora local)")
             self._lbl_verdict_sub.setText(
-                "Operaciones simuladas en Paper y Auto (Solo Paper) — evalúa resultados netos."
+                "Solo operaciones ejecutadas por este PC (sin mezclar importadas del teléfono)."
+            )
+        elif self._origin_filter == "imported":
+            self._lbl_trades_hdr.setText(f"Operaciones importadas de otros dispositivos ({per_lbl})")
+            self._lbl_verdict_sub.setText(
+                "Historial traído desde tu teléfono u otra PC (no afecta el saldo Paper de este PC)."
             )
         else:
-            self._lbl_trades_hdr.setText("Operaciones del día")
+            self._lbl_trades_hdr.setText(f"Operaciones ({per_lbl} · hora local)")
             self._lbl_verdict_sub.setText(
                 "Revisa tus operaciones, audita tu disciplina y guarda tu conclusión diaria."
             )
@@ -1179,8 +1323,9 @@ class JournalWidget(QWidget):
                 status = f"{t.r_multiple:+.2f}R (${t.pnl:+,.2f})"
                 item_color = COLOR_GREEN if t.r_multiple > 0 else (COLOR_RED if t.r_multiple < 0 else TEXT_PRIMARY)
             else:
-                status = "ABIERTA"
+                status = "● ABIERTA AHORA"
                 item_color = ACCENT_CYAN
+            dev_badge = "[Importado]" if _is_imported_trade(t) else "[PC]"
             mae_mfe = (
                 f" · MAE/MFE {t.mae_r:.1f}/{t.mfe_r:.1f}R"
                 if (t.mae_r is not None and t.mfe_r is not None)
@@ -1193,9 +1338,9 @@ class JournalWidget(QWidget):
             )
             stars_txt = f" · {t.execution_score}★" if t.execution_score is not None else ""
             tags_txt = f" · [{', '.join(t.error_tags)}]" if t.error_tags else ""
-            when_txt = t.opened_at.strftime("%d/%m %H:%M")
+            when_txt = _format_local_dt(t.opened_at)
             row_item = QListWidgetItem(
-                f"{when_txt} · {t.symbol} {t.timeframe} · {side_txt} · {status}{chartist_badge}{mae_mfe}{stars_txt}{tags_txt}"
+                f"{dev_badge} {when_txt} · {t.symbol} {t.timeframe} · {side_txt} · {status}{chartist_badge}{mae_mfe}{stars_txt}{tags_txt}"
             )
             row_item.setForeground(QColor(item_color))
             self._trades_list.addItem(row_item)
@@ -1207,8 +1352,8 @@ class JournalWidget(QWidget):
             self._trades_list.setCurrentRow(selected_row)
             self._on_trade_selected(selected_row)
         elif self._trades:
-            self._trades_list.setCurrentRow(len(self._trades) - 1)
-            self._on_trade_selected(len(self._trades) - 1)
+            self._trades_list.setCurrentRow(0)
+            self._on_trade_selected(0)
         else:
             self._on_trade_selected(-1)
 
@@ -1227,5 +1372,8 @@ class JournalWidget(QWidget):
             self._lbl_review_status.setStyleSheet(f"color: {TEXT_MUTED};")
 
         self._render_weekly_errors(
-            self._service.weekly_error_ranking(self._active_day, origin_filter=self._origin_filter)
+            self._service.weekly_error_ranking(
+                self._active_day,
+                origin_filter="all" if self._origin_filter == "imported" else self._origin_filter,
+            )
         )

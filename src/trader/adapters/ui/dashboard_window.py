@@ -1674,7 +1674,7 @@ class DashboardWindow(QMainWindow):
     def set_paper_status(self, enabled: bool, balance: float) -> None:
         self._btn_paper.blockSignals(True)
         self._btn_paper.setChecked(enabled)
-        self._btn_paper.setText(f"Paper: ${balance:,.0f}" if enabled else "Paper: OFF")
+        self._btn_paper.setText(f"Paper: ${balance:,.2f}" if enabled else "Paper: OFF")
         self._btn_paper.blockSignals(False)
 
     def _on_autopilot_clicked(self, checked: bool) -> None:

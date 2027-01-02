@@ -148,6 +148,7 @@ def test_journal_widget_register_close_audit_and_reload(tmp_path: Path) -> None:
     from trader.adapters.storage.sqlite import SqliteStorageRepository
     from trader.adapters.ui.journal_widget import JournalWidget
     from trader.application.journal_service import JournalService
+    from trader.config import UiPreferences
 
     _ensure_app()
     vm = MarketViewModel("BTCUSDT", "5m")
@@ -1183,7 +1184,7 @@ def test_phase3_ui_gym_pause_swing_banner_mae_mfe_modal_and_duel(tmp_path: Path)
         dlg.close()
 
         # 4) JournalWidget expone selector de carril/origen y bloque Duelo
-        assert j_widget._cmb_origin_filter.count() == 4
+        assert j_widget._cmb_origin_filter.count() == 5
         assert "Tú (Manual)" in j_widget._lbl_duel_summary.text()
 
         # 5) Regresión X11/Windows: incluso con fuente grande (18px y 22px) el mínimo de ventana
@@ -1883,6 +1884,7 @@ def test_journal_widget_cognitive_tabs_and_explicit_button_feedback(tmp_path: Pa
     from trader.adapters.ui.journal_widget import JournalWidget
     from trader.application.journal_service import JournalService
     from trader.config import UiPreferences
+    from trader.config import UiPreferences
 
     _ensure_app()
     vm = MarketViewModel("BTCUSDT", "15m")
@@ -2137,3 +2139,77 @@ def test_backtest_widget_run_startup_maintenance_triggers_all_three(tmp_path: Pa
     bt._auto_start_recalibration()
     assert called == ["compare", "study", "recalibrate"]
     bt.close()
+
+
+def test_paper_balance_no_rounding_and_journal_separates_open_pc_and_imported(tmp_path: Path) -> None:
+    """Paper muestra centavos exactos ($99.14) y el Diario separa abiertas en curso, Este PC e Importadas."""
+    from trader.adapters.storage.sqlite import SqliteStorageRepository
+    from trader.adapters.ui.dashboard_window import DashboardWindow
+    from trader.adapters.ui.journal_widget import JournalWidget
+    from trader.application.journal_service import JournalService
+    from trader.config import UiPreferences
+
+    _ensure_app()
+    vm = MarketViewModel("BTCUSDT", "15m")
+
+    with SqliteStorageRepository(tmp_path / "journal_split.db") as repo:
+        svc = JournalService(repo=repo)
+        # 1) Trade cerrado en este PC
+        t_pc = svc.open_trade(
+            market=MarketType.CRYPTO,
+            symbol="XRPUSDT",
+            timeframe="15m",
+            side=Side.SELL,
+            entry_price=0.75,
+            stop_loss=0.76,
+            take_profit=0.73,
+            origin="paper_signal",
+            strategy_group_id="impulso_rapido",
+        )
+        svc.close_trade(t_pc.trade_id, exit_price=0.73, risk_amount=1.5)
+        # 2) Trade abierto ahora mismo en Auto (Este PC)
+        svc.open_trade(
+            market=MarketType.CRYPTO,
+            symbol="ADAUSDT",
+            timeframe="15m",
+            side=Side.SELL,
+            entry_price=0.1191,
+            stop_loss=0.1202,
+            take_profit=0.1170,
+            origin="paper_signal",
+            strategy_group_id="chartist_inside_breakout",
+        )
+        # 3) Trade importado desde el teléfono
+        t_imp = svc.open_trade(
+            market=MarketType.CRYPTO,
+            symbol="AVAXUSDT",
+            timeframe="15m",
+            side=Side.SELL,
+            entry_price=5.50,
+            stop_loss=5.55,
+            take_profit=5.40,
+            origin="paper_signal",
+            notes="[Importado · móvil]",
+        )
+        svc.close_trade(t_imp.trade_id, exit_price=5.49, risk_amount=1.0)
+
+        jw = JournalWidget(svc, vm)
+        jw.set_origin_filter("paper")
+        assert not jw._open_auto_panel.isHidden()
+        assert "ADAUSDT" in jw._lbl_open_auto_body.text()
+        assert jw._trades_list.count() == 2  # Solo los 2 de este PC (XRP cerrado + ADA abierto)
+        assert "[PC]" in jw._trades_list.item(0).text()
+        assert "● ABIERTA AHORA" in jw._trades_list.item(0).text()
+
+        jw.set_origin_filter("imported")
+        assert jw._trades_list.count() == 1
+        assert "[Importado]" in jw._trades_list.item(0).text()
+        assert "AVAXUSDT" in jw._trades_list.item(0).text()
+
+        dash = DashboardWindow(vm, ["BTCUSDT"], ["15m"], journal_widget=jw)
+        dash.set_paper_status(True, 99.1357)
+        assert dash._btn_paper.text() == "Paper: $99.14"
+        dash.apply_preferences(UiPreferences(font_size=22))
+        ms = dash.minimumSizeHint()
+        assert ms.width() <= 1150 and ms.height() <= 600
+        dash.close()
